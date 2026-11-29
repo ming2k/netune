@@ -90,6 +90,38 @@ pub mod error_code {
     pub const INADEQUATE_SECURITY: u32 = 0xc;
     /// Endpoint requires HTTP/1.1 instead of HTTP/2 (`0xd`).
     pub const HTTP_1_1_REQUIRED: u32 = 0xd;
+
+    /// The RFC 9113 §7 name of `code`, or `None` for an unregistered value.
+    #[must_use]
+    pub const fn name(code: u32) -> Option<&'static str> {
+        Some(match code {
+            NO_ERROR => "NO_ERROR",
+            PROTOCOL_ERROR => "PROTOCOL_ERROR",
+            INTERNAL_ERROR => "INTERNAL_ERROR",
+            FLOW_CONTROL_ERROR => "FLOW_CONTROL_ERROR",
+            SETTINGS_TIMEOUT => "SETTINGS_TIMEOUT",
+            STREAM_CLOSED => "STREAM_CLOSED",
+            FRAME_SIZE_ERROR => "FRAME_SIZE_ERROR",
+            REFUSED_STREAM => "REFUSED_STREAM",
+            CANCEL => "CANCEL",
+            COMPRESSION_ERROR => "COMPRESSION_ERROR",
+            CONNECT_ERROR => "CONNECT_ERROR",
+            ENHANCE_YOUR_CALM => "ENHANCE_YOUR_CALM",
+            INADEQUATE_SECURITY => "INADEQUATE_SECURITY",
+            HTTP_1_1_REQUIRED => "HTTP_1_1_REQUIRED",
+            _ => return None,
+        })
+    }
+
+    /// `code` as an operator reads it: `PROTOCOL_ERROR (0x1)`, or bare hex
+    /// (`0x2a`) when the value is unregistered.
+    #[must_use]
+    pub fn describe(code: u32) -> String {
+        match name(code) {
+            Some(name) => format!("{name} ({code:#x})"),
+            None => format!("{code:#x}"),
+        }
+    }
 }
 
 /// Which end of the connection this machine is.

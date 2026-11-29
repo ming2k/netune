@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A peer HTTP/2 stream reset is a typed, caller-retryable failure (`[INV-TRANSPORT-16]` / [ADR-0057](docs/adr/0057-peer-stream-resets-and-connection-specific-fields.md))**: `RST_STREAM` with any code other than a pre-head `REFUSED_STREAM` is now `NetError::StreamReset { stream_id, code, before_head }` (class `reset`, `NET-E-HTTP2-STREAM-RESET`, retryable except `HTTP_1_1_REQUIRED`) instead of terminal `NetError::Protocol`. It is never replayed by the transport. Consumers matching `NetError::Protocol` for resets must match `NetError::StreamReset`.
+- **A `PROTOCOL_ERROR` reset drains the `H2ClientSession`**: no new stream opens on that connection, in-flight siblings complete, and the next attempt dials fresh.
+- **HTTP/2 diagnostics agree with the returned error**: GOAWAY and `REFUSED_STREAM` refusals record `NET-E-HTTP2-REFUSED` / retryable, transport I/O records its own code, and only locally detected codec violations record `NET-E-HTTP2-PROTOCOL` / terminal. Previously every HTTP/2 failure was recorded as a terminal protocol error.
+- `H2Error` and `NetError` messages name RFC 9113 codes (`PROTOCOL_ERROR (0x1)`) via the new `netune_http2::error_code::{name, describe}`.
+
+### Fixed
+
+- **HTTP/2 and HTTP/3 requests no longer carry connection-specific fields (`[INV-TRANSPORT-17]`)**: `connection` (and every field it nominates), `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`, and `te` other than `trailers` are dropped when a head is framed for a multiplexed protocol. A peer was required to reset such a request, and the HTTP/3 encoder rejected it locally. HTTP/1.1 heads are unchanged.
+- Non-UTF-8 header values are carried lossily on HTTP/2 and HTTP/3 instead of being sent as an empty string.
+
 ## [0.1.2] - 2026-11-19
 
 ### Added

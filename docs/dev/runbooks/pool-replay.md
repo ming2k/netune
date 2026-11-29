@@ -16,7 +16,7 @@
 ## Diagnostic Playbook
 
 1. If `ConnectStaleDiscarded` appears at checkout, the probe caught an idle close and no request was written; this is the safe path for every method.
-2. If `ConnectReused` is followed by a failure before `HeadComplete`, check `Request::is_replay_safe` and whether the error was `RetryableProtocol`; only those may be replayed.
+2. If `ConnectReused` is followed by a failure before `HeadComplete`, check `Request::is_replay_safe` and whether the error was `RetryableProtocol`; only those may be replayed. A `StreamReset` (`NET-E-HTTP2-STREAM-RESET`) is never replayed by the transport; it is retryable by the caller, and a `PROTOCOL_ERROR` reset drains the session so that retry dials fresh ([ADR-0057](../../adr/0057-peer-stream-resets-and-connection-specific-fields.md)).
 3. If `NET-E-POOL-STALE` is absent but the request failed on a reused socket, check whether the failure occurred after a response-head byte; that is not replay-safe.
 4. Compare `ConnectionInfo.reused`, `local_port`, and `age_ns` with the pool key identity.
 5. For a pool miss across profiles, inspect `ConnectionIdentity`; a missing profile axis is a cache-isolation bug, not a performance issue.

@@ -40,6 +40,7 @@ A failed `netune` attempt returns an `AttemptError` carrying the original error,
 | `NET-E-HTTP2-PROTOCOL` | error | http2 | terminal |
 | `NET-E-HTTP2-HANDSHAKE` | error | http2 | retryable |
 | `NET-E-HTTP2-REFUSED` | error | http2 | retryable |
+| `NET-E-HTTP2-STREAM-RESET` | error | http2 | retryable |
 | `NET-E-QUIC-FAILED` | error | quic | retryable |
 | `NET-I-QUIC-PATH-MTU` | info | quic | conditional |
 | `NET-I-QUIC-CLOSED` | info | quic | conditional |

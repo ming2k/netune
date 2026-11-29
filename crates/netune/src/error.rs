@@ -330,6 +330,22 @@ impl std::error::Error for ConnectError {
     }
 }
 
+/// RFC 9113 §7 `HTTP_1_1_REQUIRED`: the one stream-reset code no further
+/// HTTP/2 attempt can cure.
+const H2_HTTP_1_1_REQUIRED: u32 = 0xd;
+
+/// An HTTP/2 error code as an operator reads it (`PROTOCOL_ERROR (0x1)`).
+fn describe_h2_code(code: u32) -> String {
+    #[cfg(feature = "http2")]
+    {
+        netune_http2::error_code::describe(code)
+    }
+    #[cfg(not(feature = "http2"))]
+    {
+        format!("{code:#x}")
+    }
+}
+
 /// Why a request could not be completed at the transport layer.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -358,6 +374,22 @@ pub enum NetError {
     /// Distinct from [`Self::Protocol`] because replaying it on a fresh
     /// connection is safe: the peer has told us it did not process this stream.
     RetryableProtocol(String),
+    /// The peer reset an HTTP/2 stream (`RST_STREAM`) with a code other than
+    /// `REFUSED_STREAM` (which is [`Self::RetryableProtocol`]).
+    ///
+    /// The peer may have processed the request, so the transport never replays
+    /// it on its own. Retrying is the caller's decision, and it is a retryable
+    /// failure: a reset judges one stream, not the request a fresh connection
+    /// would carry (`[INV-TRANSPORT-16]`). The exception is `HTTP_1_1_REQUIRED`,
+    /// which no further HTTP/2 attempt can satisfy.
+    StreamReset {
+        /// Identifier of the reset stream.
+        stream_id: u32,
+        /// RFC 9113 §7 error code carried in the `RST_STREAM` frame.
+        code: u32,
+        /// Whether the reset arrived before the response head.
+        before_head: bool,
+    },
     /// A bound on the exchange itself expired after the request was
     /// dispatched: the response head or the next body bytes did not arrive in
     /// time.
@@ -428,6 +460,7 @@ impl NetError {
             Self::TooManyRedirects(_) => "redirect",
             Self::Security(_) => "security",
             Self::Protocol(_) | Self::RetryableProtocol(_) => "protocol",
+            Self::StreamReset { .. } => "reset",
             Self::Timeout { .. } => "timeout",
         }
     }
@@ -445,6 +478,7 @@ impl NetError {
             Self::Io(_) => true,
             Self::Http(error) => error.is_retryable(),
             Self::RetryableProtocol(_) | Self::Timeout { .. } => true,
+            Self::StreamReset { code, .. } => *code != H2_HTTP_1_1_REQUIRED,
             Self::UnsupportedEncoding(_)
             | Self::Decode(_)
             | Self::TooManyRedirects(_)
@@ -544,6 +578,20 @@ impl std::fmt::Display for NetError {
             Self::Security(what) => write!(f, "security policy: {what}"),
             Self::Protocol(what) => write!(f, "protocol error: {what}"),
             Self::RetryableProtocol(what) => write!(f, "retryable protocol error: {what}"),
+            Self::StreamReset {
+                stream_id,
+                code,
+                before_head,
+            } => write!(
+                f,
+                "HTTP/2 peer reset stream {stream_id} with {} {}",
+                describe_h2_code(*code),
+                if *before_head {
+                    "before the response head"
+                } else {
+                    "during the response body"
+                }
+            ),
             Self::Timeout {
                 waiting_for, limit, ..
             } => write!(
@@ -605,6 +653,10 @@ impl Diagnose for NetError {
             Self::RetryableProtocol(_) => {
                 (DiagnosticCode::EGRESS_HTTP2_REFUSED, DiagnosticPhase::Http2)
             }
+            Self::StreamReset { .. } => (
+                DiagnosticCode::EGRESS_HTTP2_STREAM_RESET,
+                DiagnosticPhase::Http2,
+            ),
             Self::Timeout { phase, .. } => (DiagnosticCode::EGRESS_TIMEOUT, *phase),
         };
         DiagnosticRecord::new(code)

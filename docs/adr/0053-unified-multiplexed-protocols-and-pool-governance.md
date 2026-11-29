@@ -16,6 +16,7 @@ superseded_by: null
   [ADR-0022](0022-http3-connection-identity.md),
   [ADR-0040](0040-egress-handshakes-share-a-bound.md),
   [ADR-0049](0049-in-workspace-fuzzing-and-differential-webtransport-gate.md)
+- Amended by: [ADR-0057](0057-peer-stream-resets-and-connection-specific-fields.md) — a `PROTOCOL_ERROR` stream reset drains an `H2ClientSession` as `GOAWAY` does.
 - Supersedes: `Target::with_force_h2` ([ADR-0019](0019-connection-plan-and-wire-profile-registry.md)),
   `netune::H2Client`
 

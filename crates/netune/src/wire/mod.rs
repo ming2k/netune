@@ -502,42 +502,68 @@ fn record_stale(recorder: &TraceCollector, age_ms: u32, message: &str, class: &s
 /// Split a request head into its target `:authority` and lowercased regular
 /// headers (RFC 9113 §8.3.1 / RFC 9114 §4.3.1), promoting any caller `Host`
 /// header to `:authority` so the wire request carries one authority identity.
+///
+/// Connection-specific fields are dropped (`[INV-TRANSPORT-17]`): HTTP/2 and
+/// HTTP/3 have no hop-by-hop headers, and a peer must treat a request carrying
+/// one as malformed (RFC 9113 §8.2.2, RFC 9114 §4.2). They are legitimate in
+/// an HTTP/1.1 head, so a caller that sets them for that protocol keeps its
+/// identity there and loses nothing here.
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub(super) fn request_parts(
     head: &netune_http1::RequestHead,
     fallback_authority: &str,
 ) -> (String, Vec<(String, String)>) {
+    let fields: Vec<(String, String)> = match &head.raw_headers {
+        Some(raw) => raw
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect(),
+        None => head
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+    };
+
+    // `Connection` may nominate further hop-by-hop fields (RFC 9110 §7.6.1).
+    let nominated: Vec<String> = fields
+        .iter()
+        .filter(|(name, _)| name == "connection")
+        .flat_map(|(_, value)| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+
     let mut authority: Option<String> = None;
-    let mut headers = Vec::new();
-    match &head.raw_headers {
-        Some(raw) => {
-            for (name, value) in raw {
-                if name.eq_ignore_ascii_case("host") {
-                    authority.get_or_insert_with(|| value.clone());
-                } else {
-                    headers.push((name.to_ascii_lowercase(), value.clone()));
-                }
-            }
-        }
-        None => {
-            for (name, value) in head.headers.iter() {
-                if name == http::header::HOST {
-                    if let Ok(value) = value.to_str() {
-                        authority.get_or_insert_with(|| value.to_string());
-                    }
-                } else {
-                    headers.push((
-                        name.as_str().to_string(),
-                        value.to_str().unwrap_or_default().to_string(),
-                    ));
-                }
-            }
+    let mut headers = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        if name == "host" {
+            authority.get_or_insert(value);
+        } else if !is_connection_specific(&name, &value) && !nominated.contains(&name) {
+            headers.push((name, value));
         }
     }
     (
         authority.unwrap_or_else(|| fallback_authority.to_string()),
         headers,
     )
+}
+
+/// Whether a lowercased field is connection-specific and therefore forbidden
+/// in HTTP/2 and HTTP/3 (RFC 9113 §8.2.2, RFC 9114 §4.2). `te` is allowed only
+/// as exactly `trailers`, the form both peers and our HTTP/3 encoder accept.
+#[cfg(any(feature = "http2", feature = "http3"))]
+fn is_connection_specific(name: &str, value: &str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true,
+        "te" => value != "trailers",
+        _ => false,
+    }
 }
 
 /// The `Host` / `:authority` value a mainstream client puts on the wire: the
@@ -623,6 +649,16 @@ mod tests {
         ));
         // A failure that is not a dead-socket signature is never replayed.
         assert!(!may_replay(&NetError::Protocol("broken".into()), &get));
+        // A peer reset is retryable by the caller but never replayed here: the
+        // peer may have processed the stream (`[INV-TRANSPORT-16]`).
+        let reset = NetError::StreamReset {
+            stream_id: 1,
+            code: 0x1,
+            before_head: true,
+        };
+        assert!(reset.is_retryable());
+        assert!(!may_replay(&reset, &get));
+        assert!(!may_replay(&reset, &post));
         let timeout = NetError::Timeout {
             phase: DiagnosticPhase::Response,
             waiting_for: "response head",

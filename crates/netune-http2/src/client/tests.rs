@@ -1123,3 +1123,112 @@ async fn session_streams_request_body_across_peer_flow_control_window_and_respec
     assert!(session.try_reserve_stream().is_some());
     server.await.expect("server");
 }
+
+/// Open two GET streams, let the server reset the first with `code` and answer
+/// the second, and return the first stream's error with the session after both
+/// settle.
+async fn reset_first_of_two(code: u32) -> (H2Error, u16, H2ClientSession) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_MAX_CONCURRENT_STREAMS, 16)]).await;
+        let Frame::Headers { stream_id: s1, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected s1");
+        };
+        let Frame::Headers { stream_id: s2, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected s2");
+        };
+        socket
+            .write_all(
+                &Frame::RstStream {
+                    stream_id: s1,
+                    error_code: code,
+                }
+                .encode(),
+            )
+            .await
+            .expect("reset s1");
+        let mut encoder = HpackEncoder::new();
+        socket
+            .write_all(
+                &Frame::Headers {
+                    stream_id: s2,
+                    end_stream: true,
+                    end_headers: true,
+                    header_block: encoder.encode([(":status", "200")]),
+                }
+                .encode(),
+            )
+            .await
+            .expect("reply s2");
+        // Hold the socket open until the client has read both outcomes.
+        let mut sink = [0u8; 64];
+        let _ = socket.read(&mut sink).await;
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let session = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake")
+        .into_session();
+    let profile = *session.request_profile();
+    let open = |path: &'static str| {
+        let session = session.clone();
+        async move {
+            session
+                .open_request(
+                    None,
+                    "GET",
+                    "example.com",
+                    "https",
+                    path,
+                    &[],
+                    None,
+                    false,
+                    &profile,
+                )
+                .await
+                .expect("open")
+        }
+    };
+    let (_, h1, _r1) = open("/1").await;
+    let (_, h2, mut r2) = open("/2").await;
+
+    let err1 = h1.await_head().await.expect_err("stream 1 is reset");
+    let head2 = h2.await_head().await.expect("stream 3 survives the reset");
+    r2.mark_empty();
+    drop(server);
+    (err1, head2.status, session)
+}
+
+#[tokio::test]
+async fn inv_transport_16_a_protocol_error_reset_drains_the_session_but_spares_in_flight_streams() {
+    let code = crate::connection::error_code::PROTOCOL_ERROR;
+    let (err, sibling_status, session) = reset_first_of_two(code).await;
+    assert!(matches!(
+        err,
+        H2Error::StreamReset { stream_id: 1, error_code } if error_code == code
+    ));
+    assert_eq!(sibling_status, 200, "an in-flight sibling completes");
+    assert!(
+        !session.is_usable(),
+        "no new stream may open on a connection the peer called malformed"
+    );
+    assert!(session.try_reserve_stream().is_none());
+}
+
+#[tokio::test]
+async fn any_other_reset_leaves_the_session_usable() {
+    let code = crate::connection::error_code::INTERNAL_ERROR;
+    let (err, sibling_status, session) = reset_first_of_two(code).await;
+    assert!(matches!(
+        err,
+        H2Error::StreamReset { error_code, .. } if error_code == code
+    ));
+    assert_eq!(sibling_status, 200);
+    assert!(
+        session.is_usable(),
+        "a stream-scoped reset keeps the connection"
+    );
+}

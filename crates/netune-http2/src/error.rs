@@ -42,14 +42,16 @@ impl fmt::Display for H2Error {
             Self::Hpack(msg) => write!(f, "HTTP/2 HPACK error: {msg}"),
             Self::GoAway { error_code, .. } => write!(
                 f,
-                "HTTP/2 peer closed with GOAWAY (error code {error_code})"
+                "HTTP/2 peer closed the connection with GOAWAY {}",
+                crate::connection::error_code::describe(*error_code)
             ),
             Self::StreamReset {
                 stream_id,
                 error_code,
             } => write!(
                 f,
-                "HTTP/2 stream {stream_id} reset with error code {error_code}"
+                "HTTP/2 peer reset stream {stream_id} with {}",
+                crate::connection::error_code::describe(*error_code)
             ),
             Self::UnexpectedEof => write!(f, "HTTP/2 unexpected EOF on stream"),
         }

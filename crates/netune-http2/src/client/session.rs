@@ -30,7 +30,10 @@ const MAX_RECENTLY_RESET: usize = 1024;
 #[derive(Debug)]
 struct SessionView {
     closed: AtomicBool,
-    goaway: AtomicBool,
+    /// No new stream may open: the peer sent `GOAWAY`, or reset a stream with
+    /// `PROTOCOL_ERROR`. In-flight streams finish; the driver exits when the
+    /// last one does.
+    draining: AtomicBool,
     active_streams: AtomicUsize,
     max_concurrent_streams: AtomicU32,
     created: Instant,
@@ -38,10 +41,10 @@ struct SessionView {
 }
 
 impl SessionView {
-    fn new(max_concurrent_streams: u32) -> Self {
+    fn new(max_concurrent_streams: u32, draining: bool) -> Self {
         Self {
             closed: AtomicBool::new(false),
-            goaway: AtomicBool::new(false),
+            draining: AtomicBool::new(draining),
             active_streams: AtomicUsize::new(0),
             max_concurrent_streams: AtomicU32::new(max_concurrent_streams),
             created: Instant::now(),
@@ -50,7 +53,7 @@ impl SessionView {
     }
 
     fn is_usable(&self) -> bool {
-        !self.closed.load(Ordering::Acquire) && !self.goaway.load(Ordering::Acquire)
+        !self.closed.load(Ordering::Acquire) && !self.draining.load(Ordering::Acquire)
     }
 }
 
@@ -93,7 +96,9 @@ impl H2ClientSession {
             .connection
             .peer_max_concurrent_streams()
             .unwrap_or(u32::MAX);
-        let view = Arc::new(SessionView::new(max_streams));
+        // A GOAWAY can arrive while the handshake is still being read.
+        let draining = connection.connection.goaway_last_stream().is_some();
+        let view = Arc::new(SessionView::new(max_streams, draining));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         tokio::spawn(drive_client(connection, Arc::clone(&view), cmd_rx));
         Self {
@@ -563,7 +568,7 @@ async fn drive_client<T: AsyncRead + AsyncWrite + Send + Unpin>(
             break;
         }
 
-        if client.connection.goaway_last_stream().is_some() && state.streams.is_empty() {
+        if view.draining.load(Ordering::Acquire) && state.streams.is_empty() {
             view.closed.store(true, Ordering::Release);
             break;
         }
@@ -1055,6 +1060,12 @@ async fn handle_frame<T: AsyncRead + AsyncWrite + Unpin>(
                     let _ = connection.flush().await;
                 }
             }
+            // The peer judged something this connection carried malformed.
+            // Whatever state it reacted to, only a fresh connection is a clean
+            // slate: finish what is in flight here and open nothing new.
+            if error_code == error_code::PROTOCOL_ERROR {
+                view.draining.store(true, Ordering::Release);
+            }
             state.fail_stream(
                 stream_id,
                 H2Error::StreamReset {
@@ -1069,7 +1080,7 @@ async fn handle_frame<T: AsyncRead + AsyncWrite + Unpin>(
             error_code,
             debug_data,
         } => {
-            view.goaway.store(true, Ordering::Release);
+            view.draining.store(true, Ordering::Release);
             connection.goaway_last_stream = Some(last_stream_id);
             let rejected: Vec<u32> = state
                 .streams

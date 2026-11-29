@@ -8,7 +8,8 @@ use netune_http2::{
     H2StreamPermit, H2StreamReader,
 };
 use netune_trace::{
-    ConnectionInfo, DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind, TraceCollector,
+    ConnectionInfo, DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind, RetryVerdict,
+    TraceCollector,
 };
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -327,71 +328,98 @@ impl BodySource for Body {
 
 /// Map an HTTP/2 codec failure onto the transport's error taxonomy.
 ///
-/// The distinction matters: a socket that died while no response head existed
-/// yet is a *stale pooled connection*, and the transport decides from the
-/// error whether the request may be sent again. Reporting every codec failure
-/// as [`NetError::Protocol`] would turn a recycled-but-dead HTTP/2 connection
-/// into a user-visible failure.
+/// `context` is `"handshake"`, `"request"` (before the response head) or
+/// `"body"`. The distinction matters: a socket that died while no response
+/// head existed yet is a *stale pooled connection*, and the transport decides
+/// from the error whether the request may be sent again. A stream the peer
+/// reset is a [`NetError::StreamReset`]: the connection is alive and the peer
+/// judged only that stream (`[INV-TRANSPORT-16]`).
 fn h2_error(context: &str, error: netune_http2::H2Error) -> NetError {
-    use netune_http2::error_code;
+    use netune_http2::{H2Error, error_code};
+    let before_head = context == "request";
     match error {
-        netune_http2::H2Error::Io(error) => NetError::Io(error),
-        netune_http2::H2Error::UnexpectedEof => {
+        H2Error::Io(error) => NetError::Io(error),
+        H2Error::UnexpectedEof => {
             NetError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
         }
         // Before the response head, both of these say the peer did not process
         // this stream: a fresh connection may replay it safely.
-        netune_http2::H2Error::GoAway { error_code, .. } if context == "request" => {
-            NetError::RetryableProtocol(format!(
-                "HTTP/2 {context}: peer closed with GOAWAY (error code {error_code})"
-            ))
-        }
-        netune_http2::H2Error::StreamReset {
+        H2Error::GoAway { error_code, .. } if before_head => NetError::RetryableProtocol(format!(
+            "HTTP/2 {context}: peer closed the connection with GOAWAY {}",
+            error_code::describe(error_code)
+        )),
+        H2Error::StreamReset {
             stream_id,
             error_code,
-        } if context == "request" && error_code == error_code::REFUSED_STREAM => {
+        } if before_head && error_code == error_code::REFUSED_STREAM => {
             NetError::RetryableProtocol(format!("HTTP/2 {context}: stream {stream_id} was refused"))
         }
+        H2Error::StreamReset {
+            stream_id,
+            error_code,
+        } => NetError::StreamReset {
+            stream_id,
+            code: error_code,
+            before_head,
+        },
         other => NetError::Protocol(format!("HTTP/2 {context}: {other}")),
     }
 }
 
-/// Record the H2 failure content that the narrow error string drops.
+/// Map an HTTP/2 failure and record it, with the content the narrow error
+/// drops.
 ///
-/// GOAWAY debug data and a stream reset code are the first facts an operator
-/// needs; they are cold-path fields, not event payload.
+/// The record is derived from the mapped [`NetError`], so its code and retry
+/// verdict always agree with what the caller receives. GOAWAY debug data and a
+/// stream reset code are the first facts an operator needs; they are cold-path
+/// fields, not event payload.
 fn h2_error_traced(
     context: &str,
     error: netune_http2::H2Error,
     recorder: &TraceCollector,
 ) -> NetError {
-    let mut record = DiagnosticRecord::new(DiagnosticCode::EGRESS_HTTP2_PROTOCOL)
-        .with_phase(DiagnosticPhase::Http2)
-        .with_message(format!("HTTP/2 {context}: {error}"));
-    match &error {
-        netune_http2::H2Error::GoAway {
-            error_code,
+    use netune_http2::H2Error;
+    let fields: Vec<(&'static str, String)> = match &error {
+        H2Error::GoAway {
+            error_code: code,
             debug_data,
-        } => {
-            record = record
-                .with_field("goaway_code", error_code.to_string())
-                .with_field(
-                    "debug_data",
-                    String::from_utf8_lossy(debug_data).into_owned(),
-                );
-        }
-        netune_http2::H2Error::StreamReset {
+        } => vec![
+            ("goaway_code", code.to_string()),
+            (
+                "debug_data",
+                String::from_utf8_lossy(debug_data).into_owned(),
+            ),
+        ],
+        H2Error::StreamReset {
             stream_id,
-            error_code,
-        } => {
-            record = record
-                .with_field("stream_id", stream_id.to_string())
-                .with_field("reset_code", error_code.to_string());
-        }
-        _ => {}
+            error_code: code,
+        } => vec![
+            ("stream_id", stream_id.to_string()),
+            ("reset_code", code.to_string()),
+        ],
+        _ => Vec::new(),
+    };
+    let mapped = h2_error(context, error);
+    let code = match &mapped {
+        NetError::StreamReset { .. } => DiagnosticCode::EGRESS_HTTP2_STREAM_RESET,
+        NetError::RetryableProtocol(_) => DiagnosticCode::EGRESS_HTTP2_REFUSED,
+        NetError::Protocol(_) => DiagnosticCode::EGRESS_HTTP2_PROTOCOL,
+        other => other.diagnostic().code,
+    };
+    let mut record = DiagnosticRecord::new(code)
+        .with_phase(DiagnosticPhase::Http2)
+        .with_retry(if mapped.is_retryable() {
+            RetryVerdict::Retryable
+        } else {
+            RetryVerdict::Terminal
+        })
+        .with_message(mapped.to_string())
+        .with_field("class", mapped.class());
+    for (key, value) in fields {
+        record = record.with_field(key, value);
     }
     recorder.record_error(record);
-    h2_error(context, error)
+    mapped
 }
 
 #[cfg(test)]
@@ -434,7 +462,8 @@ mod tests {
             .last_error()
             .cloned()
             .expect("GOAWAY diagnostic");
-        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_PROTOCOL);
+        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_REFUSED);
+        assert_eq!(record.retry, RetryVerdict::Retryable);
         assert!(
             record
                 .fields
@@ -447,6 +476,30 @@ mod tests {
                 .iter()
                 .any(|field| { field.key == "debug_data" && field.value == "busy" })
         );
+    }
+
+    #[test]
+    fn inv_transport_17_connection_specific_fields_never_reach_a_multiplexed_request() {
+        let head = RequestHead::new(Method::POST, "/v1")
+            .with_raw_header("Connection", "keep-alive, X-Hop")
+            .with_raw_header("Keep-Alive", "timeout=5")
+            .with_raw_header("Proxy-Connection", "keep-alive")
+            .with_raw_header("Transfer-Encoding", "chunked")
+            .with_raw_header("Upgrade", "h2c")
+            .with_raw_header("TE", "gzip")
+            .with_raw_header("X-Hop", "nominated by Connection")
+            .with_raw_header("Accept", "text/event-stream");
+        let (_, headers) = request_parts(&head, "target.example");
+        assert_eq!(
+            headers,
+            vec![("accept".to_string(), "text/event-stream".to_string())]
+        );
+
+        let head = RequestHead::new(Method::GET, "/v1")
+            .with_header("te", "trailers")
+            .with_header("connection", "close");
+        let (_, headers) = request_parts(&head, "target.example");
+        assert_eq!(headers, vec![("te".to_string(), "trailers".to_string())]);
     }
 
     #[test]
@@ -478,8 +531,9 @@ mod tests {
         assert!(refused.is_stale_connection());
         assert!(refused.is_retryable());
 
-        // A reset or GOAWAY after the response head belongs to a stream the peer
-        // may already have processed; it must not be replayed transparently.
+        // A reset after the response head belongs to a stream the peer may
+        // already have processed: never replayed transparently, but the caller
+        // may retry it.
         let after_head = h2_error(
             "body",
             netune_http2::H2Error::StreamReset {
@@ -488,6 +542,82 @@ mod tests {
             },
         );
         assert!(!after_head.is_stale_connection());
-        assert!(!after_head.is_retryable());
+        assert!(after_head.is_retryable());
+    }
+
+    #[test]
+    fn inv_transport_16_a_peer_reset_before_the_head_is_typed_and_caller_retryable() {
+        let recorder = TraceCollector::start(8);
+        let mapped = h2_error_traced(
+            "request",
+            netune_http2::H2Error::StreamReset {
+                stream_id: 31,
+                error_code: netune_http2::error_code::PROTOCOL_ERROR,
+            },
+            &recorder,
+        );
+        assert!(matches!(
+            mapped,
+            NetError::StreamReset {
+                stream_id: 31,
+                code: netune_http2::error_code::PROTOCOL_ERROR,
+                before_head: true,
+            }
+        ));
+        assert!(mapped.is_retryable());
+        assert!(
+            !mapped.is_stale_connection(),
+            "the peer may have processed it"
+        );
+        assert_eq!(
+            mapped.to_string(),
+            "HTTP/2 peer reset stream 31 with PROTOCOL_ERROR (0x1) before the response head"
+        );
+
+        let record = recorder
+            .diagnostics()
+            .last_error()
+            .cloned()
+            .expect("reset diagnostic");
+        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_STREAM_RESET);
+        assert_eq!(record.retry, RetryVerdict::Retryable);
+        assert_eq!(record.phase, DiagnosticPhase::Http2);
+        assert!(
+            record
+                .fields
+                .iter()
+                .any(|field| field.key == "reset_code" && field.value == "1")
+        );
+    }
+
+    #[test]
+    fn inv_transport_16_http_1_1_required_is_the_one_terminal_reset() {
+        let mapped = h2_error(
+            "request",
+            netune_http2::H2Error::StreamReset {
+                stream_id: 3,
+                error_code: netune_http2::error_code::HTTP_1_1_REQUIRED,
+            },
+        );
+        assert!(matches!(mapped, NetError::StreamReset { .. }));
+        assert!(!mapped.is_retryable());
+    }
+
+    #[test]
+    fn a_locally_detected_violation_stays_terminal() {
+        let recorder = TraceCollector::start(8);
+        let mapped = h2_error_traced(
+            "body",
+            netune_http2::H2Error::Protocol("bad frame".into()),
+            &recorder,
+        );
+        assert!(!mapped.is_retryable());
+        let record = recorder
+            .diagnostics()
+            .last_error()
+            .cloned()
+            .expect("record");
+        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_PROTOCOL);
+        assert_eq!(record.retry, RetryVerdict::Terminal);
     }
 }

@@ -14,6 +14,7 @@ superseded_by: null
 - Deciders: Ming Li
 - Amends: [ADR-0005](0005-keepalive-socket-culling-absorption.md),
   [ADR-0040](0040-egress-handshakes-share-a-bound.md)
+- Amended by: [ADR-0057](0057-peer-stream-resets-and-connection-specific-fields.md) — a peer stream reset is a typed, caller-retryable failure the transport never replays; the replay rule stands.
 
 ---
 

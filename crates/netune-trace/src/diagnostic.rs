@@ -183,6 +183,7 @@ diagnostic_registry! {
     EGRESS_HTTP2_PROTOCOL = 0x0701 => "NET-E-HTTP2-PROTOCOL", Http2, Error, Terminal;
     EGRESS_HTTP2_HANDSHAKE = 0x0702 => "NET-E-HTTP2-HANDSHAKE", Http2, Error, Retryable;
     EGRESS_HTTP2_REFUSED = 0x0703 => "NET-E-HTTP2-REFUSED", Http2, Error, Retryable;
+    EGRESS_HTTP2_STREAM_RESET = 0x0704 => "NET-E-HTTP2-STREAM-RESET", Http2, Error, Retryable;
     EGRESS_QUIC_FAILED = 0x0801 => "NET-E-QUIC-FAILED", Quic, Error, Retryable;
     EGRESS_QUIC_PATH_MTU = 0x0802 => "NET-I-QUIC-PATH-MTU", Quic, Info, Conditional;
     EGRESS_QUIC_CLOSED = 0x0803 => "NET-I-QUIC-CLOSED", Quic, Info, Conditional;

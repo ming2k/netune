@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-30
+
 ### Changed
 
 - **A peer HTTP/2 stream reset is a typed, caller-retryable failure (`[INV-TRANSPORT-16]` / [ADR-0057](docs/adr/0057-peer-stream-resets-and-connection-specific-fields.md))**: `RST_STREAM` with any code other than a pre-head `REFUSED_STREAM` is now `NetError::StreamReset { stream_id, code, before_head }` (class `reset`, `NET-E-HTTP2-STREAM-RESET`, retryable except `HTTP_1_1_REQUIRED`) instead of terminal `NetError::Protocol`. It is never replayed by the transport. Consumers matching `NetError::Protocol` for resets must match `NetError::StreamReset`.

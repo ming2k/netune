@@ -37,7 +37,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// that position sees decrypted records, not socket reads. Instead every
 /// layer forwards [`Transport::socket_tap`] down to the socket wrapper that owns
 /// the [`SocketTap`] by value, so the events an attempt records are the
-/// socket's, whatever was stacked above it ([`INV-TRACE-10`]).
+/// socket's, whatever was stacked above it (`[INV-TRACE-10]`).
 pub trait Transport: AsyncRead + AsyncWrite + Send + Unpin {
     /// The tap on the socket under this stream, for the caller to replace at
     /// an attempt boundary.
@@ -296,7 +296,7 @@ impl Target {
 
     /// Select the TLS engine that handshakes this target: a name registered
     /// with the connector's engine registry. Engine choice is connection
-    /// identity ([`INV-TLS-09`]): two engines are never pooled as one.
+    /// identity (`[INV-TLS-09]`): two engines are never pooled as one.
     pub fn with_tls_engine(mut self, engine: impl Into<String>) -> Self {
         self.identity.tls_engine = Some(engine.into());
         self

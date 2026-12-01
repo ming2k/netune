@@ -1,10 +1,10 @@
 //! Egress-side key exchange: one ClientHello share per offered group.
 //!
-//! The groups are the raw wire numbers the hello offers ([`INV-TLS-06`]):
+//! The groups are the raw wire numbers the hello offers (`[INV-TLS-06]`):
 //! every group the engine can offer is implemented here, hybrids included.
 //! The hybrid combiners are protocol logic owned by this crate; the
 //! underlying operations — ECDH and ML-KEM encapsulation/decapsulation — are
-//! `aws-lc` primitives ([`INV-TLS-05`]).
+//! `aws-lc` primitives (`[INV-TLS-05]`).
 //!
 //! The hybrid layouts are RFC 10024's, and they are deliberately not
 //! uniform: X25519MLKEM768 puts the post-quantum element first (in shares
@@ -39,7 +39,7 @@ pub const GROUP_SECP384R1_ML_KEM_1024: u16 = crate::wire::GROUP_SECP384R1_ML_KEM
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AgreementError {
     /// The group is not implemented; the hello must not offer it
-    /// ([`INV-TLS-06`]).
+    /// (`[INV-TLS-06]`).
     #[error("key exchange group {group:#06x} is not implemented by the engine")]
     UnsupportedGroup {
         /// The offending group.
@@ -159,7 +159,7 @@ fn hybrid_spec(group: u16) -> Option<HybridSpec> {
     }
 }
 
-/// Whether the engine implements `group` ([`INV-TLS-06`]): an offer is
+/// Whether the engine implements `group` (`[INV-TLS-06]`): an offer is
 /// derivable from this set, and a HelloRetryRequest outside it is refused.
 #[must_use]
 pub fn offerable_group(group: u16) -> bool {

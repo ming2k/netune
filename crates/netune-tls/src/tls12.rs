@@ -2,7 +2,7 @@
 //! RFC 5288, RFC 7905).
 //!
 //! Everything here is protocol logic over `aws-lc` primitives
-//! ([`INV-TLS-05`]): the SHA-256/SHA-384 PRFs come from the `tls_prf`
+//! (`[INV-TLS-05]`): the SHA-256/SHA-384 PRFs come from the `tls_prf`
 //! facade, and the MD5+SHA1 dual PRF of the legacy `_SHA` suites comes from
 //! the `aws-lc-sys` FFI — the one spell the facade does not expose, exactly
 //! as the ADR anticipated.
@@ -150,7 +150,7 @@ impl Suite12Params {
 
 /// The TLS 1.2 suites the hello offers, with their record parameters.
 ///
-/// The table is the offer's capability half ([`INV-TLS-06`]): all ten TLS
+/// The table is the offer's capability half (`[INV-TLS-06]`): all ten TLS
 /// 1.2 suites the go-shaped hello advertises, nothing more.
 #[must_use]
 pub fn suite12(suite: u16) -> Option<Suite12Params> {

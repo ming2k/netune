@@ -160,7 +160,7 @@ pub struct H2ClientConnection<T> {
     /// The request-fixed half: applied to each HEADERS block, never to the pool.
     request_profile: H2RequestProfile,
     /// The seed regular-header order randomization derives from
-    /// ([`INV-CUSTOM-22`]); each request mixes its stream id in. Chosen by the
+    /// (`[INV-CUSTOM-22]`); each request mixes its stream id in. Chosen by the
     /// caller for reproducibility, or drawn from process entropy by
     /// [`H2ClientConnection::handshake`].
     pub(crate) header_order_seed: u64,
@@ -327,6 +327,9 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
             .allocate_stream_id()
             .ok_or_else(|| H2Error::Protocol("no stream id remains on this connection".into()))?;
 
+        // Direct connection calls carry no provenance: every transport-tail
+        // header is treated as transport-stamped, as for a caller composing
+        // its head explicitly.
         let block = encode_request_headers(
             &mut self.connection,
             method,
@@ -334,6 +337,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
             scheme,
             path,
             extra_headers,
+            crate::fingerprint::GO_TRANSPORT_TAIL,
             request_profile,
             self.header_order_seed,
             stream_id,
@@ -685,13 +689,17 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_request_headers<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+pub(crate) fn encode_request_headers<
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsRef<str>,
+>(
     connection: &mut H2Connection<T>,
     method: &str,
     authority: &str,
     scheme: &str,
     path: &str,
     extra_headers: &[(String, String)],
+    transport_stamped: &[S],
     request_profile: &H2RequestProfile,
     header_order_seed: u64,
     stream_id: u32,
@@ -704,20 +712,14 @@ pub(crate) fn encode_request_headers<T: tokio::io::AsyncRead + tokio::io::AsyncW
     ];
     let mut headers: Vec<(&str, &str)> = request_profile.pseudo_headers_order.order(&pseudo);
 
-    // Regular headers follow the profile's order policy. Under the go-nethttp
-    // policy the request seed is the connection seed mixed with the stream id:
-    // every request presents a different order, and the whole sequence is
-    // reproducible from the connection seed ([INV-CUSTOM-21], [INV-CUSTOM-22]).
-    let mut regular: Vec<(&str, &str)> = extra_headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    crate::fingerprint::apply_regular_header_order(
-        &mut regular,
-        request_profile.regular_header_order,
+    // Regular headers follow the profile's order policy; the request seed is
+    // the connection seed mixed with the stream id ([INV-CUSTOM-21],
+    // [INV-CUSTOM-22]).
+    headers.extend(request_profile.order_regular_headers(
+        extra_headers,
+        transport_stamped,
         header_order_seed ^ u64::from(stream_id),
-    );
-    headers.extend(regular);
+    ));
 
     connection.encode_header_block(headers)
 }
@@ -733,27 +735,6 @@ pub(crate) fn split_response(fields: Vec<(String, String)>) -> (u16, Vec<(String
         }
     }
     (status, headers)
-}
-
-/// Convenience for the pseudo-header ordering: the fingerprint decides which order a server
-/// observes.
-impl crate::fingerprint::PseudoHeaderOrder {
-    fn order<'a>(&self, pseudo: &[(&'a str, &'a str); 4]) -> Vec<(&'a str, &'a str)> {
-        let mut out = Vec::with_capacity(4);
-        for name in self.names() {
-            if let Some((key, value)) = pseudo.iter().find(|(key, _)| *key == *name) {
-                out.push((*key, *value));
-            }
-        }
-        // A profile that named a pseudo-header we do not have must not silently drop the
-        // others; whatever was not named follows in canonical order.
-        for (key, value) in pseudo {
-            if !out.iter().any(|(existing, _)| existing == key) {
-                out.push((*key, *value));
-            }
-        }
-        out
-    }
 }
 
 /// Whether `method` may carry a request body in HTTP/2.

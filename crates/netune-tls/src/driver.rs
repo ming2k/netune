@@ -5,7 +5,7 @@
 //! stream — the engine writes what [`ClientHandshake::take_output`]
 //! produced and feeds what arrives back — and hands back an
 //! [`OwnedTlsStream`]: an `AsyncRead`/`AsyncWrite` whose record protection
-//! is the engine's ([`INV-TLS-08`]). No socket is opened here; confinement
+//! is the engine's (`[INV-TLS-08]`). No socket is opened here; confinement
 //! stays with the caller.
 //!
 //! Post-handshake message handling is deliberate and narrow: a

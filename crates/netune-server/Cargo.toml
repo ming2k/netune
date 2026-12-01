@@ -57,7 +57,7 @@ netune-http1 = { path = "../netune-http1", version = "0.1.3" }
 netune-http2 = { path = "../netune-http2", version = "0.1.3" }
 netune-http3 = { path = "../netune-http3", version = "0.1.3" }
 netune-quic = { path = "../netune-quic", version = "0.1.3" }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "process"] }
 # A self-signed certificate generator, so the TLS suite tests a real handshake rather than a mock.
 h2 = { workspace = true }
 rcgen = { workspace = true }

@@ -57,17 +57,34 @@ pub enum HeaderCasing {
     TitleCase,
 }
 
+/// How an HTTP/1 profile orders the caller's own headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallerHeaderSort {
+    /// Headers the profile does not name keep the relative order the caller
+    /// supplied them in.
+    #[default]
+    KeepRelativeOrder,
+    /// Headers the profile does not name are sorted by canonical header key —
+    /// Go `net/http`'s `Header.writeSubset` rule, compared byte-wise on Go's
+    /// `CanonicalMIMEHeaderKey` form (not on the lower-cased name: `_`, `^`
+    /// and `` ` `` sort between upper- and lower-case letters, so the two
+    /// orders differ).
+    CanonicalKey,
+}
+
 /// A declarative HTTP/1 wire identity.
 ///
 /// `order` is a list of lower-case header names. Headers not named in it keep
-/// their relative order after the named ones. The profile is applied only when
-/// the caller has not already supplied `raw_headers`; an explicit raw head is
-/// the caller's final word.
+/// their relative order after the named ones (or are canonical-key sorted,
+/// see [`CallerHeaderSort`]). The profile is applied only when the caller has
+/// not already supplied `raw_headers`; an explicit raw head is the caller's
+/// final word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H1WireProfile {
     id: ProfileId,
     casing: HeaderCasing,
     order: Vec<String>,
+    caller_sort: CallerHeaderSort,
 }
 
 impl H1WireProfile {
@@ -81,7 +98,15 @@ impl H1WireProfile {
             id: id.into(),
             casing,
             order: order.into_iter().map(Into::into).collect(),
+            caller_sort: CallerHeaderSort::default(),
         }
+    }
+
+    /// Set how headers the profile does not name are ordered.
+    #[must_use]
+    pub fn with_caller_sort(mut self, caller_sort: CallerHeaderSort) -> Self {
+        self.caller_sort = caller_sort;
+        self
     }
 
     /// Borrow the profile's identifier.
@@ -152,18 +177,19 @@ impl H1WireProfile {
     }
 
     /// Go `net/http`'s HTTP/1.1 order, as the shipped `agy` 1.5.12 puts it on
-    /// the wire (live capture 2026-11-19, every lane of the CLI):
+    /// the wire (live capture 2026-11-19, every lane of the CLI; the 1.5.20
+    /// bundle re-extraction of 2026-12-01 found the same client unchanged):
     /// `Host`, `User-Agent`, then the automatic `Content-Length` or
     /// `Transfer-Encoding: chunked`, then the caller's own headers, then the
     /// transport-stamped `Accept-Encoding: gzip` last.
     ///
     /// Go's exact rule for the caller's own headers is "sorted by canonical
-    /// key" (`Header.writeSubset`); the fixed list below reproduces the
-    /// observed sequences for the header sets the CLI's Cloud Code calls
-    /// carry (`Authorization`, `Content-Type` sort naturally in that order),
-    /// and headers not named here keep their relative order after the named
-    /// ones instead of being sorted — the one simplification this profile
-    /// makes.
+    /// key" (`Header.writeSubset`), which this profile reproduces: the fixed
+    /// list pins the transport-stamped positions, and every caller header it
+    /// does not name is sorted by canonical key ([`CallerHeaderSort::
+    /// CanonicalKey`]) — the observed sequences for the header sets the CLI's
+    /// Cloud Code calls carry (`Authorization`, `Content-Type` sort naturally
+    /// in that order) fall out of the same rule.
     pub fn antigravity_cli() -> Self {
         Self::new(
             "antigravity-cli",
@@ -178,6 +204,7 @@ impl H1WireProfile {
                 "accept-encoding",
             ],
         )
+        .with_caller_sort(CallerHeaderSort::CanonicalKey)
     }
 
     /// Apply this profile to `head` in place.
@@ -200,7 +227,22 @@ impl H1WireProfile {
                 )
             })
             .collect();
-        entries.sort_by_key(|(name, _)| self.position(name));
+        match self.caller_sort {
+            CallerHeaderSort::KeepRelativeOrder => {
+                entries.sort_by_key(|(name, _)| self.position(name));
+            }
+            // Go `Header.writeSubset` sorts the caller's own headers by
+            // canonical key. The named (transport-stamped) positions are
+            // primary; ties — every header the profile does not name — are
+            // broken by the key, which is exactly Go's rule for that group.
+            CallerHeaderSort::CanonicalKey => {
+                entries.sort_by(|a, b| {
+                    self.position(&a.0)
+                        .cmp(&self.position(&b.0))
+                        .then_with(|| go_canonical_key(&a.0).cmp(go_canonical_key(&b.0)))
+                });
+            }
+        }
 
         head.raw_headers = Some(
             entries
@@ -223,6 +265,29 @@ impl H1WireProfile {
             HeaderCasing::TitleCase => title_case(name),
         }
     }
+}
+
+/// Go `textproto.CanonicalMIMEHeaderKey`'s byte sequence for a header name:
+/// the first letter and every letter after `-` upper-cased, the rest
+/// lower-cased. A name holding a byte outside Go's token set is returned
+/// unchanged by Go and is here too.
+fn go_canonical_key(name: &str) -> impl Iterator<Item = u8> + '_ {
+    let is_token = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
+    let mut upper = true;
+    name.bytes().map(move |byte| {
+        if !is_token {
+            return byte;
+        }
+        let mapped = if upper {
+            byte.to_ascii_uppercase()
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        upper = byte == b'-';
+        mapped
+    })
 }
 
 fn title_case(name: &str) -> String {
@@ -633,6 +698,78 @@ mod tests {
                 "Accept-Encoding",
             ],
             "the 1.5.12 captured order"
+        );
+    }
+
+    /// The `antigravity-cli` profile is not just the captured six-header
+    /// sequence: any caller header it does not name is sorted by canonical
+    /// key, which is Go `Header.writeSubset`'s rule for the caller's own
+    /// headers. Without this, a connection carrying custom endpoint headers
+    /// (e.g. session-affinity markers) would present an order the real CLI —
+    /// a Go transport — can never produce.
+    #[test]
+    fn antigravity_cli_sorts_unnamed_caller_headers_by_canonical_key() {
+        let mut head = RequestHead::new(Method::POST, "/v1internal:loadCodeAssist")
+            .with_header("x-zulu", "1")
+            .with_header("authorization", "Bearer x")
+            .with_header("x-alpha", "2")
+            .with_header("content-type", "application/json")
+            .with_header("user-agent", "antigravity/cli/1.5.20 (test)")
+            .with_header("content-length", "9")
+            .with_header("host", "daily-cloudcode-pa.googleapis.com");
+        H1WireProfile::antigravity_cli().apply(&mut head);
+        let raw = head.raw_headers.expect("raw head");
+        let names: Vec<&str> = raw.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Host",
+                "User-Agent",
+                "Content-Length",
+                "Authorization",
+                "Content-Type",
+                "X-Alpha",
+                "X-Zulu",
+            ],
+            "stamped positions first, unnamed caller headers canonical-sorted"
+        );
+    }
+
+    /// The comparison is on Go's canonical form, not on the lower-cased name:
+    /// `X-Ab` sorts before `X-_y` in Go (`A` < `_`), while `x-_y` < `x-ab`.
+    #[test]
+    fn canonical_key_sort_compares_go_canonical_forms() {
+        let mut head = RequestHead::new(Method::POST, "/")
+            .with_header("x-_y", "1")
+            .with_header("x-ab", "2");
+        H1WireProfile::antigravity_cli().apply(&mut head);
+        let raw = head.raw_headers.expect("raw head");
+        let names: Vec<&str> = raw.iter().map(|(name, _)| name.as_str()).collect();
+        let ab = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case("x-ab"));
+        let underscore = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case("x-_y"));
+        assert!(ab < underscore, "Go's canonical order: {names:?}");
+    }
+
+    /// The other profiles keep the historical behaviour: unnamed caller
+    /// headers preserve their relative order (they model stacks whose order
+    /// templates are caller-composed, not Go's writeSubset).
+    #[test]
+    fn browser_profile_keeps_unnamed_caller_headers_in_relative_order() {
+        let mut head = RequestHead::new(Method::GET, "/")
+            .with_header("x-zulu", "1")
+            .with_header("accept", "*/*")
+            .with_header("x-alpha", "2");
+        H1WireProfile::browser().apply(&mut head);
+        let raw = head.raw_headers.expect("raw head");
+        let names: Vec<&str> = raw.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Accept", "X-Zulu", "X-Alpha"],
+            "browser profile: named headers pin their position, unnamed keep caller order"
         );
     }
 

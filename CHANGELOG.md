@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A differential oracle against a real Go runtime
+  (`crates/netune-server/tests/go_h2_oracle.rs`, run with `NETUNE_GO_ORACLE=1`).**
+  A standard-library Go client sends requests through a TLS ALPN-`h2`
+  listener driven by netune's own HPACK decoder, and the observed wire is
+  compared with `H2Fingerprint::go()`'s plan for the same logical request.
+  It pins: a bodyless GET carries no `content-length`; an empty POST carries
+  `content-length: 0` as the first tail entry; a known-length POST's
+  `content-length` leads the tail; an application-set
+  `user-agent`/`accept-encoding` stays in the map (a rotation of the app's
+  insertion order) and the transport adds no second `accept-encoding`; and
+  the connection half of `go()` — SETTINGS in Go's order and the 1 GiB
+  connection `WINDOW_UPDATE` — matches the live runtime. Every `go run` and
+  capture is time-bounded; the test is skipped where no Go toolchain exists.
+- `H2RequestProfile::order_regular_headers` — the single regular-header
+  ordering path, shared by the session encoder and
+  `H2Fingerprint::order_request_headers`, taking the request's
+  transport-stamped names explicitly.
+- `H2ClientSession::open_request_stamped` — `open_request` with explicit
+  transport-stamped provenance; `open_request` keeps its signature and treats
+  every transport-tail header as stamped.
+- `netune::Request::transport_stamped()` — the header names the client
+  stamped itself (today: `follow`'s default `user-agent`).
+- `H1WireProfile::with_caller_sort` and `CallerHeaderSort`.
+- `H2Connection::write_frame` and `flush` are public: `read_frame` already
+  was, and a caller driving the low-level connection directly (interop
+  oracles, protocol tooling) needs both directions. The session types remain
+  the production paths.
+
+### Changed
+
+- **Go-profile fidelity is provenance-exact and differential-tested against
+  a real Go runtime ([ADR-0046](docs/adr/0046-h2-regular-header-order-policy.md)).**
+  - **Provenance.** `RegularHeaderOrder::GoMapRandom` pins Go's transport
+    tail (`content-length`, `accept-encoding`, `user-agent`, in
+    `EncodeHeaders` order) only for headers the *transport stamped*. An
+    application-set `user-agent`/`accept-encoding` is an ordinary map entry —
+    matching what the oracle captured from Go.
+  - **Map order.** No longer an arbitrary Fisher-Yates permutation: a Go map
+    of up to eight entries is one eight-slot group iterated from a random
+    offset, so the emitted order is a **rotation of the insertion order**,
+    collapsing to the insertion order itself when the offset lands past the
+    entry count (verified against go1.27.4: 4 keys → 4 distinct orders, 8 →
+    8, 9 → 326 in 400 iterations). netune rotates the caller's order by an
+    offset drawn the same way. Within one connection the distinct-order set
+    is bounded by the entry count, as with Go. `[INV-CUSTOM-22]` is restated
+    (the old "different orders with probability 1" claim was wrong under
+    the collapse rule).
+  - **HTTP/1.1 (`antigravity-cli`).** The profile selects
+    `CallerHeaderSort::CanonicalKey`: headers it does not name are sorted by
+    canonical key (Go `Header.writeSubset`) instead of keeping
+    caller-relative order. Every other profile keeps the previous behaviour
+    (`KeepRelativeOrder`, the default).
+- **HTTP/2 requests stamp transport headers by the same rules as HTTP/1.1.**
+  A known-length body now carries a computed `content-length` (Go's
+  `shouldSendReqContentLength`: positive lengths always, zero only on
+  POST/PUT/PATCH), replacing any caller value — previously HTTP/2 sent none
+  unless the caller set one. `ClientConfig::accept_encoding_gzip` now governs
+  the gzip offer on HTTP/2 as well as HTTP/1.1, through one shared predicate
+  that also adopts Go's exceptions on both protocols: no offer on `HEAD` or
+  on a `Range` request. An explicit `raw_headers` head is never stamped, on
+  either protocol.
+- **The lint and documentation gates now cover every crate.** The workspace
+  root is a test-only package, so `cargo check`, `cargo clippy` and
+  `cargo doc` without `--workspace` covered only that package and skipped
+  every crate. `default-members` now spans the root and `crates/*`, so the
+  documented commands and CI gate the whole workspace; the 37 broken or
+  private intra-doc links this exposed (invariant tags written as links in
+  `netune-tls`, `netune-http2`, plus four item links) are fixed.
+- 1.5.20 re-verification note (2026-12-01): the `agy` 1.5.20 bundle keeps
+  `codeassistclient.stripHTTP2NextProto` / `isHTTP2NextProto` and the
+  `--override_user_agent_name=` flag, and the UA assembly in
+  `codeassistclient.userAgent` is shape-identical to 1.5.12 (brand +
+  `"; "`-joined detail list wrapped by `"%s/%s (%s)"`; optional detail tokens
+  `datacollection_opt_in=false`, `host_path=%s`, `proxy_client=%s`,
+  `purpose=%s` appended after the mandatory five, plus a `hub` three-segment
+  variant). The pinned capture facts stand.
+
 ## [0.1.3] - 2026-11-30
 
 ### Changed

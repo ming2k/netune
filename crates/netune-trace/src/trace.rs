@@ -319,7 +319,7 @@ pub struct ConnectionIdentity {
     /// The TLS engine that handshakes this connection: `None` is the default
     /// rustls path; a name selects a registered engine (the owned
     /// `netune-tls` engine). Engine choice is connection identity
-    /// ([`INV-TLS-09`]).
+    /// (`[INV-TLS-09]`).
     pub tls_engine: Option<String>,
     /// Verified TLS server name (SNI / certificate subject).
     pub tls_server_name: Option<String>,
@@ -512,7 +512,7 @@ impl TraceSnapshot {
         self.diagnostics.last_error().map(|record| record.code)
     }
 
-    /// Derive a structured [`Diagnosis`] from this snapshot.
+    /// Derive a structured [`Diagnosis`](crate::diagnose::Diagnosis) from this snapshot.
     pub fn diagnose(&self) -> crate::diagnose::Diagnosis {
         crate::diagnose::diagnose(&self.meta, self.fidelity, &self.log, &self.diagnostics)
     }

@@ -117,7 +117,8 @@ pub use netune_trace::{
 pub use netune_ws::{CloseCode, CloseReason, Message as WsMessage, Opcode as WsOpcode};
 pub use pool::{IdleConnection, Pool, PoolConfig, PoolKey};
 pub use profile::{
-    ConnectionPlan, H1Registry, H1WireProfile, HeaderCasing, Http2Mode, PlannedTransport, ProfileId,
+    CallerHeaderSort, ConnectionPlan, H1Registry, H1WireProfile, HeaderCasing, Http2Mode,
+    PlannedTransport, ProfileId,
 };
 #[cfg(feature = "http2")]
 pub use profile::{H2Registry, H2RequestRegistry};

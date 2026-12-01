@@ -14,7 +14,7 @@
 //! `t13d1312h2_…` for the stream offer).
 //!
 //! Serialization is fallible: a hello that cannot be encoded on the wire is
-//! refused, never truncated ([`INV-TLS-07`]).
+//! refused, never truncated (`[INV-TLS-07]`).
 
 use thiserror::Error;
 
@@ -607,7 +607,7 @@ impl ClientHello {
     ///
     /// - record version 0x0301, `legacy_version` 0x0303;
     /// - 13 cipher suites in Go's offer order, including the four CBC suites
-    ///   a rustls profile can never offer ([`INV-TLS-04`]'s motivation);
+    ///   a rustls profile can never offer (`[INV-TLS-04]`'s motivation);
     /// - 12 extensions in BoringSSL's fixed order: `server_name`,
     ///   `ec_point_formats`, `renegotiation_info`, `extended_master_secret`,
     ///   `signed_certificate_timestamp`, `status_request`,
@@ -730,7 +730,7 @@ pub struct GoIdentity<'a> {
     /// then `x25519` (`0x001d`) for the measured hello.
     pub key_shares: Vec<KeyShareEntry>,
     /// The cipher offer; `None` is the measured 13-suite Go list. A profile
-    /// may narrow it, never below what the engine completes ([`INV-TLS-06`]).
+    /// may narrow it, never below what the engine completes (`[INV-TLS-06]`).
     pub cipher_suites: Option<&'a [u16]>,
     /// The key-exchange-group offer; `None` is the measured hybrid-first
     /// 7-group list. A narrowed profile's `supported_groups` follows its
@@ -1288,7 +1288,7 @@ impl ClientHelloBlueprint {
     }
 
     /// Materialize a [`ClientHello`] from this blueprint and per-connection
-    /// randomness ([`INV-TLS-11`]).
+    /// randomness (`[INV-TLS-11]`).
     ///
     /// # Errors
     /// Propagates [`HelloError`] if padding measurement fails to serialize

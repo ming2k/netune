@@ -6,7 +6,7 @@
 //! producing an [`Exchange`]: [`crate::Wire`] dials and pools real
 //! connections, [`crate::mock::Mock`] answers from a script. A new protocol,
 //! or a new way of faking one, is a new implementation of [`RoundTrip`] or of
-//! [`BodySource`], never a new branch in the client ([`INV-EXCHANGE-01`]).
+//! [`BodySource`], never a new branch in the client (`[INV-EXCHANGE-01]`).
 //!
 //! The seam is deliberately at the *request* level rather than the byte
 //! level. A byte-level fake has to speak a wire protocol to say "answer 503";
@@ -226,6 +226,10 @@ pub struct Request {
     pub head: RequestHead,
     /// Buffered or streaming request payload.
     pub body: RequestBody,
+    /// Header names the client stamped into `head` itself, in stamping
+    /// order — the provenance that separates "the transport's own header"
+    /// from "the application's header" ([`Request::transport_stamped`]).
+    transport_stamped: Vec<String>,
 }
 
 impl Request {
@@ -234,6 +238,35 @@ impl Request {
         Self {
             head,
             body: body.into(),
+            transport_stamped: Vec::new(),
+        }
+    }
+
+    /// The header names the client stamped into this request's head itself,
+    /// lower-cased, in stamping order.
+    ///
+    /// Go's `net/http` keeps the transport's own headers apart from the
+    /// application's: its default `user-agent` is written into a fixed tail
+    /// after the header map it iterates, while an application-set value of
+    /// the same name stays inside the map. Wire profiles pin only the former
+    /// ([ADR-0046]). The client records its default `user-agent` here; the
+    /// wire-level stamps (`content-length`, the gzip offer) are decided per
+    /// protocol at write time and never touch the request. A
+    /// caller-constructed request starts empty: every header in its head is
+    /// application-set by definition.
+    #[must_use]
+    pub fn transport_stamped(&self) -> &[String] {
+        &self.transport_stamped
+    }
+
+    /// Record that the client stamped `name` itself. Idempotent per name.
+    pub(crate) fn mark_transport_stamped(&mut self, name: &str) {
+        if !self
+            .transport_stamped
+            .iter()
+            .any(|stamped| stamped.eq_ignore_ascii_case(name))
+        {
+            self.transport_stamped.push(name.to_ascii_lowercase());
         }
     }
 
@@ -244,7 +277,7 @@ impl Request {
     /// request that carries an `Idempotency-Key`: the caller has told the
     /// origin how to de-duplicate it. Everything else — a bare `POST` above
     /// all — is replayed only when the peer itself says it did not process the
-    /// request ([`INV-TRANSPORT-06`]).
+    /// request (`[INV-TRANSPORT-06]`).
     pub fn is_replay_safe(&self) -> bool {
         if !self.body.can_replay() {
             return false;

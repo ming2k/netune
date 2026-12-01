@@ -172,6 +172,11 @@ impl H2ClientSession {
 
     /// Open a new HTTP/2 stream, writing its request `HEADERS` (and optional
     /// buffered body) through the connection driver.
+    ///
+    /// Every header in `extra_headers` that belongs to the request profile's
+    /// transport tail is treated as transport-stamped — the request a caller
+    /// composes when it writes the head explicitly. A caller that tracks
+    /// provenance passes it to [`Self::open_request_stamped`].
     #[allow(clippy::too_many_arguments)]
     pub async fn open_request(
         &self,
@@ -181,6 +186,40 @@ impl H2ClientSession {
         scheme: &str,
         path: &str,
         extra_headers: &[(String, String)],
+        initial_body: Option<Bytes>,
+        streaming_body: bool,
+        request_profile: &H2RequestProfile,
+    ) -> Result<(Option<H2RequestSender>, H2HeadFuture, H2StreamReader), H2Error> {
+        self.open_request_stamped(
+            permit,
+            method,
+            authority,
+            scheme,
+            path,
+            extra_headers,
+            crate::fingerprint::GO_TRANSPORT_TAIL,
+            initial_body,
+            streaming_body,
+            request_profile,
+        )
+        .await
+    }
+
+    /// [`Self::open_request`] with explicit provenance: `transport_stamped`
+    /// names the headers the transport wrote itself, which the request
+    /// profile pins into its transport tail; a same-named header the
+    /// application set stays an ordinary entry
+    /// (see [`H2RequestProfile::order_regular_headers`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_request_stamped<S: AsRef<str>>(
+        &self,
+        permit: Option<H2StreamPermit>,
+        method: &str,
+        authority: &str,
+        scheme: &str,
+        path: &str,
+        extra_headers: &[(String, String)],
+        transport_stamped: &[S],
         initial_body: Option<Bytes>,
         streaming_body: bool,
         request_profile: &H2RequestProfile,
@@ -203,6 +242,10 @@ impl H2ClientSession {
             scheme: scheme.to_owned(),
             path: path.to_owned(),
             extra_headers: extra_headers.to_vec(),
+            transport_stamped: transport_stamped
+                .iter()
+                .map(|name| name.as_ref().to_owned())
+                .collect(),
             initial_body,
             streaming_body,
             request_profile: *request_profile,
@@ -411,6 +454,10 @@ struct OpenRequestCmd {
     scheme: String,
     path: String,
     extra_headers: Vec<(String, String)>,
+    /// The tail-eligible header names the transport stamped itself for this
+    /// request (see `wire::h2`'s stamping rules). Pinned into the profile's
+    /// fixed tail; caller-set names of the same header stay in the map.
+    transport_stamped: Vec<String>,
     initial_body: Option<Bytes>,
     streaming_body: bool,
     request_profile: H2RequestProfile,
@@ -638,6 +685,7 @@ async fn handle_cmd<T: AsyncRead + AsyncWrite + Unpin>(
                 scheme,
                 path,
                 extra_headers,
+                transport_stamped,
                 initial_body,
                 streaming_body,
                 request_profile,
@@ -667,6 +715,7 @@ async fn handle_cmd<T: AsyncRead + AsyncWrite + Unpin>(
                 &scheme,
                 &path,
                 &extra_headers,
+                &transport_stamped,
                 &request_profile,
                 client.header_order_seed,
                 stream_id,

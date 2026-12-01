@@ -2,7 +2,7 @@
 //!
 //! Every `unsafe` block and raw C call in `netune-tls` lives in this module so
 //! external audits and sanitizer runs have a single, self-contained boundary to
-//! inspect ([`INV-TLS-05`]).
+//! inspect (`[INV-TLS-05]`).
 //!
 //! The `aws-lc-rs` safe facade covers modern AEAD, HKDF, HMAC, ECDH, ML-KEM
 //! and single-hash TLS 1.2 PRFs (`P_SHA256`, `P_SHA384`). Only the three legacy

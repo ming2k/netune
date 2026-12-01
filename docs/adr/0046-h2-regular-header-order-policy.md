@@ -94,14 +94,18 @@ distribution, never on individual bytes.
   (non-pseudo) header order of an h2 request is a named variant of
   `RegularHeaderOrder` on `H2RequestProfile`, never a boolean, never ambient
   caller accident. *Enforced by*: the type and its exhaustive use in
-  `order_request_headers`.
+  `H2RequestProfile::order_regular_headers`.
 
 - **`[INV-CUSTOM-22]` The Go Profile Does Not Present a Fixed Order**: a
-  request profile named `go-nethttp` emits regular headers in per-request
-  randomized order derived from its seed; two requests on one connection
-  present different orders with probability 1 for three or more headers.
-  *Enforced by*: `H2Fingerprint::go()` construction and the seeded-shuffle
-  tests in `crates/netune-http2`.
+  request profile named `go-nethttp` emits the application's regular headers
+  as a seeded per-request rotation of the caller's order (Go's map-iteration
+  model, collapse rule included), followed by the transport-stamped tail in
+  Go's order. The seed reproduces the order exactly, the multiset never
+  changes, and across a connection the distinct orders vary but never exceed
+  the entry count (amended 2026-12-01; see below).
+  *Enforced by*: `H2Fingerprint::go()` construction and the seeded-rotation
+  tests in `crates/netune-http2` (per-request variation, bounded rotation
+  set, collapse rule).
 
 ## Consequences
 
@@ -139,3 +143,96 @@ distribution, never on individual bytes.
 - Related ADRs: [ADR-0019](0019-connection-plan-and-wire-profile-registry.md),
   [ADR-0020](0020-split-multiplexed-profiles.md)
 - Tests: `crates/netune-http2/src/fingerprint.rs`
+
+## Amendment (2026-12-01): provenance-exact stamping, verified against a real Go runtime
+
+Two further approximations were closed on the same day, and the result is
+now differential-tested against a real Go toolchain.
+
+**1. Provenance.** The tail pins *headers the transport stamped itself*, not
+*header names*. Go keeps the two apart: an application-set `user-agent` or
+`accept-encoding` is an ordinary map entry (it participates in the map
+iteration), while the transport's own default `user-agent`, the
+`accept-encoding: gzip` it offers when the application named none, and the
+`content-length` it computes (ignoring any application-set value) go into
+the fixed tail. `netune::Request` therefore carries a
+`transport_stamped` provenance list, populated where the client stamps
+(`follow`'s default user-agent), and the HTTP/2 wire path applies Go's
+stamping rules itself: it replaces an application-set `content-length`
+with the computed one (Go's `shouldSendReqContentLength`: positive lengths
+always, zero only on POST/PUT/PATCH), offers `accept-encoding: gzip` under
+the same `ClientConfig::accept_encoding_gzip` predicate as HTTP/1.1 (never
+over a caller's encoding, on `HEAD`, or on a `Range` request), and passes
+the stamped names to `H2RequestProfile::order_regular_headers`, the one
+ordering path the encoder and `H2Fingerprint::order_request_headers` share.
+The tail itself is part of the `GoMapRandom` policy, not a separate profile
+field that could disagree with it. A tail name the application set is an
+ordinary map entry. An explicit `raw_headers` head is never stamped.
+
+**2. The stamping rules themselves were settled empirically, not by
+reasoning.** `crates/netune-server/tests/go_h2_oracle.rs`
+(`NETUNE_GO_ORACLE=1`, standard-library Go client, HPACK-decoded field
+order) pins, per scenario: a bodyless GET carries **no** `content-length`;
+an empty POST carries `content-length: 0` as the first tail entry; a
+known-length POST carries `content-length: {len}` ahead of
+`accept-encoding` and the default `user-agent`; an application-set
+`user-agent`/`accept-encoding` stays in the map (observed as a rotation of
+the app's insertion order) and the transport adds **no second**
+`accept-encoding`. The same capture re-verified the connection half of
+`H2Fingerprint::go()` against the live runtime: SETTINGS `(2,0), (4,4194304),
+(5,1048576), (6,10485760)` in Go's `writeSettings` order plus the 1 GiB
+connection `WINDOW_UPDATE`.
+
+The residual on the tail side shrinks to its true remainder: a caller that
+wants its own `user-agent`/`accept-encoding` treated as transport-stamped
+models a different identity and should keep the default stamping — the
+provenance is now a first-class, inspectable fact
+(`Request::transport_stamped()`), not an inference.
+
+[`Request::transport_stamped`]: ../../crates/netune/src/exchange.rs
+
+### The rotation set (same day)
+
+The map order was a second approximation, closed alongside the tail. The
+original emulation shuffled the map headers with a seeded Fisher-Yates — an
+arbitrary permutation. Go's map iterator does not produce arbitrary
+permutations. A map of up to eight entries is a single eight-slot group
+(Swiss-table `internal/runtime/maps` since go1.24; one bucket of the earlier
+`runtime/map.go`, whose growth is likewise guarded past eight keys).
+Insertion with no deletions fills slots `0..n-1` in key order, and each
+iterator draws one random offset `o` in `0..8` and visits slots
+`(o + i) % 8`, skipping empty ones — so **the emitted order is a rotation of
+the insertion order by `o`, collapsing to rotation 0 when `o >= n`** (the
+scan crosses empty slots before wrapping). The boundary and the collapse
+rule are verified against a real Go runtime (go1.27.4): a fresh four-key header
+map iterated 400 times yields exactly 4 distinct orders — all rotations of
+the insertion order, rotation 0 dominating; eight keys yield exactly 8;
+nine keys yield 326 distinct orders in 400 iterations.
+
+That structure is fingerprint-relevant: within one process the set of
+possible orders is at most `n` rotations of one fixed base — never the `n!`
+permutations a shuffle produces — so a regime correlating header order
+across requests from one connection can distinguish an arbitrary shuffler
+from Go by order-set size alone. `GoMapRandom` therefore rotates a fixed
+base (the caller's order, the stand-in for the app's insertion order) by an
+offset drawn the way Go draws it: uniform over `0..8` from a splitmix64
+stream, with the same collapse rule. This is byte-exact for maps of up to
+eight entries — the counts the Go lanes actually carry — and structurally
+faithful beyond: for nine or more entries Go partitions keys across groups
+by its per-process hash seed, which no external observer can reproduce, so
+netune keeps the one-bucket rotation and states the grouping limit.
+
+`[INV-CUSTOM-22]` is restated accordingly: the per-request order is a seeded
+rotation of the caller's order (reproducible, multiset-preserving), the
+distinct-order set across a connection is bounded by the entry count, and
+the collapse rule is part of the contract. The original "different orders
+with probability 1" claim was wrong under the collapse rule and is retired.
+
+The HTTP/1.1 side gains the matching exactness the same day:
+`H1WireProfile` gains a `CallerHeaderSort` policy, and
+`H1WireProfile::antigravity_cli()` selects
+`CallerHeaderSort::CanonicalKey`, reproducing Go `Header.writeSubset`'s rule
+(caller's own headers sorted by canonical key) for every header the profile
+does not pin. Previously unnamed caller headers kept caller-relative order —
+an order a Go transport cannot produce once a connection carries custom
+endpoint headers.

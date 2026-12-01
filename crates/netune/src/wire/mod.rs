@@ -23,7 +23,7 @@
 //!    the request is idempotent or carries an idempotency key
 //!    ([`Request::is_replay_safe`]). Any other request fails with a retryable
 //!    error and the decision goes to the caller, who knows what a duplicate
-//!    would cost ([`INV-TRANSPORT-06`]).
+//!    would cost (`[INV-TRANSPORT-06]`).
 
 mod h1;
 #[cfg(feature = "http2")]
@@ -552,6 +552,25 @@ pub(super) fn request_parts(
         authority.unwrap_or_else(|| fallback_authority.to_string()),
         headers,
     )
+}
+
+/// Whether the transport offers `accept-encoding: gzip` on this request — Go
+/// `net/http`'s rule, shared by the HTTP/1.1 and HTTP/2 paths: the client
+/// opted in ([`ClientConfig::accept_encoding_gzip`]), the caller named no
+/// encoding, the request is not a `Range` request (a gzip offer would make the
+/// byte range address the encoded representation), and it is not `HEAD`.
+///
+/// [`ClientConfig::accept_encoding_gzip`]: crate::ClientConfig::accept_encoding_gzip
+fn offers_gzip(
+    config: &crate::ClientConfig,
+    method: &http::Method,
+    has_accept_encoding: bool,
+    has_range: bool,
+) -> bool {
+    config.accept_encoding_gzip
+        && !has_accept_encoding
+        && !has_range
+        && method != http::Method::HEAD
 }
 
 /// Whether a lowercased field is connection-specific and therefore forbidden

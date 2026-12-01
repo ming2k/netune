@@ -20,7 +20,7 @@
 //! 2. **Record layer and crypto wiring** — landed: [`key_schedule`] (the
 //!    RFC 8446 §7.1 schedule, vectors from RFC 8448) and [`record`] (framing
 //!    plus TLS 1.3 AEAD protection, ciphertexts from RFC 8448). Primitives
-//!    from `aws-lc` ([`INV-TLS-05`]).
+//!    from `aws-lc` (`[INV-TLS-05]`).
 //! 3. **TLS 1.3 client handshake** — landed: [`handshake`] (the sans-IO
 //!    state machine with HelloRetryRequest, certificate-verify checking and
 //!    Finished verification) and [`key_exchange`] (all seven groups,
@@ -34,19 +34,19 @@
 //!    target through `TlsProfile` / `TlsRouterConnector`.
 //! 6. **rustls removal from the egress path** — landed: `netune` carries no
 //!    rustls; the only TLS engine on the TCP-TLS path is this crate
-//!    ([`INV-TLS-04`]).
+//!    (`[INV-TLS-04]`).
 //!
 //! # Boundaries
 //!
 //! - No socket: the engine operates on caller-provided buffers and
 //!   `AsyncRead`/`AsyncWrite` handles; connection establishment stays in the
-//!   orchestrator ([`INV-TLS-08`]).
+//!   orchestrator (`[INV-TLS-08]`).
 //! - No primitive is implemented here: AEAD, CBC+HMAC, HKDF, transcript hash,
 //!   agreement, signature and verification come from `aws-lc`
-//!   ([`INV-TLS-05`]); `ring` is forbidden.
-//! - Never advertise what cannot be completed ([`INV-TLS-06`]): the offer list
+//!   (`[INV-TLS-05]`); `ring` is forbidden.
+//! - Never advertise what cannot be completed (`[INV-TLS-06]`): the offer list
 //!   is derived from the capability list.
-//! - No third-party TLS engine ships on this path ([`INV-TLS-04`]):
+//! - No third-party TLS engine ships on this path (`[INV-TLS-04]`):
 //!   `rustls`/`tokio-rustls` appear only as `dev-dependencies`.
 //!
 //! [`netune-quic`]: https://docs.rs/netune-quic

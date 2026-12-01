@@ -79,6 +79,65 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Materialize the transport-stamped HTTP/2 fields into `extra_headers` and
+/// return the names the transport stamped, in stamping order — the HTTP/2
+/// counterpart of `h1::stamp_transport_headers` ([ADR-0046]).
+///
+/// A header the transport wrote itself is pinned into the request profile's
+/// fixed tail; the same name set by the application stays in the map the
+/// profile orders, which is Go `net/http`'s own provenance rule:
+///
+/// - `content-length`: computed from a known-length body, replacing any
+///   caller value (Go ignores the application's; a mismatched value would
+///   make the request malformed, RFC 9113 §8.1.1). Go's
+///   `shouldSendReqContentLength` rule decides presence: a positive length
+///   is always sent, a zero length only for `POST`, `PUT` and `PATCH` — a
+///   bodyless GET carries none.
+/// - `accept-encoding: gzip`: offered under the same
+///   [`ClientConfig::accept_encoding_gzip`] rule as HTTP/1.1.
+/// - `user-agent`: stamped only when `follow` supplied the client default
+///   ([`Request::transport_stamped`]).
+///
+/// An explicit raw head is the caller's final word, as on HTTP/1.1: nothing
+/// is stamped and nothing is pinned.
+///
+/// [`ClientConfig::accept_encoding_gzip`]: crate::ClientConfig::accept_encoding_gzip
+fn stamp_transport_headers(
+    extra_headers: &mut Vec<(String, String)>,
+    request: &Request,
+    config: &crate::ClientConfig,
+) -> Vec<String> {
+    let mut stamped = Vec::new();
+    if request.head.raw_headers.is_some() {
+        return stamped;
+    }
+    // `request_parts` lower-cases every field name.
+    let carries =
+        |headers: &[(String, String)], wanted: &str| headers.iter().any(|(name, _)| name == wanted);
+    if let Some(len) = request.body.known_len()
+        && (len > 0
+            || matches!(
+                request.head.method,
+                http::Method::POST | http::Method::PUT | http::Method::PATCH
+            ))
+    {
+        extra_headers.retain(|(name, _)| name != "content-length");
+        extra_headers.push(("content-length".to_owned(), len.to_string()));
+        stamped.push("content-length".to_owned());
+    }
+    if super::offers_gzip(
+        config,
+        &request.head.method,
+        carries(extra_headers, "accept-encoding"),
+        carries(extra_headers, "range"),
+    ) {
+        extra_headers.push(("accept-encoding".to_owned(), "gzip".to_owned()));
+        stamped.push("accept-encoding".to_owned());
+    }
+    stamped.extend(request.transport_stamped().iter().cloned());
+    stamped
+}
+
 /// Open a stream on a live [`H2ClientSession`], drive its request body (buffered
 /// or streamed), await the response head under `response_head_timeout`, and
 /// hand back the unread response stream.
@@ -99,11 +158,12 @@ pub(super) async fn exchange_on_session(
     } else {
         "http"
     };
-    let (authority, extra_headers) =
+    let (authority, mut extra_headers) =
         super::request_parts(&request.head, super::host_field_value(&plan.target));
+    let stamped = stamp_transport_headers(&mut extra_headers, request, attempt.config);
+    let request_profile = plan.h2_request().unwrap_or(*session.request_profile());
 
     recorder.mark(EventKind::RequestWriteStart, 0, 0);
-    let request_profile = plan.h2_request().unwrap_or(*session.request_profile());
     let stream_source = request.body.take_stream()?;
     let streaming_body = stream_source.is_some();
     let initial_body = if streaming_body {
@@ -117,13 +177,14 @@ pub(super) async fn exchange_on_session(
     let initial_len = initial_body.as_ref().map_or(0, Bytes::len);
 
     let (sender, head_fut, mut reader) = session
-        .open_request(
+        .open_request_stamped(
             Some(permit),
             request.head.method.as_str(),
             &authority,
             scheme,
             &request.head.target,
             &extra_headers,
+            &stamped,
             initial_body,
             streaming_body,
             &request_profile,
@@ -428,6 +489,102 @@ mod tests {
     use super::*;
     use http::Method;
     use netune_http1::RequestHead;
+
+    fn stamp(request: &Request, gzip: bool) -> (Vec<(String, String)>, Vec<String>) {
+        let config = crate::ClientConfig::default().with_accept_encoding_gzip(gzip);
+        let (_, mut fields) = request_parts(&request.head, "target.example");
+        let stamped = stamp_transport_headers(&mut fields, request, &config);
+        (fields, stamped)
+    }
+
+    fn value<'a>(fields: &'a [(String, String)], wanted: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Go's `shouldSendReqContentLength`: a positive length is always sent
+    /// and replaces any caller value; a zero length only on POST/PUT/PATCH.
+    #[test]
+    fn content_length_follows_the_go_transport_rule() {
+        let post = Request::new(
+            RequestHead::new(Method::POST, "/p").with_header("content-length", "99"),
+            Bytes::from_static(b"{}"),
+        );
+        let (fields, stamped) = stamp(&post, false);
+        assert_eq!(value(&fields, "content-length"), Some("2"));
+        assert_eq!(
+            fields.iter().filter(|(n, _)| n == "content-length").count(),
+            1
+        );
+        assert_eq!(stamped, ["content-length"]);
+
+        let get = Request::new(RequestHead::new(Method::GET, "/"), RequestBody::Empty);
+        let (fields, stamped) = stamp(&get, false);
+        assert_eq!(
+            value(&fields, "content-length"),
+            None,
+            "a bodyless GET has none"
+        );
+        assert!(stamped.is_empty());
+
+        let empty_post = Request::new(RequestHead::new(Method::POST, "/"), RequestBody::Empty);
+        let (fields, _) = stamp(&empty_post, false);
+        assert_eq!(value(&fields, "content-length"), Some("0"));
+
+        let empty_delete = Request::new(RequestHead::new(Method::DELETE, "/"), RequestBody::Empty);
+        let (fields, _) = stamp(&empty_delete, false);
+        assert_eq!(value(&fields, "content-length"), None);
+    }
+
+    /// The gzip offer shares HTTP/1.1's rule: opt-in, never over a caller's
+    /// encoding, never on HEAD or a Range request.
+    #[test]
+    fn gzip_offer_shares_the_http1_rule() {
+        let get = Request::new(RequestHead::new(Method::GET, "/"), RequestBody::Empty);
+        assert_eq!(
+            value(&stamp(&get, false).0, "accept-encoding"),
+            None,
+            "off by default"
+        );
+        let (fields, stamped) = stamp(&get, true);
+        assert_eq!(value(&fields, "accept-encoding"), Some("gzip"));
+        assert_eq!(stamped, ["accept-encoding"]);
+
+        let caller = Request::new(
+            RequestHead::new(Method::GET, "/").with_header("accept-encoding", "identity"),
+            RequestBody::Empty,
+        );
+        let (fields, stamped) = stamp(&caller, true);
+        assert_eq!(value(&fields, "accept-encoding"), Some("identity"));
+        assert!(
+            stamped.is_empty(),
+            "an application-set encoding is not stamped"
+        );
+
+        let head = Request::new(RequestHead::new(Method::HEAD, "/"), RequestBody::Empty);
+        assert_eq!(value(&stamp(&head, true).0, "accept-encoding"), None);
+        let range = Request::new(
+            RequestHead::new(Method::GET, "/").with_header("range", "bytes=0-9"),
+            RequestBody::Empty,
+        );
+        assert_eq!(value(&stamp(&range, true).0, "accept-encoding"), None);
+    }
+
+    /// An explicit raw head is the caller's final word on HTTP/2 too.
+    #[test]
+    fn a_raw_head_is_never_stamped() {
+        let mut head = RequestHead::new(Method::POST, "/p");
+        head.raw_headers = Some(vec![("Content-Type".into(), "text/plain".into())]);
+        let raw = Request::new(head, Bytes::from_static(b"abc"));
+        let (fields, stamped) = stamp(&raw, true);
+        assert_eq!(
+            fields,
+            [("content-type".to_owned(), "text/plain".to_owned())]
+        );
+        assert!(stamped.is_empty());
+    }
 
     #[test]
     fn a_host_header_becomes_the_authority_instead_of_a_regular_field() {

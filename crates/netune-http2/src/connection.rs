@@ -670,13 +670,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> H2Connection<T> {
     }
 
     /// Write one frame, splitting nothing: a frame's payload must already respect the peer's
-    /// maximum, which [`Self::write_header_block`] and [`Self::write_data`] take care of.
+    /// maximum, which `write_header_block` and `write_data` take care of.
     ///
     /// The write is bounded by [`Self::set_write_deadline`] when one was set. A peer that opens its
     /// receive window one byte at a time must not be able to hold a stream slot (or the whole
     /// connection) for the length of a handler timeout, and this is the only place a byte reaches the
     /// wire — so it is the only place the bound has to be enforced.
-    pub(crate) async fn write_frame(&mut self, frame: &Frame) -> Result<(), H2Error> {
+    ///
+    /// Public because [`Self::read_frame`] is: a caller driving the low-level
+    /// connection directly (interop oracles, protocol tooling) needs both
+    /// directions; the session types remain the production paths.
+    pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), H2Error> {
         let bytes = frame.encode();
         self.write_bytes(&bytes).await
     }
@@ -700,7 +704,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> H2Connection<T> {
         }
     }
 
-    pub(crate) async fn flush(&mut self) -> Result<(), H2Error> {
+    /// Flush the buffered egress bytes to the transport.
+    pub async fn flush(&mut self) -> Result<(), H2Error> {
         match self.write_deadline {
             Some(deadline) => match tokio::time::timeout(deadline, self.stream.flush()).await {
                 Ok(result) => Ok(result?),

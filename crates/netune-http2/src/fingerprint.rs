@@ -33,10 +33,14 @@ pub enum PseudoHeaderOrder {
 /// ([ADR-0046](https://github.com/ming2k/netune/blob/main/docs/adr/0046-h2-regular-header-order-policy.md)).
 ///
 /// The order is named policy, never ambient caller accident
-/// ([`INV-CUSTOM-21`]). Note the honesty boundary for [`RegularHeaderOrder::GoMapRandom`]:
-/// it matches Go's behaviour as a *distribution*, not as any single capture —
-/// no one request matches any captured request, and Go's own requests have the
-/// same property.
+/// (`[INV-CUSTOM-21]`). Note the honesty boundary for [`RegularHeaderOrder::GoMapRandom`]:
+/// the rotation model reproduces Go's *structure* — a fixed per-process
+/// base order and a bounded rotation set — and is byte-exact for maps
+/// small enough to hold in one bucket (≤8 entries, verified against a real
+/// Go runtime); bucket *grouping* for
+/// larger maps depends on Go's per-process hash seed, which is
+/// unobservable. The transport-stamped tail (see
+/// [`H2RequestProfile::order_regular_headers`]) is exact, not sampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegularHeaderOrder {
     /// Emit regular headers in the caller's order, unchanged. The right
@@ -44,11 +48,21 @@ pub enum RegularHeaderOrder {
     /// controls explicitly (browsers), and the escape hatch for a caller
     /// that wants exact control.
     CallerOrder,
-    /// Shuffle regular headers per request, emulating Go `net/http`'s
-    /// map-iteration order. The seed is the connection's header-order seed
-    /// mixed with the stream id, so two requests on one connection present
-    /// different orders ([`INV-CUSTOM-22`]). The same seed yields the same
-    /// order: every wire decision is reproducible.
+    /// Vary regular headers per request, emulating Go `net/http`'s
+    /// map-iteration order. Go's iterator draws one random offset per request
+    /// and walks slots from it, so the emitted order is a
+    /// **rotation of the insertion order** (collapsing to the insertion
+    /// order itself when the offset lands past the entry count) — the
+    /// per-request variation is a bounded rotation set, never an arbitrary
+    /// permutation. The seed is the connection's header-order seed mixed
+    /// with the stream id, so two requests on one connection can present
+    /// different rotations (`[INV-CUSTOM-22]`). The same seed yields the
+    /// same order: every wire decision is reproducible.
+    ///
+    /// The policy also carries Go's transport-stamped tail: the headers Go's
+    /// transport writes itself (`internal/httpcommon.EncodeHeaders`) follow
+    /// the map in a fixed order — `content-length`, `accept-encoding`,
+    /// `user-agent` — and are never rotated.
     GoMapRandom,
     /// Emit regular headers in a fixed declared order; headers not named in
     /// the list keep their relative order after the named ones.
@@ -96,9 +110,15 @@ pub struct H2RequestProfile {
     pub name: &'static str,
     /// Pseudo-header emission order for `HEADERS`.
     pub pseudo_headers_order: PseudoHeaderOrder,
-    /// How regular (non-pseudo) headers are ordered ([`INV-CUSTOM-21`]).
+    /// How regular (non-pseudo) headers are ordered (`[INV-CUSTOM-21]`).
     pub regular_header_order: RegularHeaderOrder,
 }
+
+/// The headers Go's transport stamps after the application's header map, in
+/// Go's order (`internal/httpcommon.EncodeHeaders`): the computed
+/// `content-length`, the `accept-encoding: gzip` offer, and the default
+/// `user-agent`. Part of [`RegularHeaderOrder::GoMapRandom`]'s contract.
+pub(crate) const GO_TRANSPORT_TAIL: &[&str] = &["content-length", "accept-encoding", "user-agent"];
 
 impl H2RequestProfile {
     /// Construct a custom HTTP/2 request header-ordering profile.
@@ -112,6 +132,70 @@ impl H2RequestProfile {
             pseudo_headers_order,
             regular_header_order,
         }
+    }
+
+    /// Order one request's regular (non-pseudo) headers by this profile's
+    /// [`RegularHeaderOrder`] policy — the single ordering path the session
+    /// encoder and [`H2Fingerprint::order_request_headers`] share.
+    ///
+    /// `stamped` names the headers the *transport* wrote for this request
+    /// (Go: the `content-length` it computed, the `accept-encoding: gzip` it
+    /// offered, the default `user-agent` it supplied). Under
+    /// [`RegularHeaderOrder::GoMapRandom`] those that belong to Go's
+    /// transport tail are pinned after the map, in Go's order, and never
+    /// rotated; a tail name the *application* set is an ordinary map entry
+    /// and rotates like any other. Absent names are skipped — Go writes only
+    /// what it has. The other policies model stacks without such a tail and
+    /// ignore `stamped`.
+    ///
+    /// `seed` is the request seed: the connection's header-order seed mixed
+    /// with the stream id (`seed ^ stream_id`), so requests on one connection
+    /// vary and a fixed seed reproduces the exact order (`[INV-CUSTOM-22]`).
+    pub fn order_regular_headers<'a, S: AsRef<str>>(
+        &self,
+        extra_headers: &'a [(String, String)],
+        stamped: &[S],
+        seed: u64,
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut regular: Vec<(&'a str, &'a str)> = extra_headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        match self.regular_header_order {
+            RegularHeaderOrder::CallerOrder => {}
+            RegularHeaderOrder::GoMapRandom => {
+                // Extract the tail by *ordered* removal so the remainder keeps
+                // the caller's relative order (a `swap_remove` would permute
+                // it and break the rotation semantics), rotate the remainder
+                // like Go's map iterator, then re-attach the tail.
+                let mut tail = Vec::with_capacity(GO_TRANSPORT_TAIL.len());
+                for tail_name in GO_TRANSPORT_TAIL {
+                    if !stamped
+                        .iter()
+                        .any(|name| name.as_ref().eq_ignore_ascii_case(tail_name))
+                    {
+                        continue;
+                    }
+                    if let Some(index) = regular
+                        .iter()
+                        .position(|(name, _)| name.eq_ignore_ascii_case(tail_name))
+                    {
+                        tail.push(regular.remove(index));
+                    }
+                }
+                rotate_like_go_map(&mut regular, seed);
+                regular.extend(tail);
+            }
+            RegularHeaderOrder::Fixed(names) => {
+                regular.sort_by_key(|(name, _)| {
+                    names
+                        .iter()
+                        .position(|candidate| candidate.eq_ignore_ascii_case(name))
+                        .unwrap_or(names.len())
+                });
+            }
+        }
+        regular
     }
 }
 
@@ -226,20 +310,25 @@ impl H2Fingerprint {
     /// - pseudo-headers in Go's order: `:authority`, `:method`, `:path`,
     ///   `:scheme` (Go `internal/httpcommon.EncodeHeaders`; 1.5.12 capture:
     ///   exact).
-    /// - **regular headers are randomized per request** ([`RegularHeaderOrder::GoMapRandom`]):
-    ///   Go iterates the caller's `http.Header` map for everything the
-    ///   application set, so every request carries a fresh order. The
-    ///   transport-stamped headers follow *after* the map in a fixed tail
-    ///   (Go's `EncodeHeaders` writes `content-length`, then
-    ///   `accept-encoding: gzip`, then the default `user-agent`) — a caller
-    ///   that passes those as ordinary headers here shuffles them too, which
-    ///   is the one place this model is coarser than the captured client.
-    ///   The request seed is the connection's header-order seed mixed with
-    ///   the stream id, so the sequence is reproducible from a fixed seed
-    ///   and differs between requests on one connection
-    ///   ([`INV-CUSTOM-22`]). This matches Go's behaviour as a
-    ///   *distribution*, not as any single capture — the same is true of
-    ///   Go's own requests.
+    /// - **regular headers follow Go's map-iteration model per request**
+    ///   ([`RegularHeaderOrder::GoMapRandom`]): Go iterates the caller's
+    ///   `http.Header` map for the application's own headers, and its
+    ///   iterator walks the map's cells from a per-request random offset —
+    ///   so the order is a rotation of a fixed base, varying per request,
+    ///   not an arbitrary permutation. The headers the transport stamps are
+    ///   **not** part of that map: Go's `EncodeHeaders` writes
+    ///   `content-length`, then `accept-encoding: gzip`, then the default
+    ///   `user-agent` in a fixed tail after the map, and this profile pins
+    ///   exactly that tail (see [`H2RequestProfile::order_regular_headers`])
+    ///   — a stamped header is never rotated, and absent names are skipped. (A Go
+    ///   application that sets its own `accept-encoding` or `user-agent`
+    ///   would put those in the map instead; such a caller models a different
+    ///   identity and should register a custom request profile.) The request
+    ///   seed is the connection's header-order seed mixed with the stream
+    ///   id, so the sequence is reproducible from a fixed seed. The model is
+    ///   byte-exact for maps of up to eight entries (verified against a real
+    ///   Go runtime) — the counts the Go lanes
+    ///   actually carry — and structurally faithful beyond.
     ///
     /// Akamai H2 Hash: `2:0,4:4194304,5:1048576,6:10485760|1073741824|0|a,m,p,s`
     pub fn go() -> Self {
@@ -267,11 +356,12 @@ impl H2Fingerprint {
     /// Order the pseudo-headers and regular headers of one request according
     /// to this fingerprint's policy.
     ///
-    /// `seed` is the connection's header-order seed; under
-    /// [`RegularHeaderOrder::GoMapRandom`] it is mixed with the stream id by
-    /// the caller (`seed ^ stream_id`), so two requests on one connection
-    /// present different orders and a fixed seed reproduces the exact
-    /// permutation.
+    /// `seed` is the request seed (see
+    /// [`H2RequestProfile::order_regular_headers`]). Every header in
+    /// `extra_headers` that belongs to the profile's transport tail is
+    /// treated as transport-stamped — the request a caller composes when it
+    /// writes the head explicitly. The client's live wire path passes the
+    /// exact provenance instead.
     pub fn order_request_headers<'a>(
         &self,
         method: &'a str,
@@ -281,67 +371,87 @@ impl H2Fingerprint {
         extra_headers: &'a [(String, String)],
         seed: u64,
     ) -> Vec<(&'a str, &'a str)> {
-        let mut ordered = Vec::with_capacity(4 + extra_headers.len());
-
-        for name in self.request.pseudo_headers_order.names() {
-            match *name {
-                ":method" => ordered.push((":method", method)),
-                ":authority" => ordered.push((":authority", authority)),
-                ":scheme" => ordered.push((":scheme", scheme)),
-                ":path" => ordered.push((":path", path)),
-                _ => {}
-            }
-        }
-
-        let mut regular: Vec<(&str, &str)> = extra_headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
-        apply_regular_header_order(&mut regular, self.request.regular_header_order, seed);
-        ordered.extend(regular);
-
+        let mut ordered = self.request.pseudo_headers_order.order(&[
+            (":method", method),
+            (":authority", authority),
+            (":scheme", scheme),
+            (":path", path),
+        ]);
+        ordered.extend(
+            self.request
+                .order_regular_headers(extra_headers, GO_TRANSPORT_TAIL, seed),
+        );
         ordered
     }
 }
 
-/// Apply a [`RegularHeaderOrder`] policy to regular headers in place.
-pub(crate) fn apply_regular_header_order(
-    regular: &mut [(&str, &str)],
-    order: RegularHeaderOrder,
-    seed: u64,
-) {
-    match order {
-        RegularHeaderOrder::CallerOrder => {}
-        RegularHeaderOrder::GoMapRandom => {
-            shuffle_by_seed(regular, seed);
+impl PseudoHeaderOrder {
+    /// Order the four request pseudo-headers by this policy. A custom order
+    /// that omits one must not silently drop it: whatever was not named
+    /// follows in the input's order.
+    pub(crate) fn order<'a>(&self, pseudo: &[(&'a str, &'a str); 4]) -> Vec<(&'a str, &'a str)> {
+        let mut out = Vec::with_capacity(4);
+        for name in self.names() {
+            if let Some((key, value)) = pseudo.iter().find(|(key, _)| *key == *name) {
+                out.push((*key, *value));
+            }
         }
-        RegularHeaderOrder::Fixed(names) => {
-            regular.sort_by_key(|(name, _)| {
-                names
-                    .iter()
-                    .position(|candidate| candidate.eq_ignore_ascii_case(name))
-                    .unwrap_or(names.len())
-            });
+        for (key, value) in pseudo {
+            if !out.iter().any(|(existing, _)| existing == key) {
+                out.push((*key, *value));
+            }
         }
+        out
     }
 }
 
-/// Shuffle deterministically: Fisher-Yates driven by a splitmix64 stream.
+/// Emulate Go's map iteration over the caller's header map.
 ///
-/// The PRNG is an emulation choice, not a claim about Go's `math/rand`: what
-/// is emulated is *per-request variation over the same multiset*, and that is
-/// what the tests pin.
-pub(crate) fn shuffle_by_seed<T>(items: &mut [T], seed: u64) {
-    let mut state = seed;
-    for index in (1..items.len()).rev() {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let swap_with = (z % (index as u64 + 1)) as usize;
-        items.swap(index, swap_with);
-    }
+/// Go does not emit an arbitrary permutation. A map of up to eight entries
+/// is a single eight-slot group (Swiss-table `internal/runtime/maps` since
+/// go1.24; one bucket of the earlier `runtime/map.go`, whose growth is
+/// likewise guarded past eight keys). Insertion with no deletions fills
+/// slots `0..n-1` in key order, and each iterator draws one random offset
+/// `o` in `0..8` and visits slots `(o + i) % 8`, skipping empty ones. The
+/// emitted order is therefore a **rotation of the insertion order** by `o`,
+/// collapsing to rotation 0 whenever `o >= n` (slots `n..7` are empty and
+/// the scan reaches them before wrapping).
+///
+/// That structure is the fingerprint-relevant property: within one process
+/// the set of possible orders is at most `n` rotations of one fixed base
+/// order — never the `n!` permutations an arbitrary shuffle produces, so a
+/// regime correlating header order across requests can tell the difference.
+/// netune therefore rotates a fixed base (the caller's order, the stand-in
+/// for the app's insertion order) by an offset drawn the way Go draws it:
+/// uniform over `0..8` from a splitmix64 stream, with the same `o >= n`
+/// collapse.
+///
+/// Verified against a real Go runtime (go1.27.4): a fresh four-key header
+/// map iterated 400 times
+/// yields exactly 4 distinct orders — all rotations of the insertion order,
+/// with rotation 0 dominating (the collapse rule); eight keys yield exactly
+/// 8; nine keys — one entry past the single group — yield 326 distinct orders in
+/// 400 iterations, confirming both the boundary and the collapse.
+///
+/// Beyond eight entries Go partitions keys across buckets by its
+/// per-process hash seed, which no external observer can reproduce; netune
+/// keeps the one-bucket rotation for every size — structurally faithful
+/// (fixed base, finite rotation set, exact collapse rule) and byte-exact
+/// for the header counts the Go-profile lanes actually carry. The limit is
+/// stated, not hidden.
+fn rotate_like_go_map<T>(items: &mut [T], seed: u64) {
+    let state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let cell_offset = (z & 7) as usize;
+    let rotation = if cell_offset < items.len() {
+        cell_offset
+    } else {
+        0
+    };
+    items.rotate_left(rotation);
 }
 
 #[cfg(test)]
@@ -413,45 +523,89 @@ mod tests {
         assert_eq!(headers[1], (":method", "POST"));
         assert_eq!(headers[2], (":path", "/v1internal:loadCodeAssist"));
         assert_eq!(headers[3], (":scheme", "https"));
-        // Regular headers follow the go-nethttp policy: per-request randomized
-        // order over the same multiset ([INV-CUSTOM-22]).
+        // The application's own headers are the shuffled map; the
+        // transport-stamped `accept-encoding: gzip` is pinned at the tail,
+        // exactly where Go's EncodeHeaders puts it.
         assert_eq!(headers.len(), 7);
-        let mut regular: Vec<&str> = headers[4..].iter().map(|(name, _)| *name).collect();
-        regular.sort_unstable();
+        let mut middle: Vec<&str> = headers[4..6].iter().map(|(name, _)| *name).collect();
+        middle.sort_unstable();
+        assert_eq!(middle, ["authorization", "content-type"]);
         assert_eq!(
-            regular,
-            ["accept-encoding", "authorization", "content-type"]
+            headers[6],
+            ("accept-encoding", "gzip"),
+            "the transport-stamped header is the fixed tail, never shuffled"
         );
     }
 
-    /// [INV-CUSTOM-22]: the go-nethttp profile randomizes regular-header order
-    /// per request. Same seed, same permutation; different request seed (the
-    /// client mixes the stream id in), different permutation; and the
-    /// multiset never changes.
+    /// [INV-CUSTOM-22]: the go-nethttp profile varies the caller's map
+    /// headers per request the way Go's map iterator does — a rotation of
+    /// the caller's order by a per-request offset — while the
+    /// transport-stamped tail stays fixed. Same seed, same rotation;
+    /// different request seed (the client mixes the stream id in), a
+    /// different rotation; the multiset never changes, and the offset's
+    /// collapse rule (offset >= n → insertion order) is honored.
     #[test]
     fn go_regular_header_order_varies_per_request_and_is_reproducible() {
         let fp = H2Fingerprint::go();
         let extra = [
             ("authorization".to_string(), "Bearer x".to_string()),
             ("content-type".to_string(), "application/json".to_string()),
+            ("x-trace-id".to_string(), "t-1".to_string()),
+            ("x-app-version".to_string(), "2026.1".to_string()),
             ("accept-encoding".to_string(), "gzip".to_string()),
             ("user-agent".to_string(), "Go-http-client/2.0".to_string()),
         ];
+        let map_names = |headers: &[_]| {
+            headers[4..8]
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+        };
 
+        // Offsets for these seeds, derived the way `rotate_like_go_map`
+        // derives them (splitmix stream, `& 7`): seed 7 -> 7, 7^1 = 6 -> 0,
+        // 7^3 = 4 -> 2. Offsets 6 and 7 are past the four-entry map, so they
+        // collapse to rotation 0 — the insertion order itself, exactly what
+        // a Go iterator scanning empty cells before wrapping produces.
         let first = fp.order_request_headers("POST", "a", "https", "/p", &extra, 7);
         let first_again = fp.order_request_headers("POST", "a", "https", "/p", &extra, 7);
+        assert_eq!(first, first_again, "a seed reproduces the exact rotation");
         assert_eq!(
-            first, first_again,
-            "a seed reproduces the exact permutation"
+            map_names(&first),
+            [
+                "authorization",
+                "content-type",
+                "x-trace-id",
+                "x-app-version"
+            ],
+            "seed 7 draws offset 7 >= 4: the insertion order itself"
         );
 
-        // stream 1 vs stream 3 on the same connection seed: different orders
-        // (over four headers a fixed order is the outlier we must not be).
         let stream_one = fp.order_request_headers("POST", "a", "https", "/p", &extra, 7 ^ 1);
+        assert_eq!(
+            map_names(&stream_one),
+            [
+                "authorization",
+                "content-type",
+                "x-trace-id",
+                "x-app-version"
+            ],
+            "seed 6 draws offset 6 >= 4: collapses to rotation 0 as well"
+        );
         let stream_three = fp.order_request_headers("POST", "a", "https", "/p", &extra, 7 ^ 3);
-        assert_ne!(stream_one[4..], stream_three[4..]);
+        assert_eq!(
+            map_names(&stream_three),
+            [
+                "x-trace-id",
+                "x-app-version",
+                "authorization",
+                "content-type"
+            ],
+            "seed 4 draws offset 2: rotation 2 of the insertion order"
+        );
 
-        // The multiset is preserved by every permutation.
+        // The multiset is preserved by every rotation, and the stamped
+        // tail keeps Go's fixed order in every one of them.
         for headers in [first, stream_one, stream_three] {
             let mut names: Vec<&str> = headers[4..].iter().map(|(name, _)| *name).collect();
             names.sort_unstable();
@@ -461,10 +615,96 @@ mod tests {
                     "accept-encoding",
                     "authorization",
                     "content-type",
-                    "user-agent"
+                    "user-agent",
+                    "x-app-version",
+                    "x-trace-id"
                 ]
             );
+            assert_eq!(
+                headers[8..],
+                [
+                    ("accept-encoding", "gzip"),
+                    ("user-agent", "Go-http-client/2.0")
+                ],
+                "the stamped tail is content-length-order: accept-encoding, then user-agent"
+            );
         }
+    }
+
+    /// The rotation set is the fingerprint-relevant property Go's map
+    /// iteration has and an arbitrary shuffle lacks: within one connection,
+    /// every emitted order is a rotation of one fixed base order, so the
+    /// distinct orders never exceed the entry count. A Fisher-Yates shuffle
+    /// would fail this; a regime correlating order across requests cannot
+    /// distinguish netune from Go by order-set size.
+    #[test]
+    fn go_orders_across_a_connection_are_rotations_of_one_base() {
+        let fp = H2Fingerprint::go();
+        let extra = [
+            ("authorization".to_string(), "Bearer x".to_string()),
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-trace-id".to_string(), "t-1".to_string()),
+            ("x-app-version".to_string(), "2026.1".to_string()),
+        ];
+        let base: Vec<&str> = extra.iter().map(|(name, _)| name.as_str()).collect();
+
+        let mut distinct: Vec<Vec<&str>> = Vec::new();
+        for stream_id in 1..=64u64 {
+            let headers =
+                fp.order_request_headers("POST", "a", "https", "/p", &extra, 0xC0FFEE ^ stream_id);
+            let map: Vec<&str> = headers[4..8].iter().map(|(name, _)| *name).collect();
+            // Every emitted order is a rotation of the caller's order.
+            let rotation = base
+                .iter()
+                .position(|name| *name == map[0])
+                .expect("the first header is one of the map's own");
+            let rotated: Vec<&str> = base[rotation..]
+                .iter()
+                .chain(base[..rotation].iter())
+                .copied()
+                .collect();
+            assert_eq!(
+                map, rotated,
+                "stream {stream_id}: the order is rotation {rotation} of the base"
+            );
+            if !distinct.contains(&map) {
+                distinct.push(map);
+            }
+        }
+        assert!(
+            distinct.len() <= base.len(),
+            "at most n distinct orders across a connection (Go's rotation set), got {}",
+            distinct.len()
+        );
+        assert!(
+            distinct.len() >= 2,
+            "the orders vary across requests, not one fixed order"
+        );
+    }
+
+    /// The stamped tail skips names the request does not carry and keeps the
+    /// profile's declared order among those it does (`content-length` before
+    /// `accept-encoding` before `user-agent`) — Go writes only what it has.
+    #[test]
+    fn go_stamped_tail_skips_absent_names_and_keeps_declared_order() {
+        let fp = H2Fingerprint::go();
+        let extra = [
+            ("user-agent".to_string(), "Go-http-client/2.0".to_string()),
+            ("content-type".to_string(), "application/json".to_string()),
+            ("content-length".to_string(), "12".to_string()),
+            ("authorization".to_string(), "Bearer x".to_string()),
+        ];
+        let headers = fp.order_request_headers("POST", "a", "https", "/p", &extra, 3);
+        let names: Vec<&str> = headers[4..].iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), 4);
+        assert_eq!(
+            names[2..],
+            ["content-length", "user-agent"],
+            "content-length then user-agent, accept-encoding skipped"
+        );
+        let mut middle: Vec<&str> = names[..2].to_vec();
+        middle.sort_unstable();
+        assert_eq!(middle, ["authorization", "content-type"]);
     }
 
     /// [INV-CUSTOM-21]: `Fixed` is a named policy — named headers lead in the

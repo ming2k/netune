@@ -4,7 +4,7 @@
 //! `aws_lc_rs::hkdf`, HKDF-Extract as the RFC 5869 §2.2 HMAC identity
 //! (`PRK = HMAC-Hash(salt, IKM)`) signed by `aws_lc_rs::hmac`, and the
 //! transcript hash through `aws_lc_rs::digest`. No construction in this
-//! module implements a cipher, a hash, or HMAC itself ([`INV-TLS-05`]).
+//! module implements a cipher, a hash, or HMAC itself (`[INV-TLS-05]`).
 //!
 //! The surface mirrors RFC 8446 §7.1 exactly, so an implementation can be
 //! checked incrementally against RFC 8448, which publishes every
@@ -158,7 +158,7 @@ impl Secret {
     }
 
     /// HKDF-Expand-Label (RFC 8446 §7.1): the `tls13 `-prefixed, length-
-    /// prefixed label wire format over [`Secret::expand`].
+    /// prefixed label wire format over `Secret::expand`.
     ///
     /// # Errors
     /// [`ScheduleError::Expand`] when the primitive refuses the length.

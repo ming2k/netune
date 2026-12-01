@@ -37,7 +37,7 @@ use crate::handshake::{DEFAULT_HANDSHAKE_TIMEOUT, bound};
 use crate::tls_profile::{Preset, TlsProfile};
 
 /// The certificate trust policy the owned engine verifies chains with: the
-/// verifier seam ([`INV-TLS-08`]), re-exported from [`netune_tls`]'s
+/// verifier seam (`[INV-TLS-08]`), re-exported from [`netune_tls`]'s
 /// verifier module (`webpki` is the validator, not a TLS engine).
 pub use netune_tls::verifier::Verifier as OwnedVerifier;
 
@@ -196,7 +196,7 @@ impl<C: Connector> TlsRouterConnector<C> {
     /// The owned engine's handshake: bracket `TlsStart`/`TlsEnd`, drive
     /// [`netune_tls`]'s machine over the transport, and hand back the
     /// protected stream as [`Established`] — the same trace shape every
-    /// egress connection records ([`INV-TLS-08`]).
+    /// egress connection records (`[INV-TLS-08]`).
     async fn owned_handshake(
         &self,
         profile: &TlsProfile,
@@ -454,7 +454,7 @@ impl<C: Connector> Connector for TlsRouterConnector<C> {
             return self.inner.connect(target, recorder).await;
         }
         // The engine name is a request-visible identity surface
-        // ([`INV-TLS-09`]); an unknown name is a refusal, never a fallback.
+        // (`[INV-TLS-09]`); an unknown name is a refusal, never a fallback.
         let engine = target.tls_engine();
         if let Some(engine) = engine
             && engine != "rustls"

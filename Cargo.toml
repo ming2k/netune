@@ -1,5 +1,9 @@
 [workspace]
 members = ["crates/*"]
+# The root is itself a (test-only) package, so without this a plain
+# `cargo check` / `clippy` / `doc` at the root would cover only that package
+# and silently skip every crate. Every gate covers the whole workspace.
+default-members = [".", "crates/*"]
 resolver = "2"
 
 # The workspace root is also a test-only package. Cargo cannot compile a

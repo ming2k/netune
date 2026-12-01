@@ -13,11 +13,11 @@
 //! Ownership boundaries:
 //!
 //! - Every cryptographic operation is an `aws-lc` primitive; the state
-//!   machine is protocol ([`INV-TLS-05`]).
+//!   machine is protocol (`[INV-TLS-05]`).
 //! - Certificate trust is the [`ServerCertVerifier`] seam; no verifier, no
 //!   handshake, and no accept-all implementation exists in this crate
-//!   ([`INV-TLS-08`]).
-//! - The engine completes only what it offers ([`INV-TLS-06`]): the
+//!   (`[INV-TLS-08]`).
+//! - The engine completes only what it offers (`[INV-TLS-06]`): the
 //!   negotiated suite must be one of the three TLS 1.3 AEADs, and a server
 //!   that falls back to TLS 1.2 is refused loudly until ADR-0045 step 4
 //!   lands the CBC capability.
@@ -198,7 +198,7 @@ pub enum HandshakeError {
 /// The engine never bypasses verification: a handshake cannot be started
 /// without a verifier, and this crate ships no accept-all implementation —
 /// the trust decision belongs to the consumer that knows the roots it
-/// trusts ([`INV-TLS-08`]).
+/// trusts (`[INV-TLS-08]`).
 pub trait ServerCertVerifier {
     /// Verify the server's chain: `end_entity` and `intermediates` are the
     /// DER certificates in wire order, `server_name` the SNI the hello sent.
@@ -366,7 +366,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
     /// The hello and the shares are bound together: every share must appear
     /// in the hello's `key_share` extension with identical bytes, and every
     /// `key_share` entry must have a generated share — the machine refuses
-    /// to run with an offer it cannot honour ([`INV-TLS-06`]).
+    /// to run with an offer it cannot honour (`[INV-TLS-06]`).
     ///
     /// # Errors
     /// A hello that cannot be serialized, or an offer/share disagreement.
@@ -2039,7 +2039,7 @@ pub(crate) fn suite_params(suite: u16) -> Option<(&'static aead::Algorithm, Hash
 }
 
 /// The verification algorithm a CertificateVerify scheme maps to; the
-/// engine refuses the schemes it cannot verify ([`INV-TLS-06`]).
+/// engine refuses the schemes it cannot verify (`[INV-TLS-06]`).
 fn verification_algorithm(scheme: u16) -> Option<&'static dyn VerificationAlgorithm> {
     use aws_lc_rs::signature as sig;
     Some(match scheme {

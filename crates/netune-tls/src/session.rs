@@ -1,7 +1,7 @@
 //! TLS 1.3 session ticket cache and `NewSessionTicket` parser (RFC 8446 §4.6.1).
 //!
 //! Tickets are keyed by `(server_name, profile_name, alpn)` so two identities
-//! never share a resumption ticket ([`INV-TLS-09`]), and popped on use so
+//! never share a resumption ticket (`[INV-TLS-09]`), and popped on use so
 //! concurrent or sequential handshakes do not link connections via a reused
 //! ticket.
 

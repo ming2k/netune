@@ -6,14 +6,14 @@
 //! - [`Verifier::WebpkiRoots`] — the Mozilla root bundle
 //!   (`webpki-root-certs`) validated by `webpki` (the `rustls-webpki` crate), the standalone X.509
 //!   path validator. A validator is a verifier, not a TLS engine:
-//!   [`INV-TLS-04`] forbids third-party TLS *engines*, not validation
+//!   `[INV-TLS-04]` forbids third-party TLS *engines*, not validation
 //!   primitives.
 //! - [`Verifier::Pinned`] — exactly one anchor certificate; the pinned-CA
 //!   test and corporate-root shape.
 //!
 //! The owned code does not implement signature algorithms or path building:
 //! both are `webpki`'s, driven by `aws-lc`'s verification algorithms
-//! ([`INV-TLS-05`]).
+//! (`[INV-TLS-05]`).
 
 use thiserror::Error;
 

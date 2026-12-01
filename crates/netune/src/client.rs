@@ -182,16 +182,16 @@ pub struct ClientConfig {
     /// peer that trickles forever. Default 300 s. Set it to `None` only for
     /// a caller-owned deadline that covers both the head and the body.
     pub request_timeout: Option<Duration>,
-    /// Offer `accept-encoding: gzip` on HTTP/1.1 requests that do not carry
-    /// one, and transparently decode a `content-encoding: gzip` response —
-    /// the Go `net/http` transport's own behaviour.
+    /// Offer `accept-encoding: gzip` on HTTP/1.1 and HTTP/2 requests that do
+    /// not carry one (nor a `Range`, nor method `HEAD`), and transparently
+    /// decode a `content-encoding: gzip` response — the Go `net/http`
+    /// transport's own behaviour. The offer is transport-stamped, so a wire
+    /// profile pins its position ([ADR-0046]); an application-set
+    /// `accept-encoding` is never replaced.
     ///
     /// Off by default: the header is part of a client's wire identity, so
     /// adopting another stack's identity is a deliberate choice, not a
-    /// default. The HTTP/2 path does not offer the header; a Go client's h2
-    /// lanes add it in the transport too, but h2 requests today always
-    /// carry a caller-set `accept-encoding` where it matters, and an
-    /// unconditional offer would change every existing h2 fingerprint.
+    /// default.
     pub accept_encoding_gzip: bool,
     /// The default observation policy for [`Client::request`].
     pub observation: Observation,
@@ -309,7 +309,7 @@ enum BuilderTls {
 ///
 /// Defaults to [`TcpConnector`] wrapped in [`TlsRouterConnector::platform_default`]
 /// (rustls with the platform certificate verifier), [`Pool::default`], and
-/// [`ClientConfig::default`]. Calling [`Self::http2(true)`] automatically
+/// [`ClientConfig::default`]. Calling [`http2(true)`](Self::http2) automatically
 /// configures rustls ALPN `["h2", "http/1.1"]` alongside `enable_http2`.
 pub struct ClientBuilder {
     config: ClientConfig,
@@ -1215,6 +1215,11 @@ impl Client {
                 http::HeaderValue::from_str(&self.config.user_agent)
                     .unwrap_or_else(|_| http::HeaderValue::from_static("netune")),
             );
+            // Provenance: this user-agent is the transport's default, not the
+            // application's. Go's transport writes its default UA into the
+            // fixed tail after the header map; a profile that pins the tail
+            // must pin only this case ([ADR-0046]).
+            request.mark_transport_stamped("user-agent");
         }
         let origin = (target.tls_server_name().is_some(), target.authority.clone());
         let mut target = target.clone();

@@ -3,11 +3,11 @@
 //! Framing lives here; the handshake layer composes it. Plain records are
 //! written and parsed exactly as the wire spells them; TLS 1.3 AEAD
 //! protection (RFC 8446 §5.2) is applied and removed over `aws-lc` primitives
-//! ([`INV-TLS-05`]): the sequence-derived nonce (§5.3), the record header as
+//! (`[INV-TLS-05]`): the sequence-derived nonce (§5.3), the record header as
 //! additional data, and the zero-padded inner plaintext (§5.4).
 //!
 //! The engine owns no socket: every function here is a pure transform over
-//! caller-provided buffers ([`INV-TLS-08`]).
+//! caller-provided buffers (`[INV-TLS-08]`).
 
 use thiserror::Error;
 

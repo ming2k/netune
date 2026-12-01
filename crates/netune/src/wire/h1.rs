@@ -301,9 +301,13 @@ pub(super) fn stamp_transport_headers(
     // The Go `net/http` transport offers gzip when the caller did not name an
     // encoding, and decodes what it offered. Offered before the profile so a
     // profile pins the header's position like every transport-stamped header.
-    if config.accept_encoding_gzip
-        && !head.headers.contains_key(http::header::ACCEPT_ENCODING)
-        && head.raw_headers.is_none()
+    if head.raw_headers.is_none()
+        && super::offers_gzip(
+            config,
+            &head.method,
+            head.headers.contains_key(http::header::ACCEPT_ENCODING),
+            head.headers.contains_key(http::header::RANGE),
+        )
     {
         head.headers.insert(
             http::header::ACCEPT_ENCODING,

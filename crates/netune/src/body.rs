@@ -10,7 +10,7 @@
 //!
 //! An attempt can end three ways: the body is read to its end, it fails part
 //! way, or the caller stops reading. All three are terminal, and all three
-//! leave a trace ([`INV-TRACE-11`]):
+//! leave a trace (`[INV-TRACE-11]`):
 //!
 //! - a failure returns an [`AttemptError`], which carries the snapshot;
 //! - [`Body::trace`] answers once the body is terminal, however it ended;

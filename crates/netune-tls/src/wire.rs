@@ -5,7 +5,7 @@
 //! plus the record/handshake framing primitives every layer above shares.
 //! Numbers are the source of truth here on purpose — the engine's identity
 //! surface is bytes, and rustls-shaped enums cannot express an offer rustls
-//! does not implement ([`INV-TLS-06`]).
+//! does not implement (`[INV-TLS-06]`).
 
 /// `server_name` (SNI).
 pub const EXT_SERVER_NAME: u16 = 0x0000;

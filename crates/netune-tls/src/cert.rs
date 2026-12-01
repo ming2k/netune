@@ -4,7 +4,7 @@
 //! This is certificate *structure*, not certificate *validation*: it walks
 //! the outer SEQUENCE down to the SubjectPublicKeyInfo so a signature can be
 //! verified against the key the certificate binds. Trust is the verifier's
-//! job ([`INV-TLS-08`]); this module only finds the bytes.
+//! job (`[INV-TLS-08]`); this module only finds the bytes.
 
 /// The content of one DER TLV: everything after its header.
 fn tlv_value(tlv: &[u8]) -> Option<&[u8]> {

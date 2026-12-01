@@ -44,7 +44,7 @@ pub enum Preset {
     /// auto-updater (`*.run.app`): ALPN `h2, http/1.1`, paired with the
     /// `go-nethttp` H2 fingerprint and Go's stock default UA
     /// (`Go-http-client/2.0`). The CLI's Cloud Code calls — unary *and*
-    /// model-streaming — are HTTP/1.1 and ride the [`AntigravityCliUnary`]
+    /// model-streaming — are HTTP/1.1 and ride the [`AntigravityCliUnary`](Self::AntigravityCliUnary)
     /// identity instead.
     AntigravityCliStream,
     /// The Google Antigravity CLI (`agy`) identity on its **HTTP/1.1** paths:
@@ -53,7 +53,7 @@ pub enum Preset {
     /// 2026-11-19 — the streaming lane moved off h2 in this lineage),
     /// `http/1.1` ALPN only (`stripHTTP2NextProto`), brand UA
     /// `antigravity/cli/…`, chunked uploads on the streaming call.
-    /// ([`INV-TLS-10`])
+    /// (`[INV-TLS-10]`)
     AntigravityCliUnary,
     /// Upstream Go `crypto/tls` (without `boringcrypto`).
     GoStandard,
@@ -140,7 +140,7 @@ impl Preset {
     }
 }
 
-/// A TLS identity as pure declarative wire data ([`INV-TLS-07`], [`INV-TLS-11`]).
+/// A TLS identity as pure declarative wire data (`[INV-TLS-07]`, `[INV-TLS-11]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsProfile {
     /// Human-facing name, reported in traces and test failures.
@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(names.len(), count, "preset names are unique");
     }
 
-    /// [`INV-TLS-10`]: a path-named preset offers exactly that path's ALPN.
+    /// `[INV-TLS-10]`: a path-named preset offers exactly that path's ALPN.
     #[test]
     fn path_named_presets_offer_their_path_alpn() {
         assert_eq!(
@@ -326,7 +326,7 @@ mod tests {
     }
 
     /// Every preset's hello encodes on the wire and parses cleanly
-    /// ([`INV-TLS-06`], [`INV-TLS-07`], [`INV-TLS-11`]).
+    /// (`[INV-TLS-06]`, `[INV-TLS-07]`, `[INV-TLS-11]`).
     #[test]
     fn every_preset_builds_and_parses() {
         for preset in Preset::all() {

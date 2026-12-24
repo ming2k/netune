@@ -63,6 +63,14 @@ Chosen option: "one shared transport, two halves, concurrent exchange".
    is final because the protocol changes underneath. A bounded number of
    interim heads prevents a peer from keeping the parser in a loop.
 
+### Shared upload lifetime
+
+All three wire adapters use `Upload<T>` for writer cancellation, task errors
+and the single response-head deadline. A successful H1 writer returns the
+split write half. H2 and H3 return unit and keep stream reset and flow control
+in the protocol adapter. Dropping an unfinished upload aborts its writer.
+A closed result channel is an error even after the head arrives.
+
 ### Invariants & Behavioral Boundaries
 
 - `[INV-TRANSPORT-11]` An HTTP/1.1 response head and body are readable while
@@ -70,7 +78,7 @@ Chosen option: "one shared transport, two halves, concurrent exchange".
   `an_early_h1_response_does_not_wait_for_the_upload` and
   `an_h1_response_body_is_readable_while_the_upload_is_still_running`.
 - `[INV-TRANSPORT-12]` A half-written HTTP/1.1 connection is never pooled.
-  *Enforced by*: the `upload_done` precondition in `Body::release` and the
+  *Enforced by*: the `Upload::succeeded` precondition in `Body::release` and the
   early-response tests.
 - `[INV-TRANSPORT-13]` Interim `1xx` heads do not become final responses and
   are bounded. *Enforced by*: `Http1Reader::read_response_head` and the corpus

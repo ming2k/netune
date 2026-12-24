@@ -28,32 +28,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netune_http1::{
-    BodyKind, Http1ServerReader, HttpError, IncomingRequest, ResponseWriter, TargetForm,
-    write_interim,
+    BodyKind, Http1ServerReader, HttpError, IncomingRequest, ResponseWriter, write_interim,
 };
 use netune_io::{RingIo, TimedIo};
-use netune_trace::{
-    DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind, NoTap, Ring, TraceCollector,
-};
+use netune_trace::{DiagnosticCode, DiagnosticPhase, EventKind, NoTap, Ring, TraceCollector};
 use tokio::io::AsyncWrite;
 
-use crate::body::{BodySource, RequestBody};
+use crate::body::BodySource;
 use crate::config::ServerConfig;
+use crate::diagnostic::{code_for, record_error};
+use crate::dispatch::Prepared;
 use crate::handler::{Handler, Response, ResponseBody};
-use crate::panic::CatchPanic;
 
 /// Serve requests on one accepted connection until it closes or becomes unusable.
-///
-/// Returns the number of exchanges completed, which the caller reports in the connection's trace —
-/// a connection that closed before serving anything is a fact worth counting, and a connection that
-/// served forty is a fact worth *not* treating as one exchange.
 pub(crate) async fn serve_http1<T>(
     stream: T,
-    config: Arc<ServerConfig>,
+    config: Arc<crate::listener::Listener>,
     handler: Arc<dyn Handler>,
-    recorder: TraceCollector,
-) -> u32
-where
+    recorder: crate::lifecycle::Connection,
+    drain: tokio::sync::watch::Receiver<bool>,
+) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let (observed, origin, capacity) = (
@@ -65,7 +59,7 @@ where
         Box::new(RingIo::new(
             stream,
             Ring::new(origin, capacity, None),
-            recorder.clone(),
+            recorder.trace.clone(),
         ))
     } else {
         // No observer was installed: the byte path must not take a lock or
@@ -77,8 +71,11 @@ where
 
     loop {
         // -- head, bounded ---------------------------------------------------
-        let head = match tokio::time::timeout(config.head_timeout, reader.read_request_head()).await
-        {
+        let head = match tokio::select! {
+            biased;
+            () = crate::listener::wait_for_drain(drain.clone()) => return,
+            result = tokio::time::timeout(config.head_timeout, reader.read_request_head()) => result,
+        } {
             Ok(Ok(head)) => head,
             Ok(Err(error)) => {
                 record_read_failure(&recorder, &error);
@@ -87,18 +84,16 @@ where
                 // indistinguishable from the network dropping the connection, so the client cannot
                 // tell its own framing bug from our failure.
                 if let Some(response) = rejection_for(&error) {
-                    let _ = tokio::time::timeout(
+                    write_failure(
+                        &mut reader,
+                        &http::Method::GET,
+                        response,
                         config.write_timeout,
-                        write_failure(
-                            &mut reader,
-                            &http::Method::GET,
-                            response,
-                            config.write_timeout,
-                        ),
+                        &recorder,
                     )
                     .await;
                 }
-                return exchanges;
+                return;
             }
             Err(_) => {
                 // The peer did not produce a head in time: slow loris. An attempt is made to tell it
@@ -110,45 +105,41 @@ where
                     DiagnosticPhase::Http1,
                     "request head exceeded the configured bound",
                 );
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    // No head was parsed, so no method is known: `GET` is the only method whose
-                    // response framing a rejection may safely assume, and every rejection this path
-                    // writes is body-less anyway.
-                    write_failure(
-                        &mut reader,
-                        &http::Method::GET,
-                        Response::timeout(),
-                        config.write_timeout,
-                    ),
+                write_failure(
+                    &mut reader,
+                    &http::Method::GET,
+                    Response::timeout(),
+                    config.write_timeout.min(Duration::from_secs(1)),
+                    &recorder,
                 )
                 .await;
-                return exchanges;
+                return;
             }
         };
 
-        crate::config::adopt_trace_id(&config, &recorder, &head.headers);
+        let received_at = tokio::time::Instant::now();
+        if !recorder.try_admit(0, None, &head.headers) {
+            recorder.reject(0);
+            write_failure(
+                &mut reader,
+                &head.method,
+                Response::with_status(http::StatusCode::SERVICE_UNAVAILABLE, bytes::Bytes::new()),
+                config.write_timeout,
+                &recorder,
+            )
+            .await;
+            return;
+        }
         mark(
             &recorder,
             EventKind::RequestHeadComplete,
             head.target.len() as u32,
         );
 
-        // -- validate before application code --------------------------------
-        if let Some(rejection) = validate(&head, &config) {
-            record_error(
-                &recorder,
-                DiagnosticCode::SERVER_INVALID_REQUEST,
-                DiagnosticPhase::Http1,
-                "request validation refused the head",
-            );
-            let _ = write_failure(&mut reader, &head.method, rejection, config.write_timeout).await;
-            return exchanges;
-        }
-
-        let close_after =
+        let method = head.method.clone();
+        let mut close_after =
             wants_close(&head, &config) || exchanges + 1 >= config.max_requests_per_connection;
-        let body_kind = head.body;
+        let has_body = head.body != BodyKind::Empty;
         // An HTTP/1.0 peer that opted in must be *told* the connection is staying open, or it will
         // close after the response and the keep-alive it asked for costs a round trip for nothing.
         // HTTP/1.1 needs no announcement: persistence is its default.
@@ -156,84 +147,73 @@ where
             !close_after && head.version == http::Version::HTTP_10 && config.keep_alive;
         let expects_continue = config.expect_continue && expects_continue(&head);
 
+        // Validate before sending an interim 100 or borrowing the decoder.
+        let prepared = match Prepared::new(head, &config, &recorder, 0, received_at) {
+            Ok(request) => request,
+            Err(status) => {
+                let rejection = Response::with_status(status, bytes::Bytes::new());
+                let written = write_failure(
+                    &mut reader,
+                    &method,
+                    rejection,
+                    config.write_timeout,
+                    &recorder,
+                )
+                .await;
+                recorder.finish(
+                    0,
+                    if written {
+                        crate::ExchangeOutcome::Completed
+                    } else {
+                        crate::ExchangeOutcome::Failed
+                    },
+                );
+                return;
+            }
+        };
+
         if expects_continue {
             // The peer is waiting for permission before sending its body. Answering is what turns a
             // 1 s stall into no stall at all; a listener that stays silent makes every large upload
             // pay a timeout.
             let mut io = reader_io(&mut reader);
-            if write_interim(&mut io, http::StatusCode::CONTINUE, &http::HeaderMap::new())
-                .await
-                .is_err()
-            {
-                return exchanges;
+            if !matches!(
+                tokio::time::timeout(
+                    config.write_timeout,
+                    write_interim(&mut io, http::StatusCode::CONTINUE, &http::HeaderMap::new())
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                record_error(
+                    &recorder,
+                    DiagnosticCode::SERVER_IO,
+                    DiagnosticPhase::Http1,
+                    "interim response write failed",
+                );
+                recorder.finish(0, crate::ExchangeOutcome::Failed);
+                return;
             }
-            mark(&recorder, EventKind::HandlerStart, 0);
         }
 
-        // -- handler, bounded and contained ----------------------------------
-        let method = head.method.clone();
-        let response = {
-            let mut source = Http1BodySource {
-                reader: &mut reader,
-                config: &config,
-            };
-            let body = RequestBody::new(&mut source, recorder.clone());
-            if !expects_continue {
-                mark(&recorder, EventKind::HandlerStart, 0);
-            }
-            let outcome = tokio::time::timeout(
-                config.handler_timeout,
-                handler.handle(head, body).catch_panic(),
-            )
-            .await;
-            match outcome {
-                Ok(Ok(response)) => {
-                    mark(
-                        &recorder,
-                        EventKind::HandlerEnd,
-                        response.head.status.as_u16() as u32,
-                    );
-                    response
-                }
-                Ok(Err(payload)) => {
-                    // A panicking handler is answered, not dropped: a peer that receives a status
-                    // line can retry or report, while a reset socket is indistinguishable from a
-                    // network failure. The payload travels in the diagnostic side table, so a
-                    // review can see what panicked without putting a string in every event.
-                    record_error(
-                        &recorder,
-                        DiagnosticCode::SERVER_HANDLER_PANIC,
-                        DiagnosticPhase::Server,
-                        crate::panic::describe(payload.as_ref()),
-                    );
-                    Response::internal_error()
-                }
-                Err(_) => {
-                    // A handler that never returns would hold the connection forever and make
-                    // draining impossible.
-                    record_error(
-                        &recorder,
-                        DiagnosticCode::SERVER_HANDLER_TIMEOUT,
-                        DiagnosticPhase::Server,
-                        "handler did not return within the configured bound",
-                    );
-                    Response::internal_error()
-                }
-            }
+        let mut source = Http1BodySource {
+            reader: &mut reader,
         };
-
-        // -- drain what the handler left behind ------------------------------
-        // A body the handler ignored is still in the stream; reusing the connection without draining
-        // it would hand the next request the wrong bytes.
-        let drained = drain_body(&mut reader, body_kind, &config).await;
-        if !drained {
-            record_error(
-                &recorder,
-                DiagnosticCode::SERVER_BODY_TIMEOUT,
-                DiagnosticPhase::Http1,
-                "request body did not finish within the configured bound",
-            );
-            return exchanges;
+        let (mut response, mut budget) = prepared.run(handler.as_ref(), &mut source).await;
+        close_after |= *drain.borrow();
+        // Only a reusable connection needs a discard. Consume one chunk at
+        // a time and never grant a second upload deadline after the handler.
+        if has_body && !close_after {
+            tokio::select! {
+                biased;
+                () = crate::listener::wait_for_drain(drain.clone()) => close_after = true,
+                result = budget.discard(&mut source, &recorder) => {
+                    if let Err(status) = result {
+                        close_after = true;
+                        response = Response::with_status(status, bytes::Bytes::new());
+                    }
+                }
+            }
         }
 
         // -- response --------------------------------------------------------
@@ -249,73 +229,32 @@ where
             config.write_timeout,
         )
         .await;
+        recorder.finish(
+            0,
+            if wrote {
+                crate::ExchangeOutcome::Completed
+            } else {
+                crate::ExchangeOutcome::Failed
+            },
+        );
         if !wrote {
-            return exchanges;
+            record_error(
+                &recorder,
+                DiagnosticCode::SERVER_IO,
+                DiagnosticPhase::Http1,
+                "response write failed",
+            );
+            return;
         }
         exchanges += 1;
         if close_after {
-            return exchanges;
+            return;
         }
     }
 }
 
 /// The concrete reader this orchestrator uses: the codec over the erasure boundary.
 type Reader = Http1ServerReader<Box<dyn crate::body::AsyncIo>>;
-
-/// Validate what the codec cannot: `Host`, and the one case a target form makes impossible.
-///
-/// The codec already refused an illegal target and an unframeable body. What is left is *policy the
-/// transport still owes the protocol*: RFC 9112 §3.2 makes `Host` mandatory for HTTP/1.1, and a
-/// request without one (or with two that disagree) is how two hops route one request to different
-/// origins.
-fn validate(head: &IncomingRequest, config: &ServerConfig) -> Option<Response> {
-    // `CONNECT` asks the recipient to open a tunnel and then relay bytes it does not interpret. This
-    // transport never dials a peer (`INV-SERVER-01`), so it cannot open one — and a 2xx would tell the
-    // client its tunnel bytes are being relayed when the next thing to read them would be the HTTP
-    // parser. Refusing before dispatch is the only answer that is true.
-    if head.method == http::Method::CONNECT {
-        return Some(Response::not_implemented());
-    }
-    // An absolute-form target's authority *is* the Host for routing purposes, so a proxy request
-    // without a `Host` header is legitimate. Everything else must carry exactly one.
-    if config.require_host && head.version == http::Version::HTTP_11 {
-        let hosts: Vec<&str> = head
-            .headers
-            .get_all(http::header::HOST)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
-        match hosts.len() {
-            0 if head.form != TargetForm::Absolute => return Some(Response::bad_request()),
-            0 => {}
-            1 => {
-                if let Err(error) = netune_http1::validate_host_field(hosts[0].as_bytes()) {
-                    let _ = error;
-                    return Some(Response::bad_request());
-                }
-                // An absolute-form target that names a different authority than `Host` is the shape
-                // that makes a cache key differ from the origin a request is forwarded to.
-                if head.form == TargetForm::Absolute
-                    && !authority_matches_host(head.target_str().unwrap_or_default(), hosts[0])
-                {
-                    return Some(Response::bad_request());
-                }
-            }
-            // Two `Host` headers is never a proxy artefact; it is a smuggling attempt.
-            _ => return Some(Response::bad_request()),
-        }
-    }
-    None
-}
-
-/// Whether an absolute-form target's authority equals `host` (case-insensitively, port included).
-fn authority_matches_host(target: &str, host: &str) -> bool {
-    let Some(rest) = target.split_once("://").map(|(_, rest)| rest) else {
-        return false;
-    };
-    let authority = rest.find(['/', '?']).map_or(rest, |end| &rest[..end]);
-    authority.eq_ignore_ascii_case(host)
-}
 
 /// Whether the peer asked for permission to send its body.
 fn expects_continue(head: &IncomingRequest) -> bool {
@@ -325,25 +264,6 @@ fn expects_continue(head: &IncomingRequest) -> bool {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
-}
-
-/// Drain a body the handler did not read. Returns `false` when the stream cannot be reused.
-async fn drain_body(reader: &mut Reader, kind: BodyKind, config: &ServerConfig) -> bool {
-    if kind == BodyKind::Empty {
-        return true;
-    }
-    let mut source = Http1BodySource { reader, config };
-    let mut body = RequestBody::new(
-        &mut source,
-        // The drain is not attributed to an exchange's handler span, and the
-        // transport owns the real collector. A disabled collector keeps this
-        // helper allocation-free and prevents a throwaway event ring.
-        TraceCollector::disabled(),
-    );
-    match tokio::time::timeout(config.body_timeout, body.read_to_end()).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(_)) | Err(_) => false,
-    }
 }
 
 /// What the response must say about the connection's persistence.
@@ -380,13 +300,7 @@ async fn write_exchange(
             http::HeaderValue::from_static("keep-alive"),
         );
     }
-    head.headers.insert(
-        http::header::DATE,
-        http::HeaderValue::from_str(&crate::date::http_date())
-            .unwrap_or_else(|_| http::HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT")),
-    );
-
-    mark(recorder, EventKind::ResponseHeadSent, 0);
+    crate::date::stamp(&mut head.headers);
 
     let mut io = reader_io(reader);
     let mut deadline = crate::write_deadline::WriteDeadline::new(&mut io, write_timeout);
@@ -396,69 +310,46 @@ async fn write_exchange(
         return false;
     };
 
-    let ok = write_body(&mut writer, body, recorder, write_timeout).await;
-    if !ok {
+    mark(
+        recorder,
+        EventKind::ResponseHeadSent,
+        u32::from(head.status.as_u16()),
+    );
+    let Some(written) = write_body(&mut writer, body, recorder, write_timeout).await else {
+        return false;
+    };
+    if writer.finish().await.is_err() {
         return false;
     }
-    writer.finish().await.is_ok()
+    mark(recorder, EventKind::ResponseEnd, written);
+    true
 }
 
-/// Write the body of a response, streaming it when it is a stream.
+/// Count only accepted writes. Completion also requires a successful finish.
 async fn write_body<W: AsyncWrite + Unpin>(
     writer: &mut ResponseWriter<W>,
     body: ResponseBody,
     recorder: &TraceCollector,
     write_timeout: Duration,
-) -> bool {
+) -> Option<u32> {
     match body {
-        ResponseBody::Empty => {
-            mark(recorder, EventKind::ResponseEnd, 0);
-            true
-        }
+        ResponseBody::Empty => Some(0),
         ResponseBody::Bytes(bytes) => {
-            if writer.write(&bytes).await.is_err() {
-                return false;
-            }
-            mark(
-                recorder,
-                EventKind::ResponseEnd,
-                bytes.len().min(u32::MAX as usize) as u32,
-            );
-            true
+            writer.write(&bytes).await.ok()?;
+            Some(u32::try_from(bytes.len()).unwrap_or(u32::MAX))
         }
         ResponseBody::Stream(mut stream) => {
-            let mut written = 0u64;
-            loop {
-                // `handler_timeout` bounds the handler's *future*, not the stream it returned: a
-                // handler that returns immediately and then never produces a chunk would hold the
-                // connection forever, and the write deadline cannot see it because nothing is being
-                // written. So the interval between chunks is bounded by the same timeout, which is
-                // the only reading of "the handler is allowed this long" that a streaming body can
-                // honour.
-                let chunk = match tokio::time::timeout(write_timeout, stream.next_chunk()).await {
-                    Ok(Ok(Some(chunk))) => chunk,
-                    Ok(Ok(None)) => break,
-                    // A mid-body failure cannot be signalled to the peer: there is no status left to
-                    // send, and a truncated message is the honest outcome.
-                    Ok(Err(_)) => return false,
-                    // A body that stopped producing: same outcome, different cause.
-                    Err(_) => return false,
-                };
-                if chunk.is_empty() {
-                    continue;
-                }
-                if writer.write(&chunk).await.is_err() {
-                    return false;
-                }
-                written += chunk.len() as u64;
-                mark(recorder, EventKind::ResponseChunkSent, chunk.len() as u32);
+            let mut written = 0u32;
+            while let Some(chunk) = crate::handler::next_response_chunk(&mut *stream, write_timeout)
+                .await
+                .ok()?
+            {
+                writer.write(&chunk).await.ok()?;
+                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                written = written.saturating_add(len);
+                mark(recorder, EventKind::ResponseChunkSent, len);
             }
-            mark(
-                recorder,
-                EventKind::ResponseEnd,
-                written.min(u32::MAX as u64) as u32,
-            );
-            true
+            Some(written)
         }
     }
 }
@@ -469,34 +360,42 @@ async fn write_failure(
     method: &http::Method,
     response: Response,
     write_timeout: Duration,
+    recorder: &TraceCollector,
 ) -> bool {
-    let Response { head, .. } = response;
-    let mut io = reader_io(reader);
-    let mut deadline = crate::write_deadline::WriteDeadline::new(&mut io, write_timeout);
-    let Ok(writer) = ResponseWriter::start(&mut deadline, method, &head).await else {
-        return false;
-    };
-    writer.finish().await.is_ok()
+    let Response { mut head, .. } = response;
+    crate::date::stamp(&mut head.headers);
+    let result = tokio::time::timeout(write_timeout, async {
+        let mut io = reader_io(reader);
+        ResponseWriter::start(&mut io, method, &head)
+            .await?
+            .finish()
+            .await
+            .map(|_| ())
+    })
+    .await;
+    if matches!(result, Ok(Ok(_))) {
+        return true;
+    }
+    record_error(
+        recorder,
+        DiagnosticCode::SERVER_IO,
+        DiagnosticPhase::Http1,
+        "rejection write failed or timed out",
+    );
+    false
 }
 
 /// The request body, adapted to the orchestrator's [`BodySource`] boundary.
 struct Http1BodySource<'a> {
     reader: &'a mut Reader,
-    config: &'a ServerConfig,
 }
 
 impl BodySource for Http1BodySource<'_> {
+    fn take_trailers(&mut self) -> Option<http::HeaderMap> {
+        self.reader.take_trailers()
+    }
     fn next_chunk(&mut self) -> crate::body::ChunkFuture<'_> {
-        Box::pin(async move {
-            match tokio::time::timeout(self.config.body_timeout, self.reader.read_body_chunk())
-                .await
-            {
-                Ok(result) => result,
-                // A body that stops arriving is a body timeout, which the codec has no vocabulary
-                // for: it measures framing, not wall time.
-                Err(_) => Err(HttpError::Incomplete("body read exceeded body_timeout")),
-            }
-        })
+        Box::pin(self.reader.read_body_chunk())
     }
 }
 
@@ -576,6 +475,9 @@ pub(crate) fn mark(recorder: &TraceCollector, kind: EventKind, a: u32) {
 /// other class is answered, because a peer that sent bytes and is waiting deserves to learn that the
 /// bytes were wrong rather than that the socket vanished.
 fn rejection_for(error: &HttpError) -> Option<Response> {
+    if matches!(error, HttpError::LimitExceeded("max_body_bytes")) {
+        return Some(Response::content_too_large());
+    }
     match error.class() {
         "incomplete" => None,
         "limit" => Some(Response::headers_too_large()),
@@ -599,48 +501,11 @@ fn record_read_failure(recorder: &TraceCollector, error: &HttpError) {
     );
 }
 
-pub(crate) fn code_for(error: &HttpError) -> DiagnosticCode {
-    match error.class() {
-        "protocol" => DiagnosticCode::SERVER_PROTOCOL,
-        "limit" => DiagnosticCode::SERVER_LIMIT,
-        "incomplete" => DiagnosticCode::SERVER_INCOMPLETE,
-        _ => DiagnosticCode::SERVER_IO,
-    }
-}
-
-pub(crate) fn record_error(
-    recorder: &TraceCollector,
-    code: DiagnosticCode,
-    phase: DiagnosticPhase,
-    message: impl Into<String>,
-) {
-    recorder.record_error(
-        DiagnosticRecord::new(code)
-            .with_phase(phase)
-            .with_message(message),
-    );
-}
-
-#[cfg(any(feature = "http2", feature = "http3"))]
-pub(crate) fn record_error_stream(
-    recorder: &TraceCollector,
-    stream: u32,
-    code: DiagnosticCode,
-    phase: DiagnosticPhase,
-    message: impl Into<String>,
-) {
-    recorder.record_error_stream(
-        stream,
-        DiagnosticRecord::new(code)
-            .with_phase(phase)
-            .with_message(message),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use netune_http1::TargetForm;
 
     fn request(version: http::Version, connection: Option<&str>) -> IncomingRequest {
         let mut headers = http::HeaderMap::new();
@@ -693,56 +558,5 @@ mod tests {
             ..ServerConfig::for_tests()
         };
         assert!(wants_close(&request(http::Version::HTTP_11, None), &config));
-    }
-
-    #[test]
-    fn a_request_without_host_is_refused_on_http11() {
-        let config = ServerConfig::for_tests();
-        assert!(validate(&request(http::Version::HTTP_11, None), &config).is_some());
-        // HTTP/1.0 has no `Host` requirement.
-        assert!(validate(&request(http::Version::HTTP_10, None), &config).is_none());
-    }
-
-    #[test]
-    fn two_host_headers_are_refused() {
-        let mut head = request(http::Version::HTTP_11, None);
-        head.headers
-            .append(http::header::HOST, http::HeaderValue::from_static("a.test"));
-        head.headers
-            .append(http::header::HOST, http::HeaderValue::from_static("b.test"));
-        assert!(validate(&head, &ServerConfig::for_tests()).is_some());
-    }
-
-    #[test]
-    fn one_valid_host_is_accepted() {
-        let mut head = request(http::Version::HTTP_11, None);
-        head.headers
-            .insert(http::header::HOST, http::HeaderValue::from_static("a.test"));
-        assert!(validate(&head, &ServerConfig::for_tests()).is_none());
-    }
-
-    #[test]
-    fn an_absolute_target_must_agree_with_host() {
-        let mut head = request(http::Version::HTTP_11, None);
-        head.target = Bytes::from_static(b"http://a.test/x");
-        head.form = TargetForm::Absolute;
-        head.headers
-            .insert(http::header::HOST, http::HeaderValue::from_static("a.test"));
-        assert!(validate(&head, &ServerConfig::for_tests()).is_none());
-
-        head.headers
-            .insert(http::header::HOST, http::HeaderValue::from_static("b.test"));
-        assert!(
-            validate(&head, &ServerConfig::for_tests()).is_some(),
-            "a target that names a different origin than Host is a routing confusion"
-        );
-    }
-
-    #[test]
-    fn an_absolute_target_carries_its_own_authority_when_host_is_absent() {
-        let mut head = request(http::Version::HTTP_11, None);
-        head.target = Bytes::from_static(b"http://a.test/x");
-        head.form = TargetForm::Absolute;
-        assert!(validate(&head, &ServerConfig::for_tests()).is_none());
     }
 }

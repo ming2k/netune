@@ -205,6 +205,7 @@ pub fn encode_response(response: &Response<()>) -> Result<Vec<HeaderField>, Head
 /// Encode a trailer section. Pseudo-headers are forbidden.
 pub fn encode_trailers(trailers: &HeaderMap) -> Result<Vec<HeaderField>, HeaderError> {
     let mut regular = Vec::new();
+    validate_trailers(trailers)?;
     for name in trailers.keys() {
         let name_bytes = name.as_str().as_bytes();
         for value in trailers.get_all(name) {
@@ -406,7 +407,17 @@ pub fn decode_trailers(fields: &[HeaderField]) -> Result<HeaderMap, HeaderError>
         }
         insert_regular(&mut headers, field)?;
     }
+    validate_trailers(&headers)?;
     Ok(headers)
+}
+
+fn validate_trailers(fields: &HeaderMap) -> Result<(), HeaderError> {
+    for name in ["content-length", "host", "te", "trailer"] {
+        if fields.contains_key(name) {
+            return Err(HeaderError::ForbiddenHeader(name));
+        }
+    }
+    Ok(())
 }
 
 fn set_once<T>(slot: &mut Option<T>, name: &'static str, value: T) -> Result<(), HeaderError> {

@@ -27,9 +27,9 @@ pub struct ConnectionError {
 }
 
 /// A GOAWAY value or control-stream command.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum ControlCommand {
-    GoAway(u64),
+    GoAway(u64, tokio::sync::oneshot::Sender<()>),
 }
 
 /// State shared by every stream on one connection.
@@ -192,17 +192,16 @@ impl Shared {
         let _ = self.goaway_tx.send_replace(Some(stream_id));
     }
 
-    pub fn send_goaway(&self, stream_id: u64) {
-        if self
-            .control_tx
-            .send(ControlCommand::GoAway(stream_id))
-            .is_err()
-        {
-            self.set_error(
-                error_code::H3_INTERNAL_ERROR,
-                "control stream writer stopped",
-            );
-        }
+    pub async fn send_goaway(&self, stream_id: u64) -> Result<(), H3Error> {
+        // Dropping the connection aborts the writer. Wait for the write
+        // before allowing a shutdown caller to release its last handle.
+        let (sent, written) = tokio::sync::oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::GoAway(stream_id, sent))
+            .map_err(|_| H3Error::H3("control stream writer stopped".into()))?;
+        written
+            .await
+            .map_err(|_| H3Error::H3("GOAWAY write failed".into()))
     }
 
     /// Encode a field section and queue its encoder-stream instructions.

@@ -52,10 +52,10 @@
 //!   └── kernel handover: the earliest fact a server can know
 //! ```
 //!
-//! A request is fully bounded *before* the handler runs (`[INV-SERVER-03]`), so a hostile peer can
-//! consume neither worker time nor memory the operator did not grant. The timeouts bracket each phase
-//! separately, because "the client is slow to start", "the client is slow to upload", "the handler is
-//! slow" and "the client will not read" are four different problems with four different responses.
+//! Head validation and declared size checks precede the handler. Shared dispatch
+//! installs one body deadline and cumulative limit before the first read.
+//! A streaming handler can receive a prefix before a later read fails.
+//! Handler execution and response writes have separate bounds.
 //!
 //! # Example
 //!
@@ -140,12 +140,19 @@ mod doc_examples;
 mod body;
 mod config;
 mod date;
+mod diagnostic;
+mod dispatch;
 mod h1;
 #[cfg(feature = "http2")]
 mod h2;
 #[cfg(feature = "http3")]
 mod h3;
 mod handler;
+mod lifecycle;
+mod listener;
+#[cfg(any(feature = "http2", feature = "http3"))]
+mod multiplexed;
+pub use lifecycle::{ExchangeCounters, ExchangeOutcome, ExchangeRecord};
 mod panic;
 mod service;
 #[cfg(feature = "tls")]

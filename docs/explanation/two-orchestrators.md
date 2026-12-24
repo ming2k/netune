@@ -147,8 +147,9 @@ orchestrators themselves: one direction of travel, one owner of the wire.
 
 The trace model needed one correction. HTTP/3 wire stream `0` is a valid request, while
 the trace reserves stream `0` for connection-level facts. H3 ingress therefore assigns a
-non-zero exchange id to each request and records the wire stream id in the H3 start
-event; the existing per-exchange derivation is unchanged.
+non-zero event key to each admitted request. The H3 start event stores the wire
+stream id saturated at `u32::MAX`. Use `ExchangeRecord.wire_stream` for the full
+QUIC stream id, including zero.
 
 ## What the red-lines had to become
 

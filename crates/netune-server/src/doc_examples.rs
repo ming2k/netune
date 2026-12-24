@@ -1,10 +1,8 @@
 //! Compile-and-run guard for every Rust example in the ingress documentation.
 //!
-//! `netune-server` is the peer orchestrator to `netune`, so its guides live in their
-//! own crate: a `netune` doctest that pulled in `docs/how-to/serve-http.md` would
-//! need `netune-server` as a dev-dependency, which is the inversion
-//! `[INV-SERVER-01]` forbids and the reason `crates/netune-server/tests/interop.rs`
-//! is the only suite allowed to see both.
+//! The HTTP/3 guide covers both directions. Its client examples use the
+//! dev-only `netune` dependency with `http3` enabled so they compile when
+//! testing this crate in isolation.
 //!
 //! The mechanism is the same one `netune` uses, and for the same reason: a guide is
 //! consumed by people who copy it, so a snippet that no longer compiles must fail the
@@ -19,7 +17,7 @@
 //!   still type-checked. It is never `ignore`d, because an ignored block is a block
 //!   nobody checks.
 //!
-//! `crates/netune-server/tests/guide_examples.rs` additionally *executes* verbatim
+//! `tests/integration/serve_http_guide.rs` additionally *executes* verbatim
 //! transcriptions and asserts the behavioural claims. That duplication is deliberate:
 //! this module proves the text compiles, that suite proves the text is true.
 //!

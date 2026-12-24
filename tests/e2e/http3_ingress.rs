@@ -72,6 +72,11 @@ impl Handler for Echo {
                 response.push(' ');
                 response.push_str(std::str::from_utf8(&data).unwrap_or("<binary>"));
             }
+            if let Some(fields) = body.take_trailers() {
+                response.push(' ');
+                response.push_str(fields["x-end"].to_str().expect("text"));
+                assert!(body.take_trailers().is_none());
+            }
             Response::ok(response)
         })
     }
@@ -80,7 +85,10 @@ impl Handler for Echo {
 #[tokio::test]
 async fn h3_ingress_serves_streaming_request_and_records_trace() {
     let observer = Arc::new(CollectingObserver::default());
-    let config = ServerConfig::for_tests().with_trace_sink(observer.clone());
+    let config = ServerConfig::for_tests()
+        .with_head_timeout(Duration::from_secs(10))
+        .with_max_requests_per_connection(3)
+        .with_trace_sink(observer.clone());
     let server = H3Server::bind(
         "127.0.0.1:0",
         config,
@@ -117,7 +125,9 @@ async fn h3_ingress_serves_streaming_request_and_records_trace() {
         .send_data(Bytes::from_static(b"streamed"))
         .await
         .expect("send body");
-    let mut response = upload.finish().await.expect("response");
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-end", http::HeaderValue::from_static("done"));
+    let mut response = upload.send_trailers(trailers).await.expect("response");
     let body = {
         let mut bytes = Vec::new();
         while let Some(mut chunk) = response.next_chunk().await.expect("body chunk") {
@@ -125,14 +135,25 @@ async fn h3_ingress_serves_streaming_request_and_records_trace() {
         }
         Bytes::from(bytes)
     };
-    assert_eq!(body, Bytes::from_static(b"POST HTTP/3.0 streamed"));
+    assert_eq!(body, Bytes::from_static(b"POST HTTP/3.0 streamed done"));
 
     let request = http::Request::builder()
         .method("GET")
         .uri("https://localhost/health")
         .body(Bytes::new())
         .expect("request");
-    let response = client.execute(request).await.expect("execute");
+    // A partial HEADERS frame on a lower stream must not block this GET.
+    let (mut slow, _recv) = client
+        .quic_connection()
+        .expect("quic")
+        .open_bi()
+        .await
+        .expect("slow request");
+    slow.write_all(&[1, 10]).await.expect("partial HEADERS");
+    let response = tokio::time::timeout(Duration::from_secs(2), client.execute(request))
+        .await
+        .expect("independent stream")
+        .expect("execute");
     assert_eq!(response.body(), &Bytes::from_static(b"GET HTTP/3.0"));
 
     let request = http::Request::builder()
@@ -143,6 +164,13 @@ async fn h3_ingress_serves_streaming_request_and_records_trace() {
     let response = client.execute(request).await.expect("execute stream");
     assert_eq!(response.body(), &Bytes::from_static(b"one two three"));
 
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.session().is_usable() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("quota must retire the H3 session before listener shutdown");
     drop(client);
     let _ = shutdown_tx.send(());
     serving.await.expect("serve task");
@@ -156,6 +184,14 @@ async fn h3_ingress_serves_streaming_request_and_records_trace() {
     assert_eq!(traces[0].protocol, netune_server::ServedProtocol::Http3);
     assert_eq!(traces[0].fidelity, netune_trace::Fidelity::l0());
     assert_eq!(traces[0].exchanges, 3);
+    assert_eq!(
+        traces[0]
+            .records
+            .iter()
+            .map(|r| r.wire_stream)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(8), Some(12)]
+    );
     let derived = netune_trace::derive_ingress_exchanges(
         &netune_trace::RequestTrace::new(
             netune_trace::TraceMeta::new(
@@ -169,6 +205,8 @@ async fn h3_ingress_serves_streaming_request_and_records_trace() {
         .with_diagnostics(traces[0].diagnostics.clone()),
     );
     assert_eq!(derived.len(), 3, "each request is its own exchange");
+    assert!(derived.iter().all(|span| span.handler_us.is_measured()));
+    assert_eq!(derived[2].response_bytes.value(), Some(13));
 }
 
 #[tokio::test]

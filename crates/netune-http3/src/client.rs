@@ -89,7 +89,7 @@ pub struct H3RequestBody {
     context: Option<H3TraceContext>,
     config: H3ClientConfig,
     exchange: u32,
-    permit: Option<H3StreamPermit>,
+    permit: Arc<H3StreamPermit>,
 }
 
 impl std::fmt::Debug for H3RequestBody {
@@ -228,7 +228,7 @@ pub struct H3SplitSender {
     stream: H3Stream,
     config: H3ClientConfig,
     exchange: u32,
-    _permit: Option<H3StreamPermit>,
+    _permit: Arc<H3StreamPermit>,
 }
 
 impl std::fmt::Debug for H3SplitSender {
@@ -291,7 +291,7 @@ pub struct H3ResponseFuture {
     context: Option<H3TraceContext>,
     config: H3ClientConfig,
     exchange: u32,
-    permit: Option<H3StreamPermit>,
+    permit: Arc<H3StreamPermit>,
 }
 
 impl std::fmt::Debug for H3ResponseFuture {
@@ -328,7 +328,7 @@ pub struct H3ResponseStream {
     exchange: u32,
     received: usize,
     finished: bool,
-    permit: Option<H3StreamPermit>,
+    permit: Option<Arc<H3StreamPermit>>,
 }
 
 impl std::fmt::Debug for H3ResponseStream {
@@ -466,19 +466,12 @@ impl H3ResponseStream {
     }
 }
 
-#[derive(Clone)]
+/// Split halves share one permit until the last owner releases it.
 struct H3StreamPermit {
-    /// The field exists solely to keep the shared permit alive; the decrement
-    /// lives in `H3StreamPermitInner::drop`, so no method reads it.
-    #[allow(dead_code)]
-    inner: Arc<H3StreamPermitInner>,
-}
-
-struct H3StreamPermitInner {
     session: Arc<H3SessionInner>,
 }
 
-impl Drop for H3StreamPermitInner {
+impl Drop for H3StreamPermit {
     fn drop(&mut self) {
         if self.session.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
             let ms = u64::try_from(self.session.created.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -649,11 +642,9 @@ impl H3Session {
         context: Option<H3TraceContext>,
     ) -> Result<H3RequestBody, H3Error> {
         self.inner.active_streams.fetch_add(1, Ordering::AcqRel);
-        let permit = H3StreamPermit {
-            inner: Arc::new(H3StreamPermitInner {
-                session: Arc::clone(&self.inner),
-            }),
-        };
+        let permit = Arc::new(H3StreamPermit {
+            session: Arc::clone(&self.inner),
+        });
         let exchange = self.inner.next_exchange.fetch_add(1, Ordering::AcqRel);
 
         if let Some(rec) = &recorder {
@@ -703,7 +694,7 @@ impl H3Session {
             context,
             config: config.clone(),
             exchange,
-            permit: Some(permit),
+            permit,
         })
     }
 }
@@ -1212,7 +1203,7 @@ async fn await_response(
     context: Option<H3TraceContext>,
     config: H3ClientConfig,
     exchange: u32,
-    permit: Option<H3StreamPermit>,
+    permit: Arc<H3StreamPermit>,
 ) -> Result<H3ResponseStream, H3Error> {
     loop {
         let response = deadline(
@@ -1244,7 +1235,7 @@ async fn await_response(
             exchange,
             received: 0,
             finished: false,
-            permit,
+            permit: Some(permit),
         });
     }
 }

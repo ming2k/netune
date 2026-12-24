@@ -885,31 +885,22 @@ impl Client {
             }
             #[cfg(feature = "http3")]
             {
-                let quic_name = identity
-                    .h3_profile
-                    .as_deref()
-                    .unwrap_or("quic-default")
-                    .to_string();
+                let quic_name = identity.h3_profile.as_deref().unwrap_or("quic-default");
                 let quic = self
                     .quic_profiles
-                    .resolve(&quic_name)
+                    .resolve_shared(quic_name)
                     .map_err(|err| {
                         NetError::Connect(crate::error::ConnectError::config(
                             DiagnosticPhase::Dispatch,
                             err.to_string(),
                         ))
-                    })?
-                    .clone();
+                    })?;
                 identity.h3_profile = Some(quic.name.to_string());
 
-                let settings_name = identity
-                    .h3_settings_profile
-                    .as_deref()
-                    .unwrap_or("default")
-                    .to_string();
+                let settings_name = identity.h3_settings_profile.as_deref().unwrap_or("default");
                 let settings = self
                     .h3_settings_profiles
-                    .resolve(&settings_name)
+                    .resolve(settings_name)
                     .map_err(|err| {
                         NetError::Connect(crate::error::ConnectError::config(
                             DiagnosticPhase::Dispatch,

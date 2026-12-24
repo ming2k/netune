@@ -199,6 +199,19 @@ async fn test_http3_client_request_response_and_trace() {
         Bytes::from_static(b"streamed request body")
     );
 
+    // EOF releases the response half. A live sender still owns the stream.
+    let request = http::Request::post("https://localhost/upload")
+        .body(())
+        .expect("split request");
+    let (mut sender, response) = h3_client.open_request(request).await.expect("open").split();
+    assert_eq!(h3_client.session().active_streams(), 1);
+    sender.close_send().await.expect("finish send");
+    let mut response = response.await_head().await.expect("response head");
+    assert!(response.read_to_end().await.expect("empty body").is_empty());
+    assert_eq!(h3_client.session().active_streams(), 1);
+    drop(sender);
+    assert_eq!(h3_client.session().active_streams(), 0);
+
     // Request trailers finish the stream and remain observable by the peer.
     let request = http::Request::builder()
         .method("POST")
@@ -299,11 +312,8 @@ async fn test_http3_client_request_response_and_trace() {
         .filter(|event| event.kind == EventKind::H3StreamStart)
         .map(|event| event.stream)
         .collect();
-    assert_eq!(streams.len(), 30, "each request is its own exchange");
-    assert_ne!(streams[0], streams[1], "exchange ids must differ");
-    assert_ne!(streams[1], streams[2], "exchange ids must differ");
-    assert_ne!(streams[2], streams[3], "exchange ids must differ");
-    assert!(streams[4..].iter().all(|id| *id > streams[3]));
+    assert_eq!(streams.len(), 31, "each request is its own exchange");
+    assert!(streams.windows(2).all(|pair| pair[0] < pair[1]));
     let kinds: Vec<EventKind> = log.iter().map(|event| event.kind).collect();
     for kind in [
         EventKind::H3StreamStart,
@@ -329,18 +339,19 @@ async fn test_http3_client_request_response_and_trace() {
     assert_eq!(
         single.ttfb_us.validity().reason(),
         Some(netune_trace::Reason::MultipleExchanges),
-        "a two-request log has no single TTFB"
+        "a multi-request log has no single TTFB"
     );
     let exchanges = netune_trace::derive_h3_exchanges(&trace);
-    assert_eq!(exchanges.len(), 30);
+    assert_eq!(exchanges.len(), streams.len());
+    let (failed, completed) = exchanges.split_last().expect("body-ceiling request");
     assert!(
-        exchanges[..29]
+        completed
             .iter()
             .all(|derived| derived.ttfb_us.is_measured() && derived.e2e_us.is_measured()),
         "each completed exchange must derive its own TTFB and end-to-end span"
     );
     assert!(
-        !exchanges[29].e2e_us.is_measured(),
+        !failed.e2e_us.is_measured(),
         "the body-ceiling failure must not fabricate an end-to-end span"
     );
 }

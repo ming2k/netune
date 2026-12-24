@@ -118,9 +118,9 @@ impl<R: AsyncRead + Unpin> Http1Reader<R> {
         {
             return Ok(BodyKind::Empty);
         }
-        let (chunked, lengths) = framing_headers(headers);
+        let (chunked, length) = framing_headers(headers)?;
         if chunked {
-            if !lengths.is_empty() {
+            if length.is_some() {
                 // RFC 9112 §6.1 lets transfer-encoding win, but a message with
                 // both is the classic smuggling shape: refuse it.
                 return Err(HttpError::Protocol(
@@ -129,11 +129,8 @@ impl<R: AsyncRead + Unpin> Http1Reader<R> {
             }
             return Ok(BodyKind::Chunked);
         }
-        if !lengths.is_empty() {
-            if lengths.iter().any(|len| *len != lengths[0]) {
-                return Err(HttpError::Protocol("conflicting content-length headers"));
-            }
-            return Ok(BodyKind::Length(lengths[0]));
+        if let Some(length) = length {
+            return Ok(BodyKind::Length(length));
         }
         Ok(BodyKind::UntilClose)
     }

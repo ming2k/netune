@@ -102,6 +102,8 @@ pub enum BodyKind {
     /// for a request, so [`crate::Http1ServerReader`] never produces it and it is
     /// never a valid thing for a server to declare.
     UntilClose,
+    /// Multiplexed HTTP stream end (HTTP/2 END_STREAM or QUIC FIN).
+    StreamEnd,
 }
 
 /// The reason phrase a status line carries after the status code.
@@ -237,7 +239,7 @@ impl ResponseHead {
             // A server may not leave a body delimited by close: only the
             // orchestrator knows whether it is closing, and a response that
             // relies on that is a response a keep-alive peer will misread.
-            BodyKind::UntilClose => false,
+            BodyKind::UntilClose | BodyKind::StreamEnd => false,
         }
     }
 }
@@ -293,6 +295,16 @@ pub struct IncomingRequest {
 }
 
 impl IncomingRequest {
+    /// Return the declared length independently of the wire framing. HTTP/2
+    /// and HTTP/3 use stream termination even when a length is present.
+    ///
+    /// # Errors
+    ///
+    /// Invalid, conflicting or overflowing Content-Length fields.
+    pub fn declared_length(&self) -> Result<Option<u64>, crate::HttpError> {
+        crate::stream::declared_length(&self.headers)
+    }
+
     /// Construct an incoming request head from decoded or adapted parts.
     pub fn new(
         method: Method,

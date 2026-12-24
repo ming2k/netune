@@ -83,13 +83,15 @@ The architectural evolution is governed by the following decisions:
 | [ADR-0035](../adr/0035-quic-ingress-handshake-observability.md) | QUIC Ingress Handshake Observability | `AcceptError` separates shutdown from failed handshakes; H3 ingress continues and publishes errors (`INV-QUIC-23`, `INV-SERVER-25`). |
 | [ADR-0036](../adr/0036-dplpmtud-probe-state-machine.md) | DPLPMTUD Probe State Machine | Validated path MTU grows only on an ACKed probe; probes carry no application frames (`INV-QUIC-24`). |
 | [ADR-0041](../adr/0041-diagnostic-spine-side-table.md) | Diagnostic Spine | Failure narration is a bounded side table on the trace; stable codes; evidence survives `Observation::Off` (`INV-DIAG-01..02`, `INV-DIAG-05..06`). |
-| [ADR-0042](../adr/0042-trace-identity-and-sink-context.md) | Trace Identity & Sink Context | One real trace id across directions; sink v2 carries the envelope; listener events share the control scope (`INV-DIAG-03..04`, `INV-DIAG-07`). |
+| [ADR-0042](../adr/0042-trace-identity-and-sink-context.md) | Trace Identity & Sink Context | Per-exchange correlation across directions, sink v2 carries the envelope; listener events share the control scope (`INV-DIAG-03..04`, `INV-DIAG-07`). |
 | [ADR-0050](../adr/0050-request-level-exchange-seam-and-mock-transport.md) | Request-Level Exchange Seam | `Client` holds `Arc<dyn RoundTrip>`; `Wire` and `mock::Mock` share `Body`, decoding, redirects, and trace derivation (`INV-EXCHANGE-01..02`). |
 | [ADR-0051](../adr/0051-attempt-evidence-is-neutral-socket-level-and-always-reachable.md) | Neutral, Socket-Level Trace Evidence | Consumer-neutral trace vocabulary; socket tap beneath TLS; `Body::trace()` preserved across every terminal state (`INV-TRACE-10..12`). |
 | [ADR-0052](../adr/0052-replay-and-exchange-bounds.md) | Replay & Exchange Bounds | Stale-socket replay gated by `Request::is_replay_safe` and peer refusals; exchange timeouts return attempt evidence (`INV-TRANSPORT-06..08`). |
 | [ADR-0053](../adr/0053-unified-multiplexed-protocols-and-pool-governance.md) | Unified Multiplexed Protocols & Pool | `HttpProtocol` unifies HTTP/1.1, HTTP/2 (`H2ClientSession`), and HTTP/3 (`H3Session`) behind `RoundTrip`; removes `H2Client`; adds pool governance and `netune-tls` fuzzing (`INV-EXCHANGE-03`, `INV-TRANSPORT-09..10`, `INV-TEST-06`). |
 | [ADR-0054](../adr/0054-audited-tls-default-and-owned-fingerprint-opt-in.md) | Audited TLS Default & Owned Fingerprint Opt-In | Plain TLS targets use rustls + platform verifier; a profile or `netune-tls` selects the owned engine; no silent downgrade; engine choice remains pool identity (`INV-TLS-04`, `INV-TLS-12`). |
 | [ADR-0055](../adr/0055-http1-full-duplex-and-split-transport.md) | HTTP/1.1 Full-Duplex & Split Transport | H1 response head/body are readable during upload; early responses cancel the upload; half-written connections are never pooled; interim 1xx heads are skipped (`INV-TRANSPORT-11..13`). |
+| [ADR-0058](../adr/0058-ingress-dispatch.md) | Shared Ingress Dispatch | One handler span, cumulative body accounting and an absolute request body deadline per exchange (`INV-SERVER-26..27`). |
+| [ADR-0059](../adr/0059-ingress-exchange-lifecycle.md) | Ingress Exchange Lifetime | Listener limits, stable connection identity and per-request outcomes independent of trace retention (`INV-SERVER-28..29`). |
 
 ---
 

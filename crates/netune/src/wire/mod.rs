@@ -30,6 +30,7 @@ mod h1;
 mod h2;
 #[cfg(feature = "http3")]
 mod h3;
+mod upload;
 
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};

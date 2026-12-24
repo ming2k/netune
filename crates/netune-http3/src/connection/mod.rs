@@ -139,8 +139,8 @@ impl Connection {
         Ok(incoming.recv().await)
     }
 
-    pub fn send_goaway(&self, stream_id: u64) {
-        self.shared.send_goaway(stream_id);
+    pub async fn send_goaway(&self, stream_id: u64) -> Result<(), H3Error> {
+        self.shared.send_goaway(stream_id).await
     }
 }
 

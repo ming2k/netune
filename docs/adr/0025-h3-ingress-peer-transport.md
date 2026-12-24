@@ -71,9 +71,10 @@ boundary, not the connection machine.
 ### 2. The H3 state machine stays in the leaf
 
 `netune-http3::server` exposes a narrow `H3ServerConnection` / `H3ServerRequest`
-/ `H3ServerStream` adapter over the controlled `h3` runtime. `netune-server`
-maps that to `Handler` and always uses `netune_http3` types; it does not import
-the `h3` crate directly.
+/ `H3ServerStream` adapter over the owned HTTP/3 engine. The listener supplies
+`max_pending_h3_heads`. The leaf retains those reads across cancelled accepts,
+returns complete heads in readiness order and cancels unfinished reads on
+shutdown. A partial head cannot hold up a sibling while a read slot is free.
 
 The leaf remains egress/ingress neutral: it holds no listener, no handler and
 no admission policy.
@@ -91,8 +92,13 @@ that stream `0` is connection-level in the trace model.
 
 ### 4. Body and response are the shared handler shapes
 
-`RequestBody` is constructed with `new_at_stream`, so body events follow the
-H3 exchange. `H3BodySource` enforces `body_timeout` and `max_body_bytes`;
+[Shared dispatch](0058-ingress-dispatch.md) constructs `RequestBody` with
+the H3 exchange id. The admission quota bounds the exchange counter.
+GOAWAY names the next client bidirectional id after the highest accepted
+request. The control writer acknowledges the write before shutdown releases
+the driver. Sending zero would label accepted requests as unprocessed.
+`BodyBudget` enforces `body_timeout` and `max_body_bytes`.
+
 `H3ServerStream` resets an unconsumed body when the handler returns. Response
 translation removes HTTP/1.1-only hop-by-hop fields, adds `Date`, sends the
 head, writes `ResponseBody::Empty`/`Bytes`/`Stream`, and finishes exactly once.
@@ -110,14 +116,13 @@ per-exchange events and drain behavior are still recorded.
   by*: separate type, separate feature, no QUIC branch in `serve_selected`.
 
 - **`[INV-SERVER-23]` H3 Exchange Identity Is Non-Zero**: every H3 ingress
-  exchange gets a distinct non-zero trace id; the wire stream id lives in the
-  `H3StreamStart` event. *Enforced by*: `next_exchange` in
-  `netune-server/src/h3.rs::serve_connection` and `http3_ingress` asserting two
-  derived exchanges.
+  exchange gets a distinct non-zero trace id; the exchange record preserves the full wire stream id.
+  The `http3_ingress` loopback test checks stream zero and a gap caused by
+  an unfinished head.
 
 - **`[INV-SERVER-24]` H3 Owns the Same Bounds**: body timeout, handler timeout,
   write timeout, body ceiling and drain apply to H3 through the same
-  `ServerConfig`. *Enforced by*: `H3BodySource` and `write_response` consuming
+  `ServerConfig`. *Enforced by*: `BodyBudget` and `write_response` consuming
   the config rather than defining protocol-local defaults.
 
 ## Consequences

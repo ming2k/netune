@@ -32,7 +32,7 @@ This guide defines how `netune` is tested, what each test tier is for, and the r
 
 The WebSocket guide's code samples are also compiled and executed by `tests/e2e/websocket_guide.rs`, so a drifting guide fails CI instead of misleading readers. The HTTP guide has the equivalent guard in `tests/integration/serve_http_guide.rs`.
 
-`tests/e2e/interop.rs` is the only suite that may see both orchestrators, and it sees `netune` as a **dev-dependency**. It asserts two things at once: that a request completes between our own ends, and that neither orchestrator's production manifest names the other (`[INV-SERVER-01]`).
+The workspace test harness depends on both orchestrators through dev-dependencies. `tests/e2e/interop.rs` exercises them together. It asserts two things at once: that a request completes between our own ends, and that neither orchestrator's production manifest names the other (`[INV-SERVER-01]`).
 
 ### 1.1 Unit-test placement
 
@@ -170,6 +170,7 @@ cargo nextest run -p workspace-tests -E 'test(webtransport_security::)'
 cargo nextest run -p netune-quic
 
 # Doctests: nextest does not execute them, so this one gate stays on cargo
+cargo test --doc -p netune-server --all-features
 cargo test --doc --workspace --all-features
 
 # Deterministic zero-cost gate (requires valgrind + gungraun-runner)
@@ -205,6 +206,12 @@ cargo nextest run -p netune-webtransport --test differential
 The browser half of ADR-0037 Gate 4 is not automated yet: Chrome 157/159 do not
 advertise the `reset_stream_at` transport parameter that draft-17 requires, so a
 browser run fails before the first WebTransport session.
+
+Run `cargo bench --all-features --bench baseline` to inspect loopback throughput
+and nearest-rank request latency. H2 includes scheduler delay from spawn to
+body completion. Its batch time per operation measures inverse throughput.
+Compare repeated runs on an idle host with the same build and CPU settings.
+For fewer than 100 samples the reported p99 is the maximum.
 
 ### 4.2 Fuzzing and soak
 

@@ -125,18 +125,23 @@ pub struct ServerConfig {
     /// without limit: an unbounded accept queue converts a burst into memory exhaustion,
     /// and a client told "no" quickly can retry while one queued silently cannot.
     pub max_connections: usize,
+    /// Listener-wide admitted exchanges, held through response completion.
+    pub max_active_exchanges: usize,
+    /// Payload bytes held by transport-buffered request bodies on this listener.
+    pub max_buffered_body_bytes: usize,
+    /// Concurrent incomplete HTTP/3 request heads per QUIC connection.
+    pub max_pending_h3_heads: usize,
     /// Upper bound on requests served on one connection before it is closed.
     ///
-    /// Keep-alive is not a promise of indefinite reuse: a connection that has served its
-    /// quota gets `Connection: close` on the last response. This is what stops a long-lived
-    /// client from pinning a slot forever, and it gives a slow configuration rollout a
-    /// natural drain.
+    /// HTTP/1 announces close on its final response. HTTP/2 and HTTP/3
+    /// stop admission with GOAWAY and finish previously admitted streams.
     pub max_requests_per_connection: u32,
     /// Time allowed between accept and a complete request head (the slow-loris bound).
     pub head_timeout: Duration,
-    /// Time allowed between a complete head and a fully consumed request body.
+    /// Absolute read budget from head completion, including time between
+    /// reads and any discard needed for HTTP/1 reuse.
     pub body_timeout: Duration,
-    /// Time allowed for the handler plus the response it produces.
+    /// Time allowed for the handler to return a response head and body source.
     pub handler_timeout: Duration,
     /// Time allowed for one write of the response to make progress.
     ///
@@ -178,8 +183,9 @@ pub struct ServerConfig {
     pub trace_capacity: usize,
     /// Where each connection's trace is delivered when the connection ends (`ADR-0010`).
     ///
-    /// `None` by default, so a server nobody observes pays nothing. Install one and every
-    /// finished connection arrives as a complete [`IngressTrace`].
+    /// With the default `None`, admission limits still apply but no events or
+    /// exchange records are retained. An observer receives one [`IngressTrace`]
+    /// per finished connection with bounded history and lifetime totals.
     pub trace_sink: Option<Arc<dyn TraceObserver>>,
     /// Where listener-scoped events are delivered.
     ///
@@ -187,7 +193,7 @@ pub struct ServerConfig {
     /// got one, an accept failure, or a drain expiry. Those facts belong to the
     /// listener scope (`[INV-DIAG-07]`).
     pub listener_sink: Option<Arc<dyn ListenerObserver>>,
-    /// Whether an ingress trace adopts a peer's propagated trace id.
+    /// Capture a peer's propagated trace id on each exchange record.
     ///
     /// Off by default: reading a header is harmless, but the policy is named so
     /// a deployment can state whether it joins traces across hops.
@@ -209,7 +215,7 @@ pub struct H2Ingress {
     /// Per-stream receive window this listener advertises
     /// (`SETTINGS_INITIAL_WINDOW_SIZE`).
     ///
-    /// Also the per-stream request-body ceiling: the peer cannot send more than this until
+    /// Bounds outstanding bytes on the stream: the peer cannot send more than this until
     /// the handler consumes bytes and a `WINDOW_UPDATE` replenishes it, so memory is bounded
     /// by the window rather than by trust.
     pub initial_window_size: u32,
@@ -261,7 +267,7 @@ impl H2Ingress {
     }
 
     /// Reject values RFC 9113 §6.5.2 forbids.
-    #[cfg_attr(not(feature = "http2"), allow(dead_code))]
+    #[cfg(feature = "http2")]
     pub(crate) fn validate(&self) -> Result<(), crate::service::BindError> {
         if self.max_concurrent_streams == 0 {
             return Err(crate::service::BindError::Invalid(
@@ -297,6 +303,9 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             nodelay: true,
+            max_active_exchanges: 1024,
+            max_buffered_body_bytes: 256 * 1024 * 1024,
+            max_pending_h3_heads: 16,
             limits: Limits::for_ingress(),
             max_connections: 512,
             max_requests_per_connection: 1_000,
@@ -329,6 +338,9 @@ impl ServerConfig {
     pub const fn for_tests() -> Self {
         Self {
             nodelay: true,
+            max_active_exchanges: 1024,
+            max_buffered_body_bytes: 256 * 1024 * 1024,
+            max_pending_h3_heads: 16,
             limits: Limits::for_ingress(),
             max_connections: 8,
             max_requests_per_connection: 8,
@@ -390,6 +402,14 @@ impl ServerConfig {
     #[must_use]
     pub const fn with_max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
+        self
+    }
+
+    /// Set listener-wide active exchange and buffered upload limits.
+    #[must_use]
+    pub const fn with_exchange_limits(mut self, active: usize, buffered_bytes: usize) -> Self {
+        self.max_active_exchanges = active;
+        self.max_buffered_body_bytes = buffered_bytes;
         self
     }
 
@@ -477,6 +497,22 @@ impl ServerConfig {
     /// or bounds nothing is a configuration error, and reporting it at bind time is cheaper
     /// than discovering it as a hang.
     pub(crate) fn validate(&self) -> Result<(), crate::service::BindError> {
+        if [
+            self.max_connections,
+            self.max_active_exchanges,
+            self.max_buffered_body_bytes,
+            self.max_pending_h3_heads,
+        ]
+        .into_iter()
+        .any(|n| n > tokio::sync::Semaphore::MAX_PERMITS)
+            || self.max_active_exchanges == 0
+            || self.max_buffered_body_bytes == 0
+            || self.max_pending_h3_heads == 0
+        {
+            return Err(crate::service::BindError::Invalid(
+                "listener limits must be positive and fit a semaphore",
+            ));
+        }
         if self.max_connections == 0 {
             return Err(crate::service::BindError::Invalid(
                 "max_connections must be at least 1",
@@ -805,29 +841,6 @@ impl ListenerObserver for CollectingListenerObserver {
 pub(crate) fn emit_listener(observer: &Option<Arc<dyn ListenerObserver>>, event: ListenerEvent) {
     if let Some(observer) = observer {
         observer.event(event);
-    }
-}
-
-/// Adopt a propagated trace id from an ingress request head.
-///
-/// This only changes the envelope identity; it never changes a timing or an
-/// event. A malformed header is ignored rather than rejecting the request: the
-/// trace id is diagnostic metadata, not a protocol requirement.
-pub(crate) fn adopt_trace_id(
-    config: &ServerConfig,
-    recorder: &netune_trace::TraceCollector,
-    headers: &http::HeaderMap,
-) {
-    let Some(name) = config.trace_propagation.header() else {
-        return;
-    };
-    let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) else {
-        return;
-    };
-    if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok())
-        && !value.is_empty()
-    {
-        recorder.set_trace_id(netune_trace::TraceId::new(value));
     }
 }
 

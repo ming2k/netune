@@ -7,6 +7,7 @@
 //! rather than hard-coded library defaults.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::QuicError;
@@ -72,7 +73,7 @@ impl Default for QuicTransportParameters {
 /// resolution path; an unknown name is a hard error, never a silent default.
 #[derive(Debug, Clone)]
 pub struct QuicProfileRegistry {
-    profiles: HashMap<String, QuicProfile>,
+    profiles: HashMap<String, Arc<QuicProfile>>,
 }
 
 impl Default for QuicProfileRegistry {
@@ -83,7 +84,7 @@ impl Default for QuicProfileRegistry {
             QuicProfile::chrome_quic(),
             QuicProfile::cloud_optimized(),
         ] {
-            profiles.insert(profile.name.to_string(), profile);
+            profiles.insert(profile.name.to_string(), Arc::new(profile));
         }
         Self { profiles }
     }
@@ -92,12 +93,23 @@ impl Default for QuicProfileRegistry {
 impl QuicProfileRegistry {
     /// Insert or replace a named profile in this registry and return the updated registry.
     pub fn with_profile(mut self, profile: QuicProfile) -> Self {
-        self.profiles.insert(profile.name.to_string(), profile);
+        self.profiles
+            .insert(profile.name.to_string(), Arc::new(profile));
         self
     }
 
     /// Resolve a profile by name, returning [`QuicError::Config`] if not registered.
     pub fn resolve(&self, name: &str) -> Result<&QuicProfile, QuicError> {
+        self.lookup(name).map(Arc::as_ref)
+    }
+
+    /// Share the registered profile with a connection plan. Replacing a
+    /// registration leaves previously resolved plans unchanged.
+    pub fn resolve_shared(&self, name: &str) -> Result<Arc<QuicProfile>, QuicError> {
+        self.lookup(name).map(Arc::clone)
+    }
+
+    fn lookup(&self, name: &str) -> Result<&Arc<QuicProfile>, QuicError> {
         self.profiles.get(name).ok_or_else(|| {
             QuicError::Config(format!(
                 "unknown QUIC profile {name:?}; registered: {}",
@@ -219,6 +231,22 @@ impl QuicProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_share_a_profile_until_the_registration_changes() {
+        let registry = QuicProfileRegistry::default();
+        let first = registry.resolve_shared("chrome-quic").expect("built-in");
+        let second = registry
+            .resolve_shared("chrome-quic")
+            .expect("same profile");
+        assert!(Arc::ptr_eq(&first, &second));
+        let mut updated = QuicProfile::chrome_quic();
+        updated.keep_alive = Some(Duration::from_secs(7));
+        let registry = registry.with_profile(updated);
+        let replacement = registry.resolve("chrome-quic").expect("updated");
+        assert_eq!(replacement.keep_alive, Some(Duration::from_secs(7)));
+        assert_ne!(first.keep_alive, replacement.keep_alive);
+    }
 
     #[test]
     fn named_profiles_resolve_through_one_registry() {

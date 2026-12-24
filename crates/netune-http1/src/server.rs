@@ -154,17 +154,17 @@ impl<R: AsyncRead + Unpin> Http1ServerReader<R> {
     /// Which framing a *request* uses. See the module docs for why each refusal
     /// exists.
     fn body_kind(method: &Method, headers: &HeaderMap) -> Result<BodyKind, HttpError> {
-        let (chunked, lengths) = framing_headers(headers);
+        let (chunked, length) = framing_headers(headers)?;
         let has_transfer_encoding = headers.contains_key(http::header::TRANSFER_ENCODING);
         // RFC 9110 §9.3.6: a `CONNECT` request has no body. Accepting one would frame
         // bytes that belong to the tunnel this request is trying to open.
-        if method == Method::CONNECT && (chunked || !lengths.is_empty()) {
+        if method == Method::CONNECT && (chunked || length.is_some()) {
             return Err(HttpError::Protocol(
                 "a CONNECT request may not carry a body",
             ));
         }
         if chunked {
-            if !lengths.is_empty() {
+            if length.is_some() {
                 return Err(HttpError::Protocol(
                     "both transfer-encoding and content-length",
                 ));
@@ -192,14 +192,15 @@ impl<R: AsyncRead + Unpin> Http1ServerReader<R> {
             // request) and "ignore the body" (which leaves it in the stream).
             return Err(HttpError::Protocol("unsupported request transfer-encoding"));
         }
-        if !lengths.is_empty() {
-            if lengths.iter().any(|len| *len != lengths[0]) {
-                return Err(HttpError::Protocol("conflicting content-length headers"));
-            }
-            return Ok(BodyKind::Length(lengths[0]));
+        if let Some(length) = length {
+            return Ok(BodyKind::Length(length));
         }
-        // No framing headers: a request has no body. Never `UntilClose`.
         Ok(BodyKind::Empty)
+    }
+
+    /// Take decoded trailing fields once the body ends.
+    pub fn take_trailers(&mut self) -> Option<http::HeaderMap> {
+        self.io.trailers.take()
     }
 
     /// Read the next body bytes, or `None` at the end of the body.

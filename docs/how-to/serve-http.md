@@ -1,7 +1,7 @@
 # Serve HTTP/1.1 and HTTP/2
 
 This guide builds an origin that answers both protocols behind one handler, streams a response, bounds
-what a hostile peer can cost, and reports a per-exchange trace an operator can actually read.
+what a hostile peer can cost, and reports per-exchange outcomes in a connection trace.
 
 The decision behind it is [ADR-0011](../adr/0011-server-side-ingress-transport.md) (ingress is its own
 orchestrator) plus [ADR-0012](../adr/0012-http2-ingress.md) (one connection machine, two roles),
@@ -42,9 +42,8 @@ server.serve(async {}).await;
 
 Two things are worth noticing before anything else:
 
-- **There is no routing here, and that is deliberate.** A transport that decides which path maps to
-  which function is a framework, and this crate is not one. `request.target_str()` is the bytes the peer
-  sent, unmodified.
+- **The handler owns routing.** HTTP/1 preserves the request target. For ordinary
+  HTTP/2 and HTTP/3 requests, route on the path and query and read the authority from Host.
 - **`ServerConfig::default()` is sized for a public port**, not for a laptop: 512 connections, 16 KiB
   heads, 64 headers, four separate phase timeouts, a 1 000-request reuse quota. See
   [§4](#4-the-bounds-and-what-each-one-stops) for what each one stops.
@@ -53,7 +52,8 @@ Two things are worth noticing before anything else:
 
 ## 2. Both protocols, one handler
 
-`ServerConfig::protocols` defaults to `Protocols::BOTH`. A connection is classified from its first
+`ServerConfig::protocols` defaults to `Protocols::BOTH` with the `http2` feature and
+`Protocols::HTTP1` without it. A plaintext connection is classified from its first
 bytes — `PRI *` means prior-knowledge HTTP/2, anything else is HTTP/1.1 — and a TLS terminator in front
 of the listener uses `Protocols::alpn()` to negotiate `h2`/`http/1.1` in that preference order.
 
@@ -72,10 +72,12 @@ There is no in-place upgrade. A client that opens with the HTTP/2 preface agains
 `HTTP1`-only listener gets `505 HTTP Version Not Supported` and a closed socket, rather than a silent
 downgrade it cannot detect. That is `[INV-SERVER-09]`.
 
-The handler does not know which protocol it is serving, and it does not need to. The request it
-receives carries the same method, target, headers and body framing either way, and
-`:authority`-without-`Host` (HTTP/2) and `Host`-without-`:authority` (HTTP/1.1) are translated so one
-field always names the authority.
+Use the same handler for all three protocols. H2 and H3 expose the path and
+query in the request target and supply Host from `:authority` when needed.
+Their request bodies use `BodyKind::StreamEnd`. Read all versions through
+`RequestBody`. The server applies HEAD and bodyless status rules after the
+handler returns. On H2 and H3 it also strips connection-specific response
+headers, including every field named by Connection.
 
 ---
 
@@ -85,7 +87,7 @@ Without TLS the listener speaks HTTP directly; with it, the handshake happens in
 connection pipeline — same admission control, same drain, same trace. Turn the feature on to use it:
 
 ```toml
-netune-server = { git = "https://github.com/ming2k/netune", tag = "v0.1.4", features = ["tls"] }
+netune-server = { git = "https://github.com/ming2k/netune", tag = "v0.2.0", features = ["tls"] }
 ```
 
 ```rust
@@ -201,13 +203,27 @@ let config = ServerConfig::default()
 | Bound | Stops | Answers with |
 | :--- | :--- | :--- |
 | `max_connections` | a burst turning one listener into an OOM | immediate close (shedding is explicit) |
-| `max_requests_per_connection` | one client pinning a slot forever | `Connection: close` on the last response |
-| `head_timeout` | slow loris (open, then whisper) | `408` where it can be written |
-| `body_timeout` | slow upload holding a worker | connection close |
-| `handler_timeout` | an application bug that never returns | `500`, connection closed |
-| `write_timeout` | slow *read*: a peer that opens its window a byte at a time | connection close |
-| `write_timeout` (again) | a streaming handler that returns and then never produces a chunk | connection close |
-| `limits.max_body_bytes` | a body larger than the operator granted | `413`, or the codec's limit error |
+| `max_requests_per_connection` | unlimited reuse | H1 announces close, H2 and H3 send GOAWAY and finish admitted streams |
+| `head_timeout` | stalled request head | `408` where it can be written |
+| `body_timeout` | slow upload | `408` when a read expires and a response is possible |
+| `handler_timeout` | application future that never returns | `500` |
+| `write_timeout` | stalled writes, H2 send credit or streaming producer | terminate the affected stream or connection |
+| `limits.max_body_bytes` | oversized upload | `413` when a response is possible |
+
+Use `with_exchange_limits(active, buffered_bytes)` to cap concurrent responses
+and payload held by `read_to_end` or `read_to_end_within` across one listener.
+Defaults are 1,024 exchanges and 256 MiB. Clones and slices keep the allocation
+charged. Exhaustion during collection gives 503. Stream large uploads with
+`next_chunk` and account for any copies your handler retains. After EOF,
+`take_trailers()` returns trailing fields once. H3 also bounds pending request
+heads per connection with `max_pending_h3_heads` (default 16).
+
+The body clock starts at head completion. Neither a successful chunk nor an
+H1 discard renews it. Time spent processing between reads counts toward this
+deadline. A handler can respond early. If it reads a valid prefix, a later
+read can still fail. The server replaces an apparent success after a failed
+body read with a transport error response. H1 discards unread data one chunk
+at a time only when the connection is eligible for reuse.
 
 `max_body_bytes` is cumulative across every `next_chunk`, and a declared `Content-Length` beyond it is
 refused **before** the first body byte is read — so a peer cannot make the server read toward a size the
@@ -260,6 +276,13 @@ visible in review rather than silent.
 ---
 
 ## 6. What the trace tells you
+
+Use `trace.totals` for lifetime counts, even if the event log wraps. Use
+`trace.records` for recent outcomes in completion order. A propagated request
+id appears in `record.trace_id`. The connection keeps its own `trace.meta.id`.
+`record.wire_stream` preserves QUIC stream zero and the full stream number.
+The event key is zero on H1, the stream number on H2 and the local exchange
+ordinal on H3.
 
 Install an observer and every finished connection arrives as one `IngressTrace`, tagged with the
 protocol that served it and with each event carrying its stream identity:

@@ -343,10 +343,6 @@ impl Recorder {
         &self.meta
     }
 
-    pub(crate) fn set_trace_id(&mut self, id: crate::TraceId) {
-        self.meta.id = id;
-    }
-
     /// The bounded diagnostic side table.
     pub fn diagnostics(&self) -> &DiagnosticTable {
         &self.diagnostics
@@ -588,19 +584,6 @@ impl TraceCollector {
             .unwrap_or_else(|error| error.into_inner())
             .meta()
             .clone()
-    }
-
-    /// Adopt a trace id received from a peer.
-    ///
-    /// The ingress recorder starts at accept with a generated id; a propagated
-    /// request header lets it join an egress attempt. The sink is not installed
-    /// on an ingress recorder until the connection finishes, so there is no
-    /// already-emitted `trace_started` to contradict.
-    pub fn set_trace_id(&self, id: crate::TraceId) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .set_trace_id(id);
     }
 
     /// Record one terminal diagnostic.

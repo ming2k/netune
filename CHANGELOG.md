@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+See [Migrating to 0.2.0](docs/reference/migration-0.2.0.md) for the HTTP/2
+observer and trace API changes.
+
+### Changed
+
+- Ingress keeps a stable connection id. Join propagated ids through
+  `IngressTrace.records` and use `totals` for lifetime counts. Removed
+  `TraceCollector::set_trace_id`. Use `ServerConfig` builders for listener
+  limits. Buffered request bodies retain capacity through their last clone.
+- H2 handlers receive path and query with the authority in Host. Handle
+  `BodyKind::StreamEnd` in exhaustive matches and `StreamEvent::Refused`
+  in HTTP/2 observers. Request trailers are available after EOF.
+- Preview HTTP/3 connection plans now share an `Arc<QuicProfile>` from the
+  registry. Use `ConnectionPlan::h3_plan()` to borrow the resolved profiles.
+- H3 reads pending heads concurrently with a per-connection limit.
+  Client uploads share cancellation and response-head deadlines.
+- All HTTP versions enforce the connection request quota and use a single body
+  deadline from head completion. A failed upload read can override a handler
+  response. Both HTTP/1 roles reject invalid Content-Length members.
+- HTTP/2 applications using struct literals must set `ServerSessionConfig::max_requests`.
+  Exhaustive matches must handle `H2ResponseBody::CheckedStream` and the new
+  byte count in `StreamEvent::ResponseEnd { payload }`. `H2Body` and
+  `H2Request` lose the `UnwindSafe` and `RefUnwindSafe` auto traits.
+
+### Fixed
+
+- Plain TCP selection preserves a fragmented HTTP/2 preface and HTTP/1
+  requests starting with the same bytes. Both TLS and plaintext enforce
+  listener protocol policy in the same dispatcher.
+- H2 and H3 strip connection-specific response fields, including fields
+  named by multiple Connection lines. Local H2 refusals emit a single
+  `StreamEvent::Refused`. Handler status edits respect bodyless responses.
+- HTTP/2 tracks handler spans and body reads per stream, applies backpressure
+  to producers, and keeps admitted uploads live during drain. HTTP/3 shutdown
+  preserves accepted request ids. Response totals count successful writes.
+- Refreshed locked versions of serde, serde_core, serde_derive, serde_json and
+  pin-project-lite to pass the advisory and yanked-version checks.
+
 ## [0.1.4] - 2026-12-01
 
 ### Added

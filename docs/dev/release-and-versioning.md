@@ -26,7 +26,7 @@ Every crate is lockstep-versioned from a single source of truth:
 Version policy: starting at **`0.1.0` (GA)**, the **Stable** tier follows
 pre-1.0 SemVer discipline:
 
-- **Patch releases (`0.1.z`)** fix bugs, regressions, and security issues only
+- **Patch releases (`0.y.z`)** fix bugs, regressions, and security issues only
   without breaking Stable public APIs.
 - **Minor releases (`0.y.0`)** introduce additive APIs and documented breaking or
   behavioral changes cleanly.
@@ -34,8 +34,7 @@ pre-1.0 SemVer discipline:
   `0.x` releases when documented in `CHANGELOG.md`.
 
 Prior `0.0.x` tags treated every patch as potentially breaking under Cargo's
-initial `0.0.z` resolver semantics. Consumers should pin exact tags or use
-`^0.1.0` once on GA.
+initial `0.0.z` resolver semantics. Consumers should pin the exact git tag or commit for their chosen release.
 
 ---
 
@@ -51,7 +50,7 @@ initial `0.0.z` resolver semantics. Consumers should pin exact tags or use
   ```
 
 - The CI `Release` workflow verifies the tag is a real annotated/signed tag object (`refs/tags/<tag>^{tag}`), verifies it matches `[workspace.package] version`, generates a CycloneDX SBOM asset (`cargo cyclonedx`), and creates the GitHub Release from `CHANGELOG.md`.
-- Tags are immutable once pushed. A wrong tag is deleted and re-created on a corrected commit only before external consumption — nothing is published to a crate registry, so forward patch tags are preferred.
+- Tags are immutable once pushed. Correct a published release with a new version and tag.
 
 ---
 
@@ -60,7 +59,7 @@ initial `0.0.z` resolver semantics. Consumers should pin exact tags or use
 Consumers depend on a tag:
 
 ```toml
-netune = { git = "https://github.com/ming2k/netune", tag = "v0.1.4" }
+netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.0" }
 ```
 
 - `tag` is the readable form, `rev = "<sha>"` the most reproducible. Never recommend `branch`.
@@ -98,7 +97,18 @@ The crates were published to crates.io once (`0.0.1` for five of them, `0.0.2` f
    done
    ```
 
-   For post-`0.1.0` releases, run `cargo semver-checks check-release --baseline-rev v0.1.0` on Stable crates to verify zero unintended breaking changes in patch/minor releases.
+   For a patch release, CI checks Stable crates against the first tag of the
+   same minor line (`v0.y.0`). For a new minor line, review the differences
+   from the last published tag and document breaking changes in migration
+   notes. To identify changes that would break a patch release, run the
+   following before tagging the candidate.
+
+   ```bash
+   previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*')"
+   cargo semver-checks check-release --baseline-rev "$previous" --release-type patch \
+     -p netune -p netune-server -p netune-http1 -p netune-http2 \
+     -p netune-ws -p netune-io -p netune-egress -p netune-trace -p netune-diagnostics
+   ```
 
 8. Commit as `netune X.Y.Z: <one-line summary>`, then create and push the annotated tag (section 2).
 9. Watch the `Release` workflow: it creates the GitHub Release from the changelog. Spot-check the body.

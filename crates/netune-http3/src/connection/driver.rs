@@ -85,7 +85,7 @@ pub(crate) async fn drive(
         let shared = shared.clone();
         tasks.spawn(async move {
             while let Some(command) = control_rx.recv().await {
-                let ControlCommand::GoAway(stream_id) = command;
+                let ControlCommand::GoAway(stream_id, sent) = command;
                 if let Err(error) = frame::write_goaway(&mut control_send, stream_id).await {
                     shared.set_error(
                         error_code::H3_CLOSED_CRITICAL_STREAM,
@@ -93,6 +93,7 @@ pub(crate) async fn drive(
                     );
                     return;
                 }
+                let _ = sent.send(());
             }
             std::future::pending::<()>().await;
         });

@@ -99,9 +99,10 @@ TracePropagation::Off
 TracePropagation::Header(name)
 ```
 
-When enabled, egress adds the header and records it; ingress extracts it or generates a new id,
-echoes it, and both envelopes carry the same `TraceId`. The policy is part of the request/connection
-plan, not a hidden side effect.
+When enabled, egress adds the header. Ingress records a nonempty textual value
+up to 256 bytes on the admitted exchange. The connection envelope retains
+its local id across keep-alive and multiplexing. See
+[ADR-0059](0059-ingress-exchange-lifecycle.md).
 
 ### 5. Schema v2 is a clean break
 
@@ -112,8 +113,7 @@ compatibility shim.
 ## Invariants & Behavioral Boundaries
 
 - **`[INV-DIAG-03]` One Identity Across Directions**: when propagation is enabled, the egress and
-  ingress envelopes for one exchange share a `TraceId`; when it is disabled, each side still has a
-  real locally generated id. *Enforced by*: an egress-to-server integration test and a trace-id
+  ingress exchange record share a `TraceId`. Both envelopes retain local identities. *Enforced by*: an egress-to-server integration test and a trace-id
   format test.
 
 - **`[INV-DIAG-04]` Sink Context Is Not Flattened**: every event delivered to a `TraceSink` carries

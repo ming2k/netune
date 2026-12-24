@@ -44,6 +44,7 @@ impl Handler for OracleEcho {
             let bytes = body.read_to_end().await.unwrap_or_default();
             Response::ok(bytes)
                 .with_header("x-method", request.method.as_str())
+                .with_header("x-host", request.headers["host"].to_str().unwrap())
                 .with_header("x-path", path)
         })
     }
@@ -190,7 +191,7 @@ async fn h2_client_interoperates_with_server_over_tls_alpn_h2() {
 
     let req = Request::builder()
         .method(Method::POST)
-        .uri("https://localhost/echo")
+        .uri("https://localhost/echo?q=1")
         .body(())
         .unwrap();
     let (resp_fut, mut send) = client.send_request(req, false).unwrap();
@@ -199,10 +200,8 @@ async fn h2_client_interoperates_with_server_over_tls_alpn_h2() {
     let resp = resp_fut.await.expect("tls h2 resp");
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-method").unwrap(), "POST");
-    assert_eq!(
-        resp.headers().get("x-path").unwrap(),
-        "https://localhost/echo"
-    );
+    assert_eq!(resp.headers().get("x-path").unwrap(), "/echo?q=1");
+    assert_eq!(resp.headers()["x-host"], "localhost");
     assert_eq!(
         read_h2_body(resp.into_body()).await.as_ref(),
         b"over-tls-alpn-h2"

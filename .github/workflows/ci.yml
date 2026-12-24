@@ -155,6 +155,8 @@ jobs:
       - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
+      - name: Compile ingress guides without workspace feature unification
+        run: cargo test --doc -p netune-server --all-features
       - run: cargo test --doc --workspace --all-features
         env:
           RUSTFLAGS: ""

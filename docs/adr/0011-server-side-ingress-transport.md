@@ -114,12 +114,11 @@ constraint already in this repository:
   `EventKind::IngressDispatch`. A surface must not read a clock to produce one.
   *Enforced by*: `derive_ingress` takes only a `&RequestTrace`; every field is a
   `Reading<u64>`.
-- **`[INV-SERVER-03]` A Request Is Bounded Before It Is Served**: the head, the
-  header count, the body and the time allowed to produce them are all bounded
-  before the handler is invoked, so a slow or oversized peer cannot consume
-  worker time or memory the operator did not grant. A violation closes the
-  connection without invoking the handler. *Enforced by*: `Limits` re-used from
-  the codec, `ServerConfig::head_timeout`, and the pre-dispatch tests.
+- **`[INV-SERVER-03]` Establish limits before dispatch.** Validate the head and
+  declared length first. The handler reads a streaming body through a cumulative
+  byte limit and one deadline. Later failures can follow an accepted prefix.
+  [ADR-0058](0058-ingress-dispatch.md) assigns enforcement to shared dispatch
+  and `BodyBudget`. See `declared_and_streamed_uploads_obey_the_same_ceiling`.
 - **`[INV-SERVER-04]` One Framing Implementation**: request- and
   response-direction body decoding share one state machine; chunked decoding
   exists once. *Enforced by*: `netune-http1` has a single `StreamState` and a
@@ -129,6 +128,11 @@ constraint already in this repository:
   a connection that cannot be admitted is closed rather than queued without
   limit. *Enforced by*: `ServerConfig::max_connections` gates on a semaphore
   permit acquired before the connection task is spawned.
+  A separate lifetime quota counts admitted requests per connection.
+  H1 announces close on its final response. H2 and H3 send GOAWAY at the
+  admission boundary and continue serving accepted streams. Using concurrency
+  alone would allow unlimited sequential admissions on one connection.
+  The H2 rotation and H3 ingress loopback tests cover the final admission.
 - **`[INV-SERVER-06]` Shutdown Drains** (amends `[INV-WS-01]`): on shutdown the
   listener stops accepting, in-flight exchanges are allowed to finish up to a
   deadline, and only then are their sockets closed.

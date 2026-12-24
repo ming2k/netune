@@ -12,8 +12,15 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Replace any application-supplied dates at the final response boundary.
+pub(crate) fn stamp(headers: &mut http::HeaderMap) {
+    if let Ok(value) = http::HeaderValue::from_str(&http_date()) {
+        headers.insert(http::header::DATE, value);
+    }
+}
+
 /// The current time as an RFC 9110 IMF-fixdate, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
-pub(crate) fn http_date() -> String {
+fn http_date() -> String {
     format_at(SystemTime::now())
 }
 

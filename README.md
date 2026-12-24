@@ -65,6 +65,7 @@ object you can inspect, fingerprint, and change:
 **Resilience** — multiplexed pooling, safe replay, and bounded exchanges:
 
 - **One client for HTTP/1.1, HTTP/2, and HTTP/3**: `Target::with_protocol` (`HttpProtocol::{Auto, Http1, Http2, Http3}`) routes through `Client` and `Pool`, with multiplexed `H2ClientSession` and `H3Session` sharing, cold-dial singleflight coalescing, isolated stream cancellation, and streaming request uploads (`RequestBody::Stream`).
+- **Ingress limits** apply across protocols. Each listener defaults to 512 connections, 1,024 active exchanges and 256 MiB of collected request bodies. Each connection admits up to 1,000 requests. HTTP/3 allows 16 pending request heads per connection. See [server bounds](docs/how-to/serve-http.md#4-the-bounds-and-what-each-one-stops).
 - **Governed pooling**: `PoolConfig` caps idle sockets per authority (`max_idle_per_authority`), across the entire pool (`max_idle_total`), and concurrent in-flight exchanges per authority and globally (`max_in_flight_per_authority`, `max_in_flight_total`), with a weak-referenced background reaper and synchronous `Pool::reap()`.
 - **Bounded establishment & exchanges**: DNS/TCP, proxy tunnel, TLS, HTTP/2 preface + SETTINGS, WebSocket upgrade and SOCKS5 UDP associate have explicit establishment bounds; `request_timeout`, `response_head_timeout` and `body_idle_timeout` are finite by default and can be removed only explicitly (`INV-TRANSPORT-05`, `INV-TRANSPORT-08`).
 - **Safe replay**: stale pooled sockets are probed before write and re-sent only when the peer refused processing (`RetryableProtocol`) or the request is replay-safe (`Request::is_replay_safe`, `INV-TRANSPORT-06`).
@@ -84,12 +85,13 @@ capability of anything long-running.
 
 ### Use as a dependency
 
-The crates are consumed from this repository by tag (`0.1.0` GA for the Stable tier):
+The dependency examples below require the `v0.2.0` release tag. Until it is published,
+use the last published tag `v0.1.4` with its matching documentation.
 
 ```toml
 [dependencies]
-netune = { git = "https://github.com/ming2k/netune", tag = "v0.1.4" }
-netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.1.4" }
+netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.0" }
+netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.2.0" }
 ```
 
 Pin a `tag` (or a `rev` for the strictest reproducibility) and upgrade
@@ -156,6 +158,7 @@ stages as if they had not happened.
   - [Crates Reference](docs/reference/crates.md)
   - [System Architecture](docs/reference/architecture.md)
   - [Stability and Production Boundaries](docs/reference/stability.md)
+  - [Migrating to 0.2.0](docs/reference/migration-0.2.0.md)
   - [Migrating to 0.1.0 (GA)](docs/reference/migration-0.1.0.md)
 - **Security**: [Security Policy](.github/SECURITY.md)
 - **Explanation**: [all articles](docs/explanation/index.md)
@@ -166,7 +169,7 @@ stages as if they had not happened.
 
 ## Status
 
-**`0.1.4` (Stable tier GA line)**. Every workspace crate is lockstep-versioned at `0.1.4`; HTTP/3, owned TLS (`netune-tls`), and `netune-probe` are Preview; WebTransport is Experimental (see [Stability and Production Boundaries](docs/reference/stability.md)).
+**`0.2.0` (Stable tier GA line)**. Every workspace crate is lockstep-versioned at `0.2.0`; HTTP/3, owned TLS (`netune-tls`), and `netune-probe` are Preview; WebTransport is Experimental (see [Stability and Production Boundaries](docs/reference/stability.md)).
 
 MSRV: 1.95.0. Tier-1 OS: Linux. License: MIT.
 

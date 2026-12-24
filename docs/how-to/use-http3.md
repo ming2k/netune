@@ -4,6 +4,9 @@ HTTP/3 is a peer transport in both directions: `netune-http3` owns the RFC 9114
 state machine, while each orchestrator owns its side of the socket. The client
 can stream an upload; the server is a separate QUIC listener.
 
+Enable the `http3` feature on `netune` for the unified client and on
+`netune-server` for ingress. Both are [Preview](../reference/stability.md).
+
 The decisions behind this guide are [ADR-0024](../adr/0024-h3-streaming-request-bodies.md)
 (streaming request bodies), [ADR-0025](../adr/0025-h3-ingress-peer-transport.md)
 (HTTP/3 ingress is a peer transport), [ADR-0027](../adr/0027-owned-h3-qpack.md)
@@ -134,8 +137,9 @@ server.serve(async {}).await;
 The listener admits at most `max_connections` QUIC connections, sheds excess
 handshakes immediately, and drains in-flight request streams up to
 `drain_timeout`. Each request is a handler task; the body is bounded by
-`body_timeout` and `max_body_bytes`, and an unconsumed body is reset rather than
-pinning the stream.
+one `body_timeout` deadline and cumulative `max_body_bytes`. The server resets
+an unconsumed body. Reaching `max_requests_per_connection` sends GOAWAY
+and leaves admitted streams running.
 
 ## 4. Read the trace
 

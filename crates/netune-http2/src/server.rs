@@ -27,9 +27,9 @@
 //!
 //! A session that only awaited the socket would sit in `read_frame` while a handler finished, which
 //! is the difference between a server and a deadlock: the client is waiting for a response that is
-//! already computed. The loop therefore awaits the socket *and* a wake-up channel that carries
-//! handler completions and streamed-body chunks. Both are cheap to poll and neither can lose an
-//! event, because a wake-up is a message rather than a level.
+//! already computed. The session polls task handles, consumption receipts,
+//! response channels and the socket together. A blocked stream retains one
+//! pending response chunk and stops pulling from its producer.
 //!
 //! # What the server will not do
 //!
@@ -40,18 +40,20 @@
 //! - **No priority scheduling.** `PRIORITY` frames are accepted and ignored (§5.3.1 permits it); a
 //!   scheduler is policy and this is a transport.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::connection::{CLIENT_PREFACE, DEFAULT_WINDOW, H2Connection, LocalSettings, error_code};
+use crate::connection::{CLIENT_PREFACE, H2Connection, LocalSettings, error_code};
 use crate::error::H2Error;
-use crate::frame::{Frame, SETTING_INITIAL_WINDOW_SIZE};
+use crate::frame::Frame;
 
 /// The bounds and advertised values one HTTP/2 session uses.
 ///
@@ -65,13 +67,11 @@ pub struct ServerSessionConfig {
     pub local: LocalSettings,
     /// Connection-level receive window to advertise.
     pub connection_window: u32,
-    /// How many request chunks may be buffered for a handler before the read loop applies
-    /// back-pressure.
-    ///
-    /// This channel is the only place request bytes are held, so the effective ceiling per stream is
-    /// the advertised window; a peer that ignores flow control stalls itself rather than growing our
-    /// memory.
+    /// Per-stream channel slots. Further chunks coalesce within the
+    /// uncredited receive window until the application consumes a slot.
     pub body_channel_capacity: usize,
+    /// Lifetime request admission limit, independent of concurrent streams.
+    pub max_requests: u32,
     /// Bound on any single frame write.
     ///
     /// The slow-*read* defence: a peer that opens its receive window one byte at a time must not hold
@@ -105,6 +105,7 @@ impl ServerSessionConfig {
             settings: local.parameters(),
             local,
             connection_window: 4 * 1024 * 1024,
+            max_requests: u32::MAX,
             body_channel_capacity: 4,
             write_timeout: std::time::Duration::from_secs(30),
             handshake_timeout: std::time::Duration::from_secs(10),
@@ -124,6 +125,7 @@ impl ServerSessionConfig {
             settings: local.parameters(),
             local,
             connection_window: 65_535,
+            max_requests: u32::MAX,
             body_channel_capacity: 2,
             write_timeout: std::time::Duration::from_secs(2),
             handshake_timeout: std::time::Duration::from_secs(2),
@@ -157,6 +159,13 @@ impl ServerSessionConfig {
     #[must_use]
     pub const fn with_body_channel_capacity(mut self, cap: usize) -> Self {
         self.body_channel_capacity = cap;
+        self
+    }
+
+    /// Send GOAWAY after admitting this many requests. At least one is served.
+    #[must_use]
+    pub fn with_max_requests(mut self, max: u32) -> Self {
+        self.max_requests = max.max(1);
         self
     }
 
@@ -229,17 +238,40 @@ impl H2Request {
 #[derive(Debug)]
 pub struct H2Body {
     rx: mpsc::Receiver<Bytes>,
+    ack: Option<mpsc::Sender<u32>>,
+    trailers: Option<oneshot::Receiver<http::HeaderMap>>,
+    received_at: tokio::time::Instant,
     finished: bool,
     read: u64,
 }
 
 impl H2Body {
-    fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+    fn new(
+        rx: mpsc::Receiver<Bytes>,
+        ack: mpsc::Sender<u32>,
+        trailers: oneshot::Receiver<http::HeaderMap>,
+    ) -> Self {
         Self {
+            ack: Some(ack),
+            trailers: Some(trailers),
+            received_at: tokio::time::Instant::now(),
             rx,
             finished: false,
             read: 0,
         }
+    }
+
+    /// Take trailing fields once all DATA has been consumed.
+    pub fn take_trailers(&mut self) -> Option<http::HeaderMap> {
+        if !self.finished {
+            return None;
+        }
+        self.trailers.take()?.try_recv().ok()
+    }
+
+    /// When the decoded request was handed to the session, before task scheduling.
+    pub fn received_at(&self) -> tokio::time::Instant {
+        self.received_at
     }
 
     /// A body that is already complete, which is the common case for a small request.
@@ -250,6 +282,9 @@ impl H2Body {
         }
         drop(tx);
         Self {
+            ack: None,
+            trailers: None,
+            received_at: tokio::time::Instant::now(),
             rx,
             finished: false,
             read: 0,
@@ -268,6 +303,9 @@ impl H2Body {
         }
         match self.rx.recv().await {
             Some(chunk) => {
+                if let Some(ack) = &self.ack {
+                    let _ = ack.try_send(chunk.len() as u32);
+                }
                 self.read += chunk.len() as u64;
                 Some(chunk)
             }
@@ -318,6 +356,9 @@ pub enum H2ResponseBody {
     Bytes(Bytes),
     /// Chunks produced while the response is written. Dropping the sender ends the body.
     Stream(mpsc::Receiver<Bytes>),
+    /// A producer must send an explicit None to finish successfully. Closing
+    /// without that marker resets this stream, including on producer panic.
+    CheckedStream(mpsc::Receiver<Option<Bytes>>),
 }
 
 impl H2Response {
@@ -380,6 +421,12 @@ pub type ResponseFuture<'a> = std::pin::Pin<Box<dyn Future<Output = H2Response> 
 /// application function. A protocol-specific handler trait would force every application to write
 /// its routing twice.
 pub trait H2Handler: Send + Sync + 'static {
+    /// Reserve application capacity before spawning a stream task.
+    /// Returning false refuses this stream without running the handler.
+    fn try_admit(&self, _request: &H2Request) -> bool {
+        true
+    }
+
     /// Answer one request.
     fn handle(&self, request: H2Request) -> ResponseFuture<'_>;
 }
@@ -395,7 +442,7 @@ pub enum SessionEnd {
     Protocol(H2Error, u32),
     /// The handshake or an idle connection exceeded its configured bound.
     Timeout,
-    /// The caller's shutdown future resolved; open streams finished, then `GOAWAY` was sent.
+    /// Shutdown or the request limit ended admission and open streams finished.
     Drained,
 }
 
@@ -432,12 +479,17 @@ pub enum StreamEvent {
         payload: u32,
     },
     /// The response ended.
-    ResponseEnd,
+    ResponseEnd {
+        /// Total response body bytes written, saturated at u32::MAX.
+        payload: u32,
+    },
     /// A stream-level failure, classified by `code`.
     Failed {
         /// Raw HTTP/2 error code.
         code: u32,
     },
+    /// Session or listener capacity refused this request before dispatch.
+    Refused,
 }
 
 /// Receives the facts a session observes, tagged with the stream they belong to.
@@ -458,32 +510,14 @@ impl SessionObserver for NoObserver {
     fn observed(&self, _stream_id: u32, _event: StreamEvent) {}
 }
 
-/// Sends a wake-up when its task ends, whether it returned, panicked or was cancelled.
-struct WakeGuard {
-    tx: mpsc::UnboundedSender<Wake>,
-    stream_id: u32,
-}
-
-impl Drop for WakeGuard {
-    fn drop(&mut self) {
-        // The task has produced its response but the runtime may not have
-        // marked its `JoinHandle` finished yet. The id lets the reap pass await
-        // that specific handle instead of relying on `is_finished`, which is
-        // racy: a wake sent from this drop can arrive before the task's
-        // completion is published, and a skipped reap would have no second
-        // wake to correct it.
-        let _ = self.tx.send(Wake::HandlerDone(self.stream_id));
-    }
-}
-
-/// What wakes the session loop besides the socket.
-enum Wake {
-    /// Stream `id`'s handler returned; its response is ready to be collected.
-    HandlerDone(u32),
-    /// Stream `0` produced one body chunk.
-    Chunk(u32, Bytes),
-    /// Stream `0` closed its body channel; the terminator is owed once the queue drains.
-    BodyEnd(u32),
+/// Exactly one ready transition. No body bytes travel through a wake queue.
+enum Ready {
+    Head(u32, Result<H2Response, tokio::task::JoinError>),
+    Data(u32, Bytes),
+    Write(u32),
+    End(u32),
+    Failed(u32),
+    Consumed(u32, Option<u32>),
 }
 
 /// Serves one HTTP/2 connection.
@@ -564,25 +598,11 @@ impl<H: H2Handler> ServerSession<H> {
         tokio::pin!(shutdown);
 
         loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => {
-                    state.drain(&mut connection, &self).await;
-                    return SessionEnd::Drained;
+            if let Some(end) = state.step(&mut connection, &self, shutdown.as_mut()).await {
+                if let SessionEnd::Protocol(_, code) = &end {
+                    let _ = connection.send_goaway(state.highest, *code, b"").await;
                 }
-                ended = state.step(&mut connection, &self) => {
-                    if let Some(end) = ended {
-                        if let SessionEnd::Protocol(_, code) = &end {
-                            // One choke point for the whole session: RFC 9113 §6.8 makes `GOAWAY`
-                            // the only way to tell a peer the connection is over for a protocol
-                            // reason. A session that returned without one would leave the peer
-                            // waiting on streams it believes are still open, which reads as a hang
-                            // rather than as a failure.
-                            let _ = connection.send_goaway(state.highest, *code, b"").await;
-                        }
-                        return end;
-                    }
-                }
+                return end;
             }
         }
     }
@@ -605,58 +625,198 @@ where
 
 /// One connection's stream bookkeeping.
 struct SessionState {
-    streams: HashMap<u32, StreamState>,
+    streams: BTreeMap<u32, StreamState>,
     /// The highest stream id the peer has opened.
     highest: u32,
-    /// Body chunks the session owes the peer, in arrival order.
-    outbound: VecDeque<(u32, Bytes)>,
+    remaining: u32,
+    /// First stream to poll on the next pass.
+    cursor: u32,
     /// Body channel capacity, from the config.
     body_capacity: usize,
-    /// The sending half of the wake-up channel, cloned into every handler task.
-    wake_tx: mpsc::UnboundedSender<Wake>,
-    /// The receiving half, awaited alongside the socket.
-    wake_rx: mpsc::UnboundedReceiver<Wake>,
-    /// Handler tasks whose wake arrived before the runtime published their
-    /// completion to `JoinHandle::is_finished`.
-    finished_handlers: HashSet<u32>,
 }
 
-/// What one stream is doing.
 struct StreamState {
-    /// The channel of request-body chunks handed to the handler. `None` once the body ended or the
-    /// handler dropped it.
-    body_tx: Option<mpsc::Sender<Bytes>>,
-    /// The handler's task, until it produces a response.
+    upload: Upload,
     handler: Option<JoinHandle<H2Response>>,
+    response: H2ResponseBody,
+    sent: u32,
     /// Credit this stream has for sending, from the peer's `INITIAL_WINDOW_SIZE`.
     send_window: i64,
-    /// Whether the response head has been written, so a body may follow.
-    head_sent: bool,
-    /// Whether the body channel has closed: the terminator is owed after `outbound` drains.
     body_ending: bool,
-    /// Whether this stream is closed and its id retired.
-    finished: bool,
-    /// Receive credit for this stream, as advertised in `SETTINGS_INITIAL_WINDOW_SIZE`.
-    ///
-    /// Tracked per stream because RFC 9113 §6.9 has two windows, not one: a peer may not send past
-    /// either, and credit returned for one does not restore the other. A server that only tracked the
-    /// connection window would stall the first upload larger than a stream window — a hang, not an
-    /// error.
-    recv_window: i64,
+    pending: Bytes,
+    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl StreamState {
+    fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        id: u32,
+        credit: bool,
+        timeout: std::time::Duration,
+    ) -> Poll<Ready> {
+        if let Some(rx) = &mut self.upload.receipts
+            && let Poll::Ready(receipt) = rx.poll_recv(cx)
+        {
+            return Poll::Ready(Ready::Consumed(id, receipt));
+        }
+        if let Some(task) = &mut self.handler {
+            let result = std::task::ready!(Pin::new(task).poll(cx));
+            self.handler = None;
+            return Poll::Ready(Ready::Head(id, result));
+        }
+        if !self.pending.is_empty() {
+            if credit && self.send_window > 0 {
+                return Poll::Ready(Ready::Write(id));
+            }
+            let timer = self
+                .stalled
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+            return timer.as_mut().poll(cx).map(|()| Ready::Failed(id));
+        }
+        let item = match &mut self.response {
+            H2ResponseBody::Stream(rx) => rx.poll_recv(cx).map(Some),
+            H2ResponseBody::CheckedStream(rx) => rx.poll_recv(cx),
+            _ => return Poll::Pending,
+        };
+        item.map(|item| match item {
+            Some(Some(chunk)) => Ready::Data(id, chunk),
+            Some(None) => Ready::End(id),
+            None => Ready::Failed(id),
+        })
+    }
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        if let Some(handler) = &self.handler {
+            handler.abort();
+        }
+    }
+}
+
+/// The request channel and its receipt channel have equal capacity. A slot
+/// is reused only after the session receives its receipt. Excess DATA is
+/// coalesced within the uncredited receive window, never awaited inline.
+struct Upload {
+    tx: Option<mpsc::Sender<Bytes>>,
+    receipts: Option<mpsc::Receiver<u32>>,
+    slots: usize,
+    pending: bytes::BytesMut,
+    remote: Remote,
+    outstanding: u32,
+}
+
+enum Remote {
+    Open(oneshot::Sender<http::HeaderMap>),
+    Closed,
+}
+
+impl Remote {
+    fn closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+}
+
+impl Upload {
+    fn end(&mut self, trailers: Option<http::HeaderMap>) {
+        if let Remote::Open(sender) = std::mem::replace(&mut self.remote, Remote::Closed)
+            && let Some(fields) = trailers
+        {
+            let _ = sender.send(fields);
+        }
+        if self.pending.is_empty() {
+            self.tx = None;
+        }
+    }
+}
+
+impl Upload {
+    fn deliver(&mut self, payload: Bytes, end: bool) {
+        if let Some(tx) = &self.tx
+            && !payload.is_empty()
+        {
+            if self.slots == 0 {
+                self.pending.extend_from_slice(&payload);
+            } else {
+                self.slots -= 1;
+                // A closed receiver drops its receipt sender too. That
+                // transition releases all remaining credit in one place.
+                let _ = tx.try_send(payload);
+            }
+        }
+        if end || self.remote.closed() {
+            self.end(None);
+        }
+    }
+
+    fn consumed(&mut self, receipt: Option<u32>) -> u32 {
+        let Some(len) = receipt else {
+            self.receipts = None;
+            self.tx = None;
+            self.pending = bytes::BytesMut::new();
+            return std::mem::take(&mut self.outstanding);
+        };
+        self.outstanding -= len;
+        self.slots += 1;
+        if !self.pending.is_empty() {
+            let bytes = self.pending.split().freeze();
+            self.deliver(bytes, false);
+        }
+        len
+    }
 }
 
 impl SessionState {
     fn new(config: &ServerSessionConfig) -> Self {
-        let (wake_tx, wake_rx) = mpsc::unbounded_channel();
         Self {
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             highest: 0,
-            outbound: VecDeque::new(),
-            body_capacity: config.body_channel_capacity,
-            wake_tx,
-            wake_rx,
-            finished_handlers: HashSet::new(),
+            remaining: config.max_requests.max(1),
+            cursor: 0,
+            body_capacity: config.body_channel_capacity.max(1),
         }
+    }
+
+    async fn ready(&mut self, credit: bool, timeout: std::time::Duration) -> Ready {
+        std::future::poll_fn(|cx| {
+            // Rotate after every transition, including partial DATA writes.
+            // Each pass visits each live stream at most once.
+            for range in [self.cursor..u32::MAX, 0..self.cursor] {
+                for (&id, stream) in self.streams.range_mut(range) {
+                    if let Poll::Ready(event) = stream.poll(cx, id, credit, timeout) {
+                        self.cursor = id + 1;
+                        return Poll::Ready(event);
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn retire<T: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        connection: &mut H2Connection<T>,
+        id: u32,
+    ) {
+        if let Some(state) = self.streams.remove(&id) {
+            let outstanding = state.upload.outstanding;
+            drop(state);
+            let _ = connection.replenish_connection(outstanding).await;
+        }
+    }
+
+    async fn reject_stream<T: AsyncRead + AsyncWrite + Unpin, H: H2Handler>(
+        &mut self,
+        connection: &mut H2Connection<T>,
+        session: &ServerSession<H>,
+        id: u32,
+        code: u32,
+    ) {
+        let _ = connection.reset_stream(id, code).await;
+        session.mark(id, StreamEvent::Failed { code });
+        self.retire(connection, id).await;
     }
 
     /// One iteration: write what is owed, then wait for the socket or a handler.
@@ -664,54 +824,41 @@ impl SessionState {
         &mut self,
         connection: &mut H2Connection<T>,
         session: &ServerSession<H>,
+        shutdown: Pin<&mut impl Future<Output = ()>>,
     ) -> Option<SessionEnd>
     where
         T: AsyncRead + AsyncWrite + Unpin,
         H: H2Handler,
     {
-        self.reap(connection, session).await;
-        if let Some(end) = self.flush_pending(connection, session).await {
-            return Some(end);
+        if let Err(error) = connection.flush().await {
+            return Some(SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
         }
-
-        // Concurrency-minimising choice: when nothing is owed and nothing is running, block on the
-        // socket alone. Otherwise the handler side must be able to wake us, or a finished response
-        // would wait for the peer's next frame — which is exactly the deadlock a client sees as a
-        // hang.
-        //
-        // An idle connection is bounded. The bound is applied only when no stream is
-        // open: a live request, including a long streaming response, may legitimately
-        // send nothing for as long as the handler takes.
+        let credit = connection.connection_send_credit() > 0;
         let idle = self.streams.is_empty();
-        let wait = async {
-            tokio::select! {
-                biased;
-                Some(wake) = self.wake_rx.recv() => {
-                    self.on_wake(wake);
-                    None
+        if idle && self.remaining == 0 {
+            return Some(SessionEnd::Drained);
+        }
+        // Select only at a frame boundary. Shutdown must never cancel a
+        // partially written frame or interrupt a CONTINUATION sequence.
+        let accepting = self.remaining > 0;
+        let frame = tokio::select! {
+            () = shutdown, if accepting => {
+                self.remaining = 0;
+                if let Err(error) = connection.send_goaway(self.highest, error_code::NO_ERROR, b"draining").await {
+                    return Some(SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
                 }
-                frame = connection.read_frame() => Some(match frame {
-                    Ok(frame) => Ok(frame),
-                    Err(H2Error::UnexpectedEof) => Err(SessionEnd::PeerClosed),
-                    Err(error) => Err(SessionEnd::Protocol(
-                        error,
-                        error_code::PROTOCOL_ERROR,
-                    )),
-                }),
+                return None;
             }
-        };
-        let outcome = if idle {
-            match tokio::time::timeout(session.config.idle_timeout, wait).await {
-                Ok(outcome) => outcome,
-                Err(_) => return Some(SessionEnd::Timeout),
+            () = tokio::time::sleep(session.config.idle_timeout), if idle => return Some(SessionEnd::Timeout),
+            ready = self.ready(credit, session.config.write_timeout) => {
+                return self.advance(connection, session, ready).await.err()
+                    .map(|error| SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
             }
-        } else {
-            wait.await
-        };
-        let frame = match outcome {
-            None => return None,
-            Some(Ok(frame)) => frame,
-            Some(Err(end)) => return Some(end),
+            frame = connection.read_frame() => match frame {
+                Ok(frame) => frame,
+                Err(H2Error::UnexpectedEof) => return Some(SessionEnd::PeerClosed),
+                Err(error) => return Some(SessionEnd::Protocol(error, error_code::PROTOCOL_ERROR)),
+            },
         };
 
         match frame {
@@ -746,50 +893,48 @@ impl SessionState {
                 if let Err(error) = connection.consume_inbound(len) {
                     return Some(SessionEnd::Protocol(error, error_code::FLOW_CONTROL_ERROR));
                 }
-                if let Some(state) = self.streams.get_mut(&stream_id) {
-                    state.recv_window -= i64::from(len);
-                    if state.recv_window < 0 {
-                        return Some(SessionEnd::Protocol(
-                            H2Error::Protocol("the peer exceeded a stream receive window".into()),
-                            error_code::FLOW_CONTROL_ERROR,
-                        ));
-                    }
-                }
                 match self.streams.get_mut(&stream_id) {
                     Some(state) => {
-                        let mut delivered = false;
-                        if let Some(tx) = state.body_tx.clone() {
-                            // Delivering into a bounded channel *is* the flow-control policy: when
-                            // the handler is behind, `send` waits, no read happens, the peer's
-                            // window fills, and it must stop.
-                            if tx.send(payload).await.is_ok() {
-                                delivered = true;
+                        let upload = &mut state.upload;
+                        if upload.remote.closed() {
+                            let _ = connection.replenish_connection(len).await;
+                            self.reject_stream(
+                                connection,
+                                session,
+                                stream_id,
+                                error_code::STREAM_CLOSED,
+                            )
+                            .await;
+                            return None;
+                        }
+                        if len
+                            > connection
+                                .local
+                                .initial_window_size
+                                .saturating_sub(upload.outstanding)
+                        {
+                            return Some(SessionEnd::Protocol(
+                                H2Error::Protocol(
+                                    "the peer exceeded a stream receive window".into(),
+                                ),
+                                error_code::FLOW_CONTROL_ERROR,
+                            ));
+                        }
+                        if upload.receipts.is_some() {
+                            upload.outstanding += len;
+                            upload.deliver(payload, end_stream);
+                        } else {
+                            let _ = connection.replenish_connection(len).await;
+                            if end_stream {
+                                upload.end(None);
                             } else {
-                                // The handler dropped its body: drain the rest so the connection's
-                                // window does not stall behind an abandoned request.
-                                state.body_tx = None;
+                                let _ = connection.replenish(stream_id, len).await;
                             }
                         }
-                        if delivered {
+                        if len > 0 {
                             session.mark(stream_id, StreamEvent::RequestBodyChunk { payload: len });
-                            // Credit returns as the *handler* consumes, which is what bounds memory by
-                            // the advertised window instead of by trust.
-                            state.recv_window += i64::from(len);
-                            if state.recv_window > 0x7FFF_FFFF {
-                                return Some(SessionEnd::Protocol(
-                                    H2Error::Protocol("stream receive window overflowed".into()),
-                                    error_code::FLOW_CONTROL_ERROR,
-                                ));
-                            }
-                            let _ = connection.replenish(stream_id, len).await;
                         }
-                        // The connection window is restored either way: bytes that reached a stream we
-                        // are still tracking consumed connection credit, whether or not a handler
-                        // wanted them.
-                        let _ = connection.replenish_connection(len).await;
-                        let _ = connection.flush().await;
                         if end_stream {
-                            state.body_tx = None;
                             session.mark(stream_id, StreamEvent::RequestBodyEnd);
                         }
                     }
@@ -809,12 +954,7 @@ impl SessionState {
                 stream_id,
                 error_code,
             } => {
-                self.finished_handlers.remove(&stream_id);
-                if let Some(state) = self.streams.remove(&stream_id)
-                    && let Some(task) = state.handler
-                {
-                    task.abort();
-                }
+                self.retire(connection, stream_id).await;
                 // A cancellation is the peer saying the work is unwanted. Recorded rather than
                 // swallowed: it is the difference between "the handler was slow" and "nobody was
                 // waiting".
@@ -837,10 +977,13 @@ impl SessionState {
                     }
                     state.send_window += i64::from(increment);
                     if state.send_window > 0x7FFF_FFFF {
-                        let _ = connection
-                            .reset_stream(stream_id, error_code::FLOW_CONTROL_ERROR)
-                            .await;
-                        self.streams.remove(&stream_id);
+                        self.reject_stream(
+                            connection,
+                            session,
+                            stream_id,
+                            error_code::FLOW_CONTROL_ERROR,
+                        )
+                        .await;
                     }
                 }
             }
@@ -848,19 +991,21 @@ impl SessionState {
                 ack: false,
                 settings,
             } => {
+                let previous_window = connection.peer.initial_window_size;
                 if let Err(error) = connection.apply_peer_settings(&settings) {
                     return Some(SessionEnd::Protocol(error, error_code::PROTOCOL_ERROR));
                 }
-                if let Some(value) = settings
-                    .iter()
-                    .find(|(id, _)| *id == SETTING_INITIAL_WINDOW_SIZE)
-                    .map(|(_, value)| *value as i64)
-                {
-                    // §6.5.2: the peer's INITIAL_WINDOW_SIZE change adjusts every open stream's
-                    // send window by the delta, retroactively.
-                    let delta = value - DEFAULT_WINDOW;
+                let delta =
+                    i64::from(connection.peer.initial_window_size) - i64::from(previous_window);
+                if delta != 0 {
                     for state in self.streams.values_mut() {
                         state.send_window += delta;
+                        if state.send_window > 0x7fff_ffff {
+                            return Some(SessionEnd::Protocol(
+                                H2Error::Protocol("stream window overflow after SETTINGS".into()),
+                                error_code::FLOW_CONTROL_ERROR,
+                            ));
+                        }
                     }
                 }
                 if let Err(error) = connection
@@ -891,27 +1036,7 @@ impl SessionState {
             }
         }
 
-        self.reap(connection, session).await;
-        self.flush_pending(connection, session).await
-    }
-
-    /// Act on a wake-up from a handler task.
-    fn on_wake(&mut self, wake: Wake) {
-        match wake {
-            Wake::HandlerDone(id) => {
-                // A reset stream's task may still send its guard; there is no
-                // response to reap and keeping the id would grow the set.
-                if self.streams.contains_key(&id) {
-                    self.finished_handlers.insert(id);
-                }
-            }
-            Wake::Chunk(id, chunk) => self.outbound.push_back((id, chunk)),
-            Wake::BodyEnd(id) => {
-                if let Some(state) = self.streams.get_mut(&id) {
-                    state.body_ending = true;
-                }
-            }
-        }
+        None
     }
 
     /// Open a peer stream from its decoded header block.
@@ -940,25 +1065,8 @@ impl SessionState {
                 error_code::PROTOCOL_ERROR,
             ));
         }
-        self.highest = self.highest.max(stream_id);
-
-        let max = connection.local.max_concurrent_streams;
-        if self.streams.len() as u32 >= max {
-            // Over the advertised concurrency. Refusing the stream keeps the connection (and every
-            // other live stream) alive — the only legal shed in HTTP/2.
-            let _ = connection
-                .reset_stream(stream_id, error_code::REFUSED_STREAM)
-                .await;
-            let _ = connection.flush().await;
-            session.mark(
-                stream_id,
-                StreamEvent::Failed {
-                    code: error_code::REFUSED_STREAM,
-                },
-            );
-            return None;
-        }
-
+        // Even refused streams can update the shared HPACK table. Consume
+        // the entire block before applying admission policy.
         let block = match tokio::time::timeout(
             session.config.idle_timeout,
             connection.read_header_block(header_block, end_headers),
@@ -974,6 +1082,28 @@ impl SessionState {
             Err(_) => return Some(SessionEnd::Timeout),
         };
 
+        if let Some(state) = self.streams.get_mut(&stream_id) {
+            // Subsequent HEADERS on a live stream are trailers. They cannot
+            // start a second request or consume another admission.
+            let limit = connection.local.max_header_list_size as usize;
+            let fields = match connection.decoder().decode_with_limit(&block, limit) {
+                Ok(fields) => fields,
+                Err(error) => {
+                    return Some(SessionEnd::Protocol(error, error_code::COMPRESSION_ERROR));
+                }
+            };
+            if end_stream
+                && !state.upload.remote.closed()
+                && let Some(trailers) = trailer_fields(fields)
+            {
+                state.upload.end(Some(trailers));
+                session.mark(stream_id, StreamEvent::RequestBodyEnd);
+            } else {
+                self.reject_stream(connection, session, stream_id, error_code::PROTOCOL_ERROR)
+                    .await;
+            }
+            return None;
+        }
         let request = match decode_request(connection, stream_id, &block) {
             Ok(request) => request,
             Err(_) => {
@@ -990,6 +1120,32 @@ impl SessionState {
                 return None;
             }
         };
+        if self.remaining > 0 {
+            self.highest = self.highest.max(stream_id);
+        }
+
+        let max = connection.local.max_concurrent_streams;
+        let full = self.remaining == 0 || self.streams.len() as u32 >= max;
+        if full || !session.handler.try_admit(&request) {
+            session.mark(stream_id, StreamEvent::Refused);
+            let _ = connection
+                .reset_stream(stream_id, error_code::REFUSED_STREAM)
+                .await;
+            let _ = connection.flush().await;
+            return None;
+        }
+
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            // Keep driving DATA and WINDOW_UPDATE for every admitted stream.
+            // An immediate session shutdown would strand a streaming upload.
+            if let Err(error) = connection
+                .send_goaway(self.highest, error_code::NO_ERROR, b"request limit")
+                .await
+            {
+                return Some(SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
+            }
+        }
         session.mark(
             stream_id,
             StreamEvent::RequestHeadComplete {
@@ -998,34 +1154,36 @@ impl SessionState {
         );
 
         let (body_tx, body_rx) = mpsc::channel(self.body_capacity);
+        let (trailers, trailer_rx) = oneshot::channel();
+        let (ack, receipts) = mpsc::channel(self.body_capacity);
         let request = H2Request {
-            body: H2Body::new(body_rx),
+            body: H2Body::new(body_rx, ack, trailer_rx),
             ..request
         };
-        let wake_tx = self.wake_tx.clone();
         let handler = Arc::clone(&session.handler);
-        let task = tokio::spawn(async move {
-            // The wake-up is sent from a drop guard, not after the `await`, so it survives a
-            // panicking handler. Without that, a handler bug would leave the session blocked in
-            // `read_frame` believing a response is still coming — the peer would hang rather than
-            // see the `500` the panic deserves.
-            let _wake = WakeGuard {
-                tx: wake_tx.clone(),
-                stream_id,
-            };
-            handler.handle(request).await
-        });
-
+        let task = tokio::spawn(async move { handler.handle(request).await });
         self.streams.insert(
             stream_id,
             StreamState {
-                body_tx: if end_stream { None } else { Some(body_tx) },
+                upload: Upload {
+                    tx: (!end_stream).then_some(body_tx),
+                    receipts: Some(receipts),
+                    slots: self.body_capacity,
+                    pending: bytes::BytesMut::new(),
+                    remote: if end_stream {
+                        Remote::Closed
+                    } else {
+                        Remote::Open(trailers)
+                    },
+                    outstanding: 0,
+                },
                 handler: Some(task),
+                response: H2ResponseBody::Empty,
                 send_window: i64::from(connection.peer.initial_window_size),
-                head_sent: false,
                 body_ending: false,
-                finished: false,
-                recv_window: i64::from(connection.local.initial_window_size),
+                pending: Bytes::new(),
+                stalled: None,
+                sent: 0,
             },
         );
         if end_stream {
@@ -1034,38 +1192,28 @@ impl SessionState {
         None
     }
 
-    /// Collect handler results whose future has completed, and write their heads.
-    async fn reap<T, H>(&mut self, connection: &mut H2Connection<T>, session: &ServerSession<H>)
+    async fn advance<T, H>(
+        &mut self,
+        connection: &mut H2Connection<T>,
+        session: &ServerSession<H>,
+        ready: Ready,
+    ) -> Result<(), H2Error>
     where
         T: AsyncRead + AsyncWrite + Unpin,
         H: H2Handler,
     {
-        loop {
-            let ready = self
-                .streams
-                .iter()
-                .find(|(id, state)| {
-                    state.handler.is_some()
-                        && (self.finished_handlers.contains(id)
-                            || state
-                                .handler
-                                .as_ref()
-                                .is_some_and(tokio::task::JoinHandle::is_finished))
-                })
-                .map(|(id, _)| *id);
-            let Some(id) = ready else { break };
-            self.finished_handlers.remove(&id);
-            let Some(state) = self.streams.get_mut(&id) else {
-                break;
-            };
-            let Some(task) = state.handler.take() else {
-                break;
-            };
-            let response = match task.await {
-                Ok(response) => response,
-                Err(_) => {
-                    // A panicking handler is a 500 for that stream, not a dead connection: every
-                    // other stream on this connection is still making progress.
+        match ready {
+            Ready::Consumed(id, receipt) => {
+                if let Some(state) = self.streams.get_mut(&id) {
+                    let len = state.upload.consumed(receipt);
+                    connection.replenish_connection(len).await?;
+                    if !state.upload.remote.closed() {
+                        connection.replenish(id, len).await?;
+                    }
+                }
+            }
+            Ready::Head(id, result) => {
+                let response = result.unwrap_or_else(|_| {
                     session.mark(
                         id,
                         StreamEvent::Failed {
@@ -1073,276 +1221,101 @@ impl SessionState {
                         },
                     );
                     H2Response::with_status(http::StatusCode::INTERNAL_SERVER_ERROR)
-                }
-            };
-            session.mark(
-                id,
-                StreamEvent::HandlerEnd {
-                    status: response.status.as_u16(),
-                },
-            );
-
-            let (body, end_stream) = match response.body {
-                H2ResponseBody::Empty => (BodySource::None, true),
-                H2ResponseBody::Bytes(bytes) if bytes.is_empty() => (BodySource::None, true),
-                H2ResponseBody::Bytes(bytes) => (BodySource::Buffered(bytes), false),
-                H2ResponseBody::Stream(rx) => {
-                    // Forward the handler's chunks into the session's own wake channel, so one
-                    // await covers every streaming response on the connection.
-                    let wake = self.wake_tx.clone();
-                    tokio::spawn(async move {
-                        let mut rx = rx;
-                        while let Some(chunk) = rx.recv().await {
-                            if wake.send(Wake::Chunk(id, chunk)).is_err() {
-                                return;
-                            }
-                        }
-                        let _ = wake.send(Wake::BodyEnd(id));
-                    });
-                    (BodySource::Streamed, false)
-                }
-            };
-
-            if write_head(
-                connection,
-                id,
-                response.status,
-                &response.headers,
-                end_stream,
-            )
-            .await
-            .is_err()
-            {
-                // The transport is gone: the next read or write reports it, and the session ends
-                // through the one choke point that sends `GOAWAY`.
-                self.streams.remove(&id);
-                continue;
-            }
-            session.mark(id, StreamEvent::ResponseHeadSent);
-
-            let Some(state) = self.streams.get_mut(&id) else {
-                continue;
-            };
-            state.head_sent = true;
-            if end_stream {
-                state.finished = true;
-                session.mark(id, StreamEvent::ResponseEnd);
-                self.streams.remove(&id);
-                continue;
-            }
-            if let BodySource::Buffered(bytes) = body {
-                let len = bytes.len() as u32;
-                // A buffered body is one write; the terminator rides on it.
-                self.outbound.push_back((id, bytes));
-                if let Some(state) = self.streams.get_mut(&id) {
-                    state.body_ending = true;
-                }
-                session.mark(id, StreamEvent::ResponseBodyChunk { payload: len });
-            }
-        }
-    }
-
-    /// Write whatever body chunks are owed, as far as the windows allow.
-    ///
-    /// One chunk per stream per pass, in id order: that is fair without a scheduler, and it keeps a
-    /// stream that produces faster than the peer reads from starving the others.
-    async fn flush_pending<T, H>(
-        &mut self,
-        connection: &mut H2Connection<T>,
-        session: &ServerSession<H>,
-    ) -> Option<SessionEnd>
-    where
-        T: AsyncRead + AsyncWrite + Unpin,
-        H: H2Handler,
-    {
-        loop {
-            // Find the first queued chunk whose stream still has credit.
-            let mut progress = false;
-            let mut index = None;
-            for (offset, (id, bytes)) in self.outbound.iter().enumerate() {
-                let Some(state) = self.streams.get(id) else {
-                    // The stream was reset: drop whatever it still owed.
-                    index = Some((offset, false));
-                    break;
-                };
-                if state.send_window > 0 || bytes.is_empty() {
-                    index = Some((offset, true));
-                    break;
-                }
-            }
-            let Some((offset, sendable)) = index else {
-                // Nothing queued, or nothing sendable until a WINDOW_UPDATE arrives.
-                break;
-            };
-            let Some((id, bytes)) = self.outbound.remove(offset) else {
-                // The queue changed between the scan and the removal; the next pass rescans.
-                break;
-            };
-            if !sendable {
-                continue;
-            }
-            let last = {
-                let Some(state) = self.streams.get(&id) else {
-                    continue;
-                };
-                state.body_ending && self.outbound.iter().all(|(other, _)| *other != id)
-            };
-            let window = self
-                .streams
-                .get(&id)
-                .map(|state| state.send_window)
-                .unwrap_or(0);
-            // Write only what both windows allow and return to the read loop.
-            // `write_data` can wait for a WINDOW_UPDATE, and while it waits it
-            // cannot apply credit for any other stream on the connection; a
-            // multiplexed server must not let one blocked stream hold the
-            // whole session's send path.
-            let stream_credit = usize::try_from(window.max(0)).unwrap_or(usize::MAX);
-            let connection_credit =
-                usize::try_from(connection.connection_send_credit().max(0)).unwrap_or(usize::MAX);
-            let take = bytes.len().min(stream_credit).min(connection_credit);
-            if !bytes.is_empty() && take == 0 {
-                self.outbound.insert(offset, (id, bytes));
-                break;
-            }
-            let chunk = bytes.slice(..take);
-            let rest = bytes.slice(take..);
-            let is_last = last && rest.is_empty();
-            match connection.write_data(id, &chunk, is_last, window).await {
-                Ok(window) => {
-                    progress = true;
-                    if let Some(state) = self.streams.get_mut(&id) {
-                        state.send_window = window;
-                        if take > 0 {
-                            session.mark(
-                                id,
-                                StreamEvent::ResponseBodyChunk {
-                                    payload: take as u32,
-                                },
-                            );
-                        }
-                        if is_last {
-                            state.finished = true;
-                            session.mark(id, StreamEvent::ResponseEnd);
-                        }
-                    }
-                    if !rest.is_empty() {
-                        self.outbound.insert(offset, (id, rest));
-                    } else if is_last {
-                        self.streams.remove(&id);
-                    }
-                }
-                Err(H2Error::StreamReset { .. }) => {
-                    self.streams.remove(&id);
-                }
-                Err(error) => {
-                    return Some(SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
-                }
-            }
-            if !progress {
-                break;
-            }
-        }
-
-        // A stream whose body channel closed and whose queue drained still owes a terminator when
-        // the final chunk was non-empty; `write_data` sends it on the last chunk above, so the only
-        // case left is a body that produced nothing at all.
-        let empty_ended: Vec<u32> = self
-            .streams
-            .iter()
-            .filter(|(_, state)| state.head_sent && state.body_ending && !state.finished)
-            .filter(|(id, _)| !self.outbound.iter().any(|(other, _)| other == *id))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in empty_ended {
-            let window = self
-                .streams
-                .get(&id)
-                .map(|state| state.send_window)
-                .unwrap_or(0);
-            match connection.write_data(id, b"", true, window).await {
-                Ok(_) => {
-                    session.mark(id, StreamEvent::ResponseEnd);
-                    self.streams.remove(&id);
-                }
-                Err(H2Error::StreamReset { .. }) => {
-                    self.streams.remove(&id);
-                }
-                Err(error) => {
-                    return Some(SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
-                }
-            }
-        }
-
-        if let Err(error) = connection.flush().await {
-            return Some(SessionEnd::Protocol(error, error_code::INTERNAL_ERROR));
-        }
-        None
-    }
-
-    /// Finish every stream that is already under way, then send `GOAWAY`.
-    ///
-    /// A drain is *not* an abort. `GOAWAY` tells the peer which streams will complete, and a stream
-    /// below that id must still be answered — a server that announced a stream and then closed it
-    /// would be worse than one that never accepted it, because the client has already committed to
-    /// waiting. So this collects the handlers that finish (bounded by the caller's deadline, which is
-    /// `drain_timeout`), writes their responses as far as the window allows, and only then announces.
-    ///
-    /// A handler still running at the deadline is cancelled and reported, which is the honest outcome:
-    /// its stream is one the peer will see closed without a response, and the trace says why.
-    async fn drain<T, H>(&mut self, connection: &mut H2Connection<T>, session: &ServerSession<H>)
-    where
-        T: AsyncRead + AsyncWrite + Unpin,
-        H: H2Handler,
-    {
-        // Let every in-flight handler run to completion. The caller bounds this with `drain_timeout`
-        // by aborting the task, so an unbounded wait cannot happen here; but a handler that has
-        // already finished is written *now* rather than abandoned.
-        while self.streams.values().any(|state| state.handler.is_some()) {
-            self.reap(connection, session).await;
-            if let Some(end) = self.flush_pending(connection, session).await {
-                let _ = end;
-                break;
-            }
-            if !self.streams.values().any(|state| state.handler.is_some()) {
-                break;
-            }
-            // Wake on whichever handler finishes next, so a drain does not spin.
-            if self.wake_rx.recv().await.is_none() {
-                break;
-            }
-        }
-
-        self.reap(connection, session).await;
-        let _ = self.flush_pending(connection, session).await;
-
-        // Whatever is still open at this point had no response to write. Report it as cancelled rather
-        // than closing silently over it.
-        for (id, state) in self.streams.iter() {
-            if !state.finished {
+                });
                 session.mark(
-                    *id,
-                    StreamEvent::Failed {
-                        code: error_code::CANCEL,
+                    id,
+                    StreamEvent::HandlerEnd {
+                        status: response.status.as_u16(),
                     },
                 );
+                let empty = match &response.body {
+                    H2ResponseBody::Empty => true,
+                    H2ResponseBody::Bytes(bytes) => bytes.is_empty(),
+                    _ => false,
+                };
+                write_head(connection, id, response.status, &response.headers, empty).await?;
+                session.mark(id, StreamEvent::ResponseHeadSent);
+                if empty {
+                    session.mark(id, StreamEvent::ResponseEnd { payload: 0 });
+                    self.retire(connection, id).await;
+                } else if let Some(state) = self.streams.get_mut(&id) {
+                    if let H2ResponseBody::Bytes(bytes) = response.body {
+                        state.pending = bytes;
+                        state.body_ending = true;
+                    } else {
+                        state.response = response.body;
+                    }
+                }
+            }
+            Ready::Data(id, chunk) => {
+                if let Some(state) = self.streams.get_mut(&id) {
+                    state.pending = chunk;
+                }
+            }
+            Ready::Write(id) => {
+                let Some(state) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
+                // write_data must never wait for credit inside the single
+                // reader. Send at most one frame before polling peers again.
+                let take = state
+                    .pending
+                    .len()
+                    .min(connection.peer.max_frame_size as usize)
+                    .min(connection.connection_send_credit() as usize)
+                    .min(state.send_window as usize);
+                let chunk = state.pending.split_to(take);
+                let last = state.body_ending && state.pending.is_empty();
+                state.send_window = connection
+                    .write_data(id, &chunk, last, state.send_window)
+                    .await?;
+                state.stalled = None;
+                state.sent = state.sent.saturating_add(take as u32);
+                session.mark(
+                    id,
+                    StreamEvent::ResponseBodyChunk {
+                        payload: take as u32,
+                    },
+                );
+                if last {
+                    session.mark(
+                        id,
+                        StreamEvent::ResponseEnd {
+                            payload: state.sent,
+                        },
+                    );
+                    self.retire(connection, id).await;
+                }
+            }
+            Ready::End(id) => {
+                if let Some(state) = self.streams.get(&id) {
+                    connection
+                        .write_data(id, b"", true, state.send_window)
+                        .await?;
+                    session.mark(
+                        id,
+                        StreamEvent::ResponseEnd {
+                            payload: state.sent,
+                        },
+                    );
+                    self.retire(connection, id).await;
+                }
+            }
+            Ready::Failed(id) => {
+                connection
+                    .reset_stream(id, error_code::INTERNAL_ERROR)
+                    .await?;
+                session.mark(
+                    id,
+                    StreamEvent::Failed {
+                        code: error_code::INTERNAL_ERROR,
+                    },
+                );
+                self.retire(connection, id).await;
             }
         }
-
-        let _ = connection
-            .send_goaway(self.highest, error_code::NO_ERROR, b"draining")
-            .await;
+        Ok(())
     }
-}
-
-/// What a response's body is, once its head has been written.
-enum BodySource {
-    /// No body.
-    None,
-    /// One buffer, already known.
-    Buffered(Bytes),
-    /// Chunks arrive through the wake channel.
-    Streamed,
 }
 
 /// Write one response head, dropping the headers HTTP/2 forbids.
@@ -1383,6 +1356,20 @@ fn is_connection_specific(name: &str) -> bool {
         name,
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
     )
+}
+
+fn trailer_fields(fields: Vec<(String, String)>) -> Option<http::HeaderMap> {
+    let mut trailers = http::HeaderMap::new();
+    for (name, value) in fields {
+        if is_connection_specific(&name)
+            || matches!(name.as_str(), "content-length" | "host" | "te" | "trailer")
+        {
+            return None;
+        }
+        let name = http::HeaderName::from_lowercase(name.as_bytes()).ok()?;
+        trailers.append(name, http::HeaderValue::from_str(&value).ok()?);
+    }
+    Some(trailers)
 }
 
 /// Turn a decoded header list into a request, refusing the shapes RFC 9113 §8.3 forbids.

@@ -3,17 +3,14 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
+use super::upload::Upload;
 use bytes::{Bytes, BytesMut};
 use netune_http1::{BodyKind, Http1Reader, IncomingResponse, RequestWriter, write_request};
 use netune_trace::{
-    ConnectionInfo, Counters, DiagnosticPhase, EventKind, SocketTap, Tap, TapArtifact,
-    TraceCollector,
+    ConnectionInfo, Counters, EventKind, SocketTap, Tap, TapArtifact, TraceCollector,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::oneshot;
-use tokio::task::AbortHandle;
 
 use crate::ClientConfig;
 use crate::connect::{Transport, dial_tap};
@@ -211,33 +208,14 @@ fn split_transport(
     )
 }
 
-/// Abort a request-body upload if the response is abandoned before it finishes.
-struct AbortOnDrop(Option<AbortHandle>);
-
-impl AbortOnDrop {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
 struct ExchangeCleanup {
     handle: Option<SplitHandle>,
-    upload_abort: Option<AbortOnDrop>,
     sampler: Option<Sampler>,
     recorder: TraceCollector,
 }
 
 impl Drop for ExchangeCleanup {
     fn drop(&mut self) {
-        drop(self.upload_abort.take());
         drop(self.sampler.take());
         if let Some(handle) = self.handle.take() {
             let (_, artifact) = handle.release(false);
@@ -371,74 +349,39 @@ pub(super) async fn exchange(
     let body_len = request.body.known_len().unwrap_or(0);
     let head_for_write = head.clone();
     let recorder_for_write = recorder.clone();
-    let (upload_tx, mut upload_rx) = oneshot::channel();
-    let upload = tokio::spawn(async move {
+    let mut upload = Upload::spawn(async move {
         let mut write = write;
-        let result: Result<SplitWrite, NetError> = async {
-            let written = if let Some(mut source) = stream_source {
-                let mut writer = RequestWriter::start(write, &head_for_write).await?;
-                while let Some(chunk) = source.next_chunk().await? {
-                    writer.write(&chunk).await?;
-                }
-                let written = writer.written() as u32;
-                write = writer.finish().await?;
-                written
-            } else {
-                write_request(&mut write, &head_for_write, buffered_body.as_deref()).await?;
-                u32::try_from(body_len).unwrap_or(u32::MAX)
-            };
-            recorder_for_write.mark(EventKind::RequestWriteEnd, written, 0);
-            Ok(write)
-        }
-        .await;
-        let _ = upload_tx.send(result);
+        let written = if let Some(mut source) = stream_source {
+            let mut writer = RequestWriter::start(write, &head_for_write).await?;
+            while let Some(chunk) = source.next_chunk().await? {
+                writer.write(&chunk).await?;
+            }
+            let written = writer.written() as u32;
+            write = writer.finish().await?;
+            written
+        } else {
+            write_request(&mut write, &head_for_write, buffered_body.as_deref()).await?;
+            u32::try_from(body_len).unwrap_or(u32::MAX)
+        };
+        recorder_for_write.mark(EventKind::RequestWriteEnd, written, 0);
+        Ok(write)
     });
     let mut cleanup = ExchangeCleanup {
         handle: Some(handle),
-        upload_abort: Some(AbortOnDrop(Some(upload.abort_handle()))),
         sampler,
         recorder: recorder.clone(),
     };
 
-    // The response head and the upload run concurrently. If the head wins, the
-    // body keeps the upload task until the response stream ends or is dropped;
-    // if the upload wins, its split write half is retained for pooling.
-    let (response_head, upload_rx, write_half) = {
-        let mut head_fut = std::pin::pin!(bounded(
+    let response_head = upload
+        .head(
             attempt.config.response_head_timeout,
             reader.read_response_head(&head.method),
-        ));
-        tokio::select! {
-            head = &mut head_fut => (head??, Some(upload_rx), None),
-            uploaded = &mut upload_rx => {
-                let write = match uploaded {
-                    Ok(Ok(write)) => write,
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => return Err(NetError::Protocol(
-                        "HTTP/1.1 upload task aborted".into(),
-                    )),
-                };
-                if let Some(abort) = cleanup.upload_abort.as_mut() {
-                    abort.disarm();
-                }
-                (head_fut.as_mut().await??, None, Some(write))
-            }
-        }
-    };
-
-    let upload_done = upload_rx.is_none();
+        )
+        .await??;
     let body = Body {
         reader: Some(reader),
-        write_half,
         handle: cleanup.handle.take(),
-        upload_abort: if upload_done {
-            None
-        } else {
-            cleanup.upload_abort.take()
-        },
-        upload_rx,
-        upload_done,
-        upload_error: None,
+        upload,
         recorder: recorder.clone(),
         pool: pool.clone(),
         key,
@@ -456,33 +399,11 @@ pub(super) async fn exchange(
     })
 }
 
-/// Run `future` under the response-head bound.
-pub(super) async fn bounded<F: Future>(
-    limit: Option<Duration>,
-    future: F,
-) -> Result<F::Output, NetError> {
-    match limit {
-        Some(limit) => tokio::time::timeout(limit, future)
-            .await
-            .map_err(|_| NetError::Timeout {
-                phase: DiagnosticPhase::Response,
-                waiting_for: "response head",
-                limit,
-            }),
-        None => Ok(future.await),
-    }
-}
-
 /// The unread body of an HTTP/1.1 response, and the connection under it.
 struct Body {
     reader: Option<Http1Reader<SplitRead>>,
-    /// Returned by the writer task once the full request has been written.
-    write_half: Option<SplitWrite>,
+    upload: Upload<SplitWrite>,
     handle: Option<SplitHandle>,
-    upload_abort: Option<AbortOnDrop>,
-    upload_rx: Option<oneshot::Receiver<Result<SplitWrite, NetError>>>,
-    upload_done: bool,
-    upload_error: Option<NetError>,
     recorder: TraceCollector,
     pool: Pool,
     key: PoolKey,
@@ -502,40 +423,6 @@ impl Body {
             .ok_or_else(|| NetError::Protocol("the HTTP/1.1 connection was released".into()))
     }
 
-    /// Collect a writer half that completed while the response body is being
-    /// read. A writer error is surfaced on the next body poll, not lost.
-    fn poll_upload(&mut self) {
-        let Some(rx) = self.upload_rx.as_mut() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(write)) => {
-                self.write_half = Some(write);
-                self.upload_done = true;
-                self.upload_rx = None;
-                if let Some(abort) = self.upload_abort.as_mut() {
-                    abort.disarm();
-                }
-            }
-            Ok(Err(error)) => {
-                self.upload_error = Some(error);
-                self.upload_done = true;
-                self.upload_rx = None;
-                if let Some(abort) = self.upload_abort.as_mut() {
-                    abort.disarm();
-                }
-            }
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.upload_done = true;
-                self.upload_rx = None;
-                if let Some(abort) = self.upload_abort.as_mut() {
-                    abort.disarm();
-                }
-            }
-            Err(oneshot::error::TryRecvError::Empty) => {}
-        }
-    }
-
     /// Detach the connection and synchronously extract what its tap recorded.
     fn detach(&mut self, try_keep: bool) -> (Option<Box<dyn Transport>>, BytesMut, TapArtifact) {
         let buffered = match self.reader.take() {
@@ -546,11 +433,7 @@ impl Body {
             }
             None => BytesMut::new(),
         };
-        drop(self.write_half.take());
-        drop(self.upload_abort.take());
-        self.poll_upload();
-        drop(self.upload_rx.take());
-        drop(self.write_half.take());
+        self.upload.release();
         // Stop sampling before the connection goes idle.
         drop(self.sampler.take());
         let Some(handle) = self.handle.take() else {
@@ -564,32 +447,22 @@ impl Body {
 impl BodySource for Body {
     fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, NetError>> {
         Box::pin(async move {
-            self.poll_upload();
-            if let Some(error) = self.upload_error.take() {
-                return Err(error);
-            }
+            self.upload.check()?;
             let next = self
                 .reader()?
                 .read_body_chunk()
                 .await
                 .map_err(NetError::from)?;
             if next.is_none() {
-                // The response ended before the upload. Keep reading is
-                // impossible: stop the writer and leave the connection
-                // unpooled.
-                drop(self.upload_abort.take());
-                self.poll_upload();
-                if let Some(error) = self.upload_error.take() {
-                    return Err(error);
-                }
+                self.upload.check()?;
             }
             Ok(next)
         })
     }
 
     fn release(mut self: Box<Self>, complete: bool) -> Released {
-        self.poll_upload();
-        let can_pool = complete && self.reusable && self.upload_done;
+        let can_pool =
+            complete && self.reusable && self.upload.check().is_ok() && self.upload.succeeded();
         let (stream, buffered, artifact) = self.detach(can_pool);
         if can_pool && let Some(stream) = stream {
             self.pool.put_http1(

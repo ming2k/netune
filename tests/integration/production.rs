@@ -920,3 +920,92 @@ async fn an_http2_connect_is_refused_too() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn declared_and_streamed_uploads_obey_the_same_ceiling() {
+    let config = ServerConfig::for_tests()
+        .with_limits(netune_http1::Limits::for_ingress().with_max_body_bytes(3));
+    let server = server_with(config, Arc::new(crate::common::server::Echo)).await;
+    with_server(server, |address| async move {
+        for request in [
+            "POST / HTTP/1.1\r\nHost: probe\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: probe\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+        ] {
+            let response = crate::common::server::exchange(address, request.as_bytes(), response_complete).await;
+            assert!(response.starts_with(b"HTTP/1.1 413"), "{}", String::from_utf8_lossy(&response));
+        }
+    }).await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn h2_upload_bounds_and_synchronous_panic_are_stream_local() {
+    struct Reads;
+    impl Handler for Reads {
+        fn handle<'a>(
+            &'a self,
+            request: IncomingRequest,
+            mut body: RequestBody<'a>,
+        ) -> HandlerFuture<'a> {
+            if request
+                .target_str()
+                .is_some_and(|target| target.ends_with("/panic"))
+            {
+                panic!("before returning the handler future");
+            }
+            Box::pin(async move {
+                let _ = body.read_to_end().await;
+                Response::ok("ok")
+            })
+        }
+    }
+    let observer = Arc::new(CollectingObserver::default());
+    let config = ServerConfig::for_tests()
+        .with_limits(netune_http1::Limits::for_ingress().with_max_body_bytes(3))
+        .with_trace_sink(observer.clone());
+    let server = server_with(config, Arc::new(Reads)).await;
+    with_server(server, |address| async move {
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let mut client = netune_http2::client::H2ClientConnection::handshake(
+            stream,
+            netune_http2::H2Fingerprint::chrome(),
+        )
+        .await
+        .expect("handshake");
+        for (path, payload, status) in [
+            ("/upload", "abcd", 413),
+            ("/panic", "", 500),
+            ("/ok", "abc", 200),
+        ] {
+            let response = client
+                .request(
+                    "POST",
+                    "probe.test",
+                    "http",
+                    path,
+                    &[],
+                    Some(payload.as_bytes()),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status, status);
+        }
+    })
+    .await;
+    let traces = observer.take();
+    let errors: Vec<_> = traces[0]
+        .log
+        .iter()
+        .filter(|event| event.kind == netune_trace::EventKind::Error)
+        .map(|event| (event.stream, event.a))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (1, DiagnosticCode::SERVER_LIMIT.raw()),
+            (3, DiagnosticCode::SERVER_HANDLER_PANIC.raw())
+        ]
+    );
+}

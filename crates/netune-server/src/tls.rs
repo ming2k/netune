@@ -33,7 +33,6 @@
 
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::rustls;
 
@@ -120,20 +119,6 @@ where
         Ok(result) => result,
         Err(_) => Err(TlsError::Idle),
     }
-}
-
-/// Write a plaintext refusal on a stream that already completed a handshake, then close.
-///
-/// Used when the negotiated protocol is one the listener does not serve. A TLS connection cannot
-/// simply drop the socket with no bytes: the peer would see a truncated session with no status, which
-/// is indistinguishable from the network failing.
-pub(crate) async fn write_refusal<S>(stream: &mut S, status: &str, timeout: std::time::Duration)
-where
-    S: tokio::io::AsyncWrite + Unpin,
-{
-    let response = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    let _ = tokio::time::timeout(timeout, stream.write_all(response.as_bytes())).await;
-    let _ = tokio::time::timeout(timeout, stream.shutdown()).await;
 }
 
 #[cfg(test)]

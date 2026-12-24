@@ -106,6 +106,11 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
             BodyKind::Empty => Framing::None,
             BodyKind::Length(len) => Framing::Length(len),
             BodyKind::Chunked => Framing::Chunked,
+            BodyKind::StreamEnd => {
+                return Err(HttpError::Protocol(
+                    "stream framing requires multiplexed HTTP",
+                ));
+            }
             BodyKind::UntilClose => {
                 return Err(HttpError::Protocol(
                     "a server may not delimit a response body by closing the connection",

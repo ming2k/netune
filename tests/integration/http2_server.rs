@@ -468,3 +468,228 @@ async fn a_request_body_larger_than_the_stream_window_is_accepted() {
         "the whole body arrived"
     );
 }
+
+#[tokio::test]
+async fn a_paused_upload_does_not_block_another_stream_or_lose_credit() {
+    use netune_http2::client::H2ResponseEvent;
+    struct Paused(tokio::sync::Notify);
+    impl H2Handler for Paused {
+        fn handle(&self, mut request: H2Request) -> ResponseFuture<'_> {
+            Box::pin(async move {
+                if request.path.as_ref() == b"/paused" {
+                    self.0.notified().await;
+                    H2Response::ok(request.body.read_to_end().await)
+                } else {
+                    H2Response::with_status(http::StatusCode::NO_CONTENT)
+                }
+            })
+        }
+    }
+
+    let handler = Arc::new(Paused(tokio::sync::Notify::new()));
+    let address = spawn_server(
+        handler.clone(),
+        ServerSessionConfig::for_tests()
+            .with_body_channel_capacity(1)
+            .with_max_requests(2),
+    )
+    .await;
+    let session = connect(address).await.into_session();
+    let profile = session.request_profile();
+    let (sender, first, mut reader) = session
+        .open_request(
+            None,
+            "POST",
+            "probe.test",
+            "http",
+            "/paused",
+            &[],
+            None,
+            true,
+            profile,
+        )
+        .await
+        .expect("upload");
+    let mut sender = sender.expect("streaming");
+    for byte in 0..8 {
+        sender
+            .send_data(Bytes::from(vec![byte; 1024]))
+            .await
+            .expect("data");
+    }
+    let (_, second, _second_reader) = session
+        .open_request(
+            None,
+            "GET",
+            "probe.test",
+            "http",
+            "/fast",
+            &[],
+            None,
+            false,
+            profile,
+        )
+        .await
+        .expect("sibling");
+    let head = tokio::time::timeout(Duration::from_secs(2), second.await_head())
+        .await
+        .expect("sibling is independent")
+        .expect("head");
+    assert_eq!(head.status, 204);
+    assert!(!session.is_usable(), "the final admission sent GOAWAY");
+    handler.0.notify_one();
+    sender.finish().expect("finish during drain");
+    assert_eq!(
+        first.await_head().await.expect("admitted stream").status,
+        200
+    );
+    let mut echoed = Vec::new();
+    while let H2ResponseEvent::Data { payload, .. } = reader.next_event().await.expect("echo") {
+        echoed.extend_from_slice(&payload);
+    }
+    assert_eq!(
+        echoed,
+        (0..8).flat_map(|byte| vec![byte; 1024]).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_response_producer_resets_only_its_stream() {
+    use netune_http2::server::H2ResponseBody;
+    struct Interrupted;
+    impl H2Handler for Interrupted {
+        fn handle(&self, request: H2Request) -> ResponseFuture<'_> {
+            Box::pin(async move {
+                if request.path.as_ref() == b"/ok" {
+                    return H2Response::ok("ok");
+                }
+                let (tx, rx) = mpsc::channel(1);
+                tx.send(Some(Bytes::from_static(b"partial")))
+                    .await
+                    .expect("prefix");
+                drop(tx);
+                H2Response::new(
+                    http::StatusCode::OK,
+                    http::HeaderMap::new(),
+                    H2ResponseBody::CheckedStream(rx),
+                )
+            })
+        }
+    }
+    let address = spawn_server(Arc::new(Interrupted), ServerSessionConfig::for_tests()).await;
+    let mut client = connect(address).await;
+    let result = client
+        .request("GET", "probe.test", "http", "/fail", &[], None)
+        .await;
+    assert!(
+        matches!(result, Err(netune_http2::H2Error::StreamReset { .. })),
+        "{result:?}"
+    );
+    let response = client
+        .request("GET", "probe.test", "http", "/ok", &[], None)
+        .await
+        .expect("connection survived");
+    assert_eq!(response.body, "ok");
+}
+
+#[tokio::test]
+async fn a_closed_send_window_bounds_production_and_expires_the_stream() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Producer(Arc<AtomicUsize>);
+    impl H2Handler for Producer {
+        fn handle(&self, _request: H2Request) -> ResponseFuture<'_> {
+            let produced = self.0.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(1);
+                tokio::spawn(async move {
+                    for _ in 0..32 {
+                        if tx.send(Bytes::from_static(b"x")).await.is_err() {
+                            break;
+                        }
+                        produced.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                H2Response::stream(http::StatusCode::OK, rx)
+            })
+        }
+    }
+
+    let produced = Arc::new(AtomicUsize::new(0));
+    let address = spawn_server(
+        Arc::new(Producer(produced.clone())),
+        ServerSessionConfig::for_tests().with_write_timeout(Duration::from_millis(200)),
+    )
+    .await;
+    let mut profile = H2Fingerprint::chrome();
+    profile
+        .connection
+        .settings
+        .iter_mut()
+        .find(|(key, _)| *key == netune_http2::frame::SETTING_INITIAL_WINDOW_SIZE)
+        .expect("initial window")
+        .1 = 0;
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let mut client = H2ClientConnection::handshake(stream, profile)
+        .await
+        .expect("handshake");
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.request("GET", "probe.test", "http", "/blocked", &[], None),
+    )
+    .await
+    .expect("write bound");
+    assert!(
+        matches!(result, Err(netune_http2::H2Error::StreamReset { .. })),
+        "{result:?}"
+    );
+    assert!(
+        (1..=2).contains(&produced.load(Ordering::Relaxed)),
+        "one channel slot and one pending chunk"
+    );
+}
+
+#[tokio::test]
+async fn trailing_headers_end_the_original_request() {
+    use netune_http2::{Frame, HpackEncoder};
+    struct Capture(mpsc::Sender<(Bytes, Option<http::HeaderMap>)>);
+    impl H2Handler for Capture {
+        fn handle(&self, mut request: H2Request) -> ResponseFuture<'_> {
+            Box::pin(async move {
+                let data = request.body.read_to_end().await;
+                self.0
+                    .send((data, request.body.take_trailers()))
+                    .await
+                    .expect("capture");
+                H2Response::ok(Bytes::new())
+            })
+        }
+    }
+    let (tx, mut rx) = mpsc::channel(2);
+    let addr = spawn_server(Arc::new(Capture(tx)), ServerSessionConfig::for_tests()).await;
+    let mut socket = connect(addr).await.into_inner();
+    let mut encoder = HpackEncoder::new();
+    for frame in [
+        Frame::headers(
+            1,
+            false,
+            true,
+            encoder.encode([
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", "test"),
+                (":path", "/"),
+            ]),
+        ),
+        Frame::data(1, false, Bytes::from_static(b"body")),
+        Frame::headers(1, true, true, encoder.encode([("x-end", "done")])),
+    ] {
+        socket.write_all(&frame.encode()).await.expect("frame");
+    }
+    let (data, trailers) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("deadline")
+        .expect("one request");
+    assert_eq!(data.as_ref(), b"body");
+    assert_eq!(trailers.expect("trailers")["x-end"], "done");
+}

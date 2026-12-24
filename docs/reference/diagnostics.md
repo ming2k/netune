@@ -1,5 +1,9 @@
 # Diagnostic Codes
 
+Use a server `TraceObserver` to join a propagated egress id with
+`IngressTrace.records[*].trace_id`. The event-only `SinkObserver` forwards
+connection metadata. A peer-supplied id is untrusted correlation data.
+
 A failed `netune` attempt returns an `AttemptError` carrying the original error, a real `TraceId`, and a `TraceSnapshot` with a bounded `DiagnosticTable`. Every terminal failure has a stable code in that table. The code is the machine-readable contract; the message and fields are the review context.
 
 `AttemptError::diagnosis()` is a pure derivation over the snapshot. It names the terminal diagnostic, the last successful phase, the retry verdict, the fidelity caveat, and the next checks. It reads no clock and performs no I/O.

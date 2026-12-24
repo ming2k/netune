@@ -42,6 +42,19 @@ impl Handler for BenchHandler {
     }
 }
 
+fn latency(mut samples: Vec<Duration>) {
+    samples.sort_unstable();
+    let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_micros();
+    println!(
+        "  request latency (us)  n={} p50={} p95={} p99={} max={}",
+        samples.len(),
+        percentile(50),
+        percentile(95),
+        percentile(99),
+        percentile(100)
+    );
+}
+
 fn report(name: &str, iters: usize, total_bytes: usize, elapsed: Duration) {
     let secs = elapsed.as_secs_f64();
     let rps = iters as f64 / secs;
@@ -84,15 +97,19 @@ async fn bench_h1_pool_hit(rt: &tokio::runtime::Runtime) {
     let iters = 1000;
     let start = Instant::now();
     let mut total_bytes = 0usize;
+    let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
+        let op = Instant::now();
         let mut r = client
             .request(&target, RequestHead::new(Method::GET, "/"), None)
             .await
             .unwrap();
         let b = r.body.read_to_end().await.unwrap();
         total_bytes += b.len();
+        samples.push(op.elapsed());
     }
     report("h1_pooled_get_off", iters, total_bytes, start.elapsed());
+    latency(samples);
 
     shutdown.notify_one();
     let _ = srv.await;
@@ -121,15 +138,19 @@ async fn bench_h1_cold_dial() {
     let iters = 300;
     let start = Instant::now();
     let mut total_bytes = 0usize;
+    let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
+        let op = Instant::now();
         let mut r = client
             .request(&target, RequestHead::new(Method::GET, "/"), None)
             .await
             .unwrap();
         let b = r.body.read_to_end().await.unwrap();
         total_bytes += b.len();
+        samples.push(op.elapsed());
     }
     report("h1_cold_dial_get_off", iters, total_bytes, start.elapsed());
+    latency(samples);
 
     shutdown.notify_one();
     let _ = srv.await;
@@ -157,7 +178,9 @@ async fn bench_h1_duplex_post_throughput() {
 
     let iters = 100;
     let start = Instant::now();
+    let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
+        let op = Instant::now();
         let mut r = client
             .request(
                 &target,
@@ -168,6 +191,7 @@ async fn bench_h1_duplex_post_throughput() {
             .unwrap();
         let b = r.body.read_to_end().await.unwrap();
         assert_eq!(b.len(), payload.len());
+        samples.push(op.elapsed());
     }
     report(
         "h1_duplex_post_256k_roundtrip",
@@ -175,6 +199,7 @@ async fn bench_h1_duplex_post_throughput() {
         iters * payload.len() * 2,
         start.elapsed(),
     );
+    latency(samples);
 
     shutdown.notify_one();
     let _ = srv.await;
@@ -314,6 +339,7 @@ async fn bench_h2_multiplexed_throughput() {
         let c = client.clone();
         let t = target.clone();
         let p = payload.clone();
+        let op = Instant::now();
         tasks.push(tokio::spawn(async move {
             let mut r = c
                 .request(
@@ -325,10 +351,12 @@ async fn bench_h2_multiplexed_throughput() {
                 .unwrap();
             let b = r.body.read_to_end().await.unwrap();
             assert_eq!(b.len(), p.len());
+            op.elapsed()
         }));
     }
+    let mut samples = Vec::with_capacity(streams);
     for task in tasks {
-        task.await.unwrap();
+        samples.push(task.await.unwrap());
     }
     report(
         "h2_64_concurrent_64k_streams",
@@ -336,6 +364,7 @@ async fn bench_h2_multiplexed_throughput() {
         streams * payload.len() * 2,
         start.elapsed(),
     );
+    latency(samples);
 
     shutdown.notify_one();
     let _ = srv.await;
@@ -489,7 +518,9 @@ async fn bench_h3_rtt_and_throughput() {
     let rtt_iters = 200;
     let t0 = Instant::now();
     let mut bytes_rtt = 0usize;
+    let mut samples = Vec::with_capacity(rtt_iters);
     for _ in 0..rtt_iters {
+        let op = Instant::now();
         let req = http::Request::builder()
             .method("GET")
             .uri("https://localhost/")
@@ -497,13 +528,17 @@ async fn bench_h3_rtt_and_throughput() {
             .unwrap();
         let mut s = h3_client.send(req).await.unwrap();
         bytes_rtt += s.read_to_end().await.unwrap().len();
+        samples.push(op.elapsed());
     }
     report("h3_sequential_get_off", rtt_iters, bytes_rtt, t0.elapsed());
+    latency(samples);
 
     let bulk_iters = 32;
     let bulk_payload = Bytes::from(vec![b'q'; 64 * 1024]);
     let t1 = Instant::now();
+    let mut samples = Vec::with_capacity(bulk_iters);
     for _ in 0..bulk_iters {
+        let op = Instant::now();
         let req = http::Request::builder()
             .method("POST")
             .uri("https://localhost/bulk")
@@ -512,6 +547,7 @@ async fn bench_h3_rtt_and_throughput() {
         let mut s = h3_client.send(req).await.unwrap();
         let resp = s.read_to_end().await.unwrap();
         assert_eq!(resp.len(), bulk_payload.len());
+        samples.push(op.elapsed());
     }
     report(
         "h3_post_64k_roundtrip",
@@ -519,6 +555,7 @@ async fn bench_h3_rtt_and_throughput() {
         bulk_iters * bulk_payload.len() * 2,
         t1.elapsed(),
     );
+    latency(samples);
 
     srv.abort();
 }

@@ -304,11 +304,9 @@ async fn soak_h2_stream_churn_and_fd_bounds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "long-running soak: run explicitly with --profile soak --run-ignored ignored-only"]
 async fn soak_h3_stream_churn_and_fd_bounds() {
-    use netune_http3::{H3Client, H3ServerConnection, H3SettingsProfile};
+    use netune_http3::{H3Client, H3SettingsProfile};
     use netune_quic::QuicConnector;
-    use netune_quic::owned::{Endpoint, ServerConfigOwned};
     use netune_quic::profile::QuicProfile;
-    use netune_quic::wire::transport_parameters::TransportParameters;
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_chain = vec![rustls::pki_types::CertificateDer::from(
@@ -318,57 +316,31 @@ async fn soak_h3_stream_churn_and_fd_bounds() {
         cert.signing_key.serialize_der(),
     ));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+    let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let transport = TransportParameters {
-        initial_max_data: Some(16 * 1024 * 1024),
-        initial_max_stream_data_bidi_local: Some(1 << 20),
-        initial_max_stream_data_bidi_remote: Some(1 << 20),
-        initial_max_stream_data_uni: Some(1 << 20),
-        initial_max_streams_bidi: Some(1024),
-        initial_max_streams_uni: Some(1024),
-        active_connection_id_limit: Some(4),
-        ..TransportParameters::default()
-    };
-    let endpoint = Endpoint::server(
+    let observer = Arc::new(netune_server::CollectingObserver::default());
+    let mut config = ServerConfig::default()
+        .with_trace_sink(observer.clone())
+        .with_exchange_limits(8, 4096);
+    config.trace_capacity = 8;
+    let server = netune_server::H3Server::bind(
         "127.0.0.1:0",
-        ServerConfigOwned {
-            tls: Arc::new(tls),
-            transport,
-            retry: false,
-            congestion: netune_quic::CongestionAlgorithm::NewReno,
-            enable_early_data: false,
-        },
+        config,
+        Arc::new(tls),
+        H3SettingsProfile::dynamic(),
+        Arc::new(Echo),
     )
     .await
     .unwrap();
-    let addr = endpoint.local_addr();
-    let srv = tokio::spawn(async move {
-        if let Ok(conn) = endpoint.accept().await
-            && let Ok(mut h3_conn) =
-                H3ServerConnection::new(conn, &H3SettingsProfile::dynamic()).await
-        {
-            while let Ok(Some(req)) = h3_conn.accept().await {
-                let (_head, mut stream) = req.into_parts();
-                tokio::spawn(async move {
-                    let mut body = Vec::new();
-                    while let Ok(Some(chunk)) = stream.recv_data().await {
-                        body.extend_from_slice(&chunk);
-                    }
-                    let resp = http::Response::builder().status(200).body(()).unwrap();
-                    if stream.send_response(resp).await.is_ok() {
-                        let _ = stream.send_data(Bytes::from(body)).await;
-                        let _ = stream.finish().await;
-                    }
-                });
-            }
-        }
-    });
+    let addr = server.local_addr();
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let srv = tokio::spawn(server.serve(async move {
+        let _ = stop.await;
+    }));
 
     let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -408,5 +380,10 @@ async fn soak_h3_stream_churn_and_fd_bounds() {
         final_fds <= baseline_fds + 16,
         "fd leak after 120 HTTP/3 streams: baseline={baseline_fds}, final={final_fds}"
     );
-    srv.abort();
+    shutdown.send(()).unwrap();
+    srv.await.unwrap();
+    let traces = observer.take();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].totals.completed, 120);
+    assert_eq!(traces[0].records.len(), 8);
 }

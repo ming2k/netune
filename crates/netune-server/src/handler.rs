@@ -60,6 +60,24 @@ pub trait BodyStream: Send {
     fn next_chunk(&mut self) -> ChunkFuture<'_>;
 }
 
+/// A write budget covers the entire wait for a nonempty chunk. An empty
+/// item cannot renew the clock or spin indefinitely on a ready producer.
+pub(crate) async fn next_response_chunk(
+    stream: &mut dyn BodyStream,
+    timeout: std::time::Duration,
+) -> ChunkResult {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match stream.next_chunk().await {
+                Ok(Some(bytes)) if bytes.is_empty() => tokio::task::yield_now().await,
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
 impl BodyStream for tokio::sync::mpsc::Receiver<Bytes> {
     fn next_chunk(&mut self) -> ChunkFuture<'_> {
         Box::pin(async move { Ok(self.recv().await) })
@@ -112,12 +130,21 @@ pub struct Response {
 impl Response {
     /// A `200 OK` with the given bytes.
     pub fn ok(body: impl Into<Bytes>) -> Self {
-        let body = body.into();
-        let head = ResponseHead::new(http::StatusCode::OK).with_body(&body);
-        Self {
-            head,
-            body: ResponseBody::Bytes(body),
+        Self::with_status(http::StatusCode::OK, body)
+    }
+
+    /// The head is public and can change after construction. Reapply status
+    /// semantics at dispatch. HEAD preserves representation metadata.
+    pub(crate) fn for_wire(mut self, is_head: bool) -> Self {
+        if ResponseHead::status_forbids_body(self.head.status) {
+            self.head.body = BodyKind::Empty;
+            self.head.headers.remove(http::header::CONTENT_LENGTH);
+            self.head.headers.remove(http::header::TRANSFER_ENCODING);
+            self.body = ResponseBody::Empty;
+        } else if is_head {
+            self.body = ResponseBody::Empty;
         }
+        self
     }
 
     /// A response with an explicit status and body.
@@ -127,20 +154,12 @@ impl Response {
     /// next response's head out of this one's payload.
     pub fn with_status(status: http::StatusCode, body: impl Into<Bytes>) -> Self {
         let body = body.into();
-        if ResponseHead::status_forbids_body(status) {
-            let mut head = ResponseHead::new(status);
-            head.body = BodyKind::Empty;
-            head.headers.remove(http::header::CONTENT_LENGTH);
-            return Self {
-                head,
-                body: ResponseBody::Empty,
-            };
-        }
         let head = ResponseHead::new(status).with_body(&body);
         Self {
             head,
             body: ResponseBody::Bytes(body),
         }
+        .for_wire(false)
     }
 
     /// A streaming response: the head is written first, then every chunk as it is produced.
@@ -155,20 +174,12 @@ impl Response {
 
     /// [`Response::stream`] for a body a handler already holds as a trait object.
     pub fn stream_boxed(status: http::StatusCode, stream: Box<dyn BodyStream>) -> Self {
-        if ResponseHead::status_forbids_body(status) {
-            let mut head = ResponseHead::new(status);
-            head.body = BodyKind::Empty;
-            head.headers.remove(http::header::CONTENT_LENGTH);
-            return Self {
-                head,
-                body: ResponseBody::Empty,
-            };
-        }
         let head = ResponseHead::new(status).with_chunked_body();
         Self {
             head,
             body: ResponseBody::Stream(stream),
         }
+        .for_wire(false)
     }
 
     /// A `500 Internal Server Error` with an empty body.
@@ -309,6 +320,25 @@ mod tests {
         let response = Response::stream(http::StatusCode::NO_CONTENT, rx);
         assert_eq!(response.head.body, BodyKind::Empty);
         assert!(response.body.is_empty());
+    }
+
+    #[test]
+    fn final_status_controls_framing_after_handler_edits() {
+        let mut changed = Response::ok("payload");
+        changed.head.status = http::StatusCode::NO_CONTENT;
+        let changed = changed.for_wire(false);
+        assert!(changed.body.is_empty());
+        assert_eq!(changed.head.body, BodyKind::Empty);
+        assert!(
+            !changed
+                .head
+                .headers
+                .contains_key(http::header::CONTENT_LENGTH)
+        );
+
+        let head = Response::ok("payload").for_wire(true);
+        assert!(head.body.is_empty());
+        assert_eq!(head.head.headers[http::header::CONTENT_LENGTH], "7");
     }
 
     #[test]

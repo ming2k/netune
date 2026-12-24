@@ -10,26 +10,24 @@ them is a convention that relies on a reviewer remembering it.
 
 Run these before every commit. They are the same commands CI runs.
 
-```text
-┌────────────────────────────────────────────────────────────────────┐
-│ 1. Compilation   cargo check --all-targets --all-features          │
-│                  cargo check --all-targets --no-default-features   │
-├────────────────────────────────────────────────────────────────────┤
-│ 2. Tests         cargo nextest run --workspace                     │
-│                  cargo nextest run -p netune-probe --features inject│
-├────────────────────────────────────────────────────────────────────┤
-│ 3. Lints         cargo clippy --all-targets --all-features \       │
-│                      -- -D warnings                                │
-│                  cargo fmt --check                                 │
-├────────────────────────────────────────────────────────────────────┤
-│ 4. Documentation cargo doc --no-deps --all-features                │
-│                  (RUSTDOCFLAGS="-D warnings")                      │
-│                  python3 .github/scripts/check-docs.py             │
-│                  cargo test --doc --workspace --all-features       │
-├────────────────────────────────────────────────────────────────────┤
-│ 5. Architecture  python3 .github/scripts/check-architecture.py     │
-│ 6. Supply chain  cargo deny check advisories licenses sources bans │
-└────────────────────────────────────────────────────────────────────┘
+```bash
+cargo check --all-targets --all-features
+cargo check --all-targets --no-default-features
+cargo nextest run --workspace
+cargo nextest run --workspace --all-features
+cargo nextest run -p netune-probe --features inject
+cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo fmt --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo test --doc -p netune-server --all-features
+cargo test --doc --workspace --all-features
+python3 .github/scripts/check-docs.py
+python3 .github/scripts/test-check-docs.py
+python3 .github/scripts/check-architecture.py
+python3 .github/scripts/test-check-architecture.py
+cargo deny check advisories licenses sources bans
+cargo audit
 ```
 
 CI sets `RUSTFLAGS="-D warnings"`, so a local warning is a build failure on

@@ -348,7 +348,7 @@ pub enum PlannedTransport {
     #[cfg(feature = "http3")]
     Http3 {
         /// Resolved QUIC transport profile.
-        quic: netune_quic::profile::QuicProfile,
+        quic: std::sync::Arc<netune_quic::profile::QuicProfile>,
         /// Resolved HTTP/3 connection SETTINGS profile.
         settings: netune_http3::H3SettingsProfile,
         /// Resolved HTTP/3 per-request header ordering profile.

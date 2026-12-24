@@ -94,12 +94,16 @@ Chosen option: **"Option 3"**, with the boundary stated precisely:
 - **`[INV-SERVER-15]` A Body Bound Is Cumulative And Pre-Declared**: `max_body_bytes` bounds every
   message across all reads, on the streaming path as well as the buffered one, and a declared
   `Content-Length` beyond it is refused before the first body byte is read. *Enforced by*:
-  `Stream::account_body` and `Stream::check_declared_length`;
+  `declared_length` validates every comma-separated field member for both
+  HTTP/1 roles and the adapted request head. A missing field and an invalid
+  member must remain distinguishable. `Stream::account_body` and
+  `Stream::check_declared_length` enforce the HTTP/1 limits. See
   `an_oversized_declared_length_is_refused_before_the_body_is_read`.
-- **`[INV-SERVER-16]` A Refusal Is A Status Line**: every pre-dispatch refusal is answered with a status
-  the client can act on (`400`, `408`, `413`, `431`, `505`) when a response can still be written, and the
-  connection closes afterwards because its framing position is unknown. *Enforced by*: `validate`
-  returns a `Response` rather than closing the socket, and each refusal test asserts the status line.
+- **`[INV-SERVER-16]` A Refusal Is A Status Line**: HTTP/1 answers
+  pre-dispatch refusals with a status when a response can still be written.
+  The adapter closes the connection to avoid reusing an uncertain framing
+  position. [Shared dispatch](0058-ingress-dispatch.md) returns a rejection
+  status before 100 Continue. The HTTP/1 refusal tests assert the status line.
 
 ### Consequences
 

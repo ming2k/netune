@@ -328,6 +328,12 @@ impl H3Stream {
                 .await
                 .map_err(|error| self.frame_error(error))?;
             match frame {
+                Some(Frame::Data(_) | Frame::Headers(_)) if self.trailers.is_some() => {
+                    return Err(self.connection_error(
+                        error_code::H3_FRAME_UNEXPECTED,
+                        "message frame after trailers",
+                    ));
+                }
                 Some(Frame::Data(len)) => {
                     if len == 0 {
                         continue;
@@ -338,8 +344,8 @@ impl H3Stream {
                 Some(Frame::Headers(block)) => {
                     let fields = self.shared.decode_headers(self.id, &block).await?;
                     self.trailers = Some(decode_trailers(&fields)?);
-                    self.reader_done = true;
-                    return Ok(None);
+                    // Only FIN ends the message. A second field section or
+                    // further DATA must still be checked.
                 }
                 Some(Frame::Settings(_))
                 | Some(Frame::GoAway(_))
@@ -388,12 +394,31 @@ impl H3Stream {
         }
     }
 
+    /// Take decoded trailing fields once the body ends.
+    pub fn take_trailers(&mut self) -> Option<http::HeaderMap> {
+        if self.reader_done {
+            self.trailers.take()
+        } else {
+            None
+        }
+    }
+
     /// Read to the end of the body and return any trailers.
     pub async fn read_trailers(&mut self) -> Result<Option<HeaderMap>, H3Error> {
         while !self.reader_done {
             let _ = self.next_chunk(64 * 1024).await?;
         }
         Ok(self.trailers.clone())
+    }
+
+    pub(crate) fn reject(&mut self) {
+        self.send.reset(error_code::H3_REQUEST_REJECTED);
+        self.writer_done = true;
+        if !self.reader_done {
+            self.recv.stop(error_code::H3_REQUEST_REJECTED);
+            self.reader_done = true;
+            self.queue_cancellation();
+        }
     }
 
     /// Stop reading the request body while keeping the response direction

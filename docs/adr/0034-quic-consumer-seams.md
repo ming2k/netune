@@ -180,7 +180,7 @@ a failed check is a consumer policy decision and a normal connection close.
   `Endpoint::server_with_socket` and the orchestrator's
   `H3Server::bind_with_socket` expose the ingress socket seam; both use one
   bound socket for the listener lifetime and route accepted connections by
-  connection ID. `H3Server::bind_with_quic_options` exposes server keep-alive
+  connection ID. `H3Server::bind_with_socket_and_options` exposes server keep-alive
   and congestion policy without putting callbacks in a wire profile.
 - **Breaking**: `QuicConnector::with_custom_socket` is removed. Callers implement
   `QuicUdpSocketFactory` and use `with_socket_factory`. The project is pre-1.0

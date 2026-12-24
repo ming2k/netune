@@ -552,3 +552,33 @@ async fn a_bind_refuses_an_unusable_configuration_before_taking_a_port() {
         "the reason names the field: {error}"
     );
 }
+
+#[tokio::test]
+async fn trailing_fields_are_separate_from_the_head_and_available_once_at_eof() {
+    use netune_server::{Handler, HandlerFuture, IncomingRequest, RequestBody, Response};
+    struct Trailers;
+    impl Handler for Trailers {
+        fn handle<'a>(
+            &'a self,
+            head: IncomingRequest,
+            mut body: RequestBody<'a>,
+        ) -> HandlerFuture<'a> {
+            Box::pin(async move {
+                assert!(!head.headers.contains_key("x-end"));
+                assert!(body.take_trailers().is_none());
+                let data = body.read_to_end().await.unwrap();
+                let trailers = body.take_trailers().expect("trailing fields");
+                assert!(body.take_trailers().is_none());
+                Response::ok(data).with_header("x-end", trailers["x-end"].to_str().unwrap())
+            })
+        }
+    }
+    let server =
+        crate::common::server::server_with(ServerConfig::for_tests(), Arc::new(Trailers)).await;
+    with_server(server, |address| async move {
+        let response=exchange(address,b"POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nx\r\n0\r\nX-End: done\r\n\r\n",response_complete).await;
+        let text=String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(text.contains("x-end: done"),"{text}");
+        assert!(text.ends_with('x'));
+    }).await;
+}

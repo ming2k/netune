@@ -13,22 +13,22 @@
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::header;
-use netune_http1::{BodyKind, HttpError, IncomingRequest, TargetForm};
+use netune_http1::HttpError;
 use netune_http3::{H3ServerConnection, H3ServerStream, H3SettingsProfile};
 use netune_quic::owned::{AcceptError, ServerOptions};
 use netune_trace::{DiagnosticCode, DiagnosticPhase, EventKind, TraceCollector};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
-use crate::body::{BodySource, RequestBody};
+use crate::body::BodySource;
 use crate::config::{ListenerEvent, ServerConfig, emit_listener};
-use crate::handler::{BodyStream, Handler, Response, ResponseBody};
+use crate::handler::{Handler, Response, ResponseBody};
+use crate::multiplexed::{StreamRequest, response_headers};
 use crate::panic::CatchPanic;
-use crate::service::{BindError, ServedProtocol, hand_over};
+use crate::service::{BindError, ServedProtocol};
 
 /// A bound HTTP/3 ingress listener.
 pub struct H3Server {
@@ -36,7 +36,6 @@ pub struct H3Server {
     config: ServerConfig,
     settings: H3SettingsProfile,
     handler: Arc<dyn Handler>,
-    permits: Arc<Semaphore>,
     local: SocketAddr,
     handshake_errors: broadcast::Sender<Arc<netune_quic::QuicError>>,
 }
@@ -161,14 +160,12 @@ impl H3Server {
         handler: Arc<dyn Handler>,
     ) -> Result<Self, BindError> {
         let local = endpoint.local_addr();
-        let permits = Arc::new(Semaphore::new(config.max_connections));
         let (handshake_errors, _) = broadcast::channel(16);
         Ok(Self {
             endpoint,
             config,
             settings,
             handler,
-            permits,
             local,
             handshake_errors,
         })
@@ -204,11 +201,10 @@ impl H3Server {
             config,
             settings,
             handler,
-            permits,
             local,
             handshake_errors,
         } = self;
-        let config = Arc::new(config);
+        let config = config.listening();
         let settings = Arc::new(settings);
         emit_listener(
             &config.listener_sink,
@@ -225,6 +221,7 @@ impl H3Server {
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
+                Some(joined) = connections.join_next(), if !connections.is_empty() => config.reaped(joined),
                 accepted = endpoint.accept() => {
                     let connection = match accepted {
                         Ok(connection) => connection,
@@ -240,19 +237,7 @@ impl H3Server {
                             continue;
                         }
                     };
-                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                        // Admission is explicit: a peer learns now and may retry,
-                        // rather than occupying an unbounded queue.
-                        emit_listener(
-                            &config.listener_sink,
-                            ListenerEvent::Shed {
-                                peer: connection.remote_address(),
-                                active: config
-                                    .max_connections
-                                    .saturating_sub(permits.available_permits()),
-                                max: config.max_connections,
-                            },
-                        );
+                    let Some(permit) = config.try_connection(connection.remote_address()) else {
                         connection.close(0x010b, "server busy");
                         continue;
                     };
@@ -261,103 +246,41 @@ impl H3Server {
                     let settings = Arc::clone(&settings);
                     let drain = drain_rx.clone();
                     connections.spawn(async move {
-                        serve_connection(connection, local, config, settings, handler, permit, drain)
+                        let _permit = permit;
+                        serve_connection(connection, local, config, settings, handler, drain)
                             .await;
                     });
                 }
-                Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                    if let Err(error) = joined {
-                        emit_listener(
-                            &config.listener_sink,
-                            ListenerEvent::TaskFailed {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
-                }
             }
         }
 
-        let _ = drain_tx.send(true);
-        emit_listener(
-            &config.listener_sink,
-            ListenerEvent::DrainStarted {
-                inflight: config
-                    .max_connections
-                    .saturating_sub(permits.available_permits()),
-            },
-        );
-
-        let deadline = tokio::time::Instant::now() + config.drain_timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                emit_listener(
-                    &config.listener_sink,
-                    ListenerEvent::DrainExpired {
-                        aborted: connections.len(),
-                    },
-                );
-                connections.shutdown().await;
-                endpoint.close();
-                return;
-            }
-            tokio::select! {
-                joined = connections.join_next() => {
-                    match joined {
-                        None => {
-                            endpoint.close();
-                            return;
-                        }
-                        Some(Err(error)) => emit_listener(
-                            &config.listener_sink,
-                            ListenerEvent::TaskFailed {
-                                error: error.to_string(),
-                            },
-                        ),
-                        Some(Ok(())) => {}
-                    }
-                }
-                () = tokio::time::sleep(remaining) => {
-                    emit_listener(
-                        &config.listener_sink,
-                        ListenerEvent::DrainExpired {
-                            aborted: connections.len(),
-                        },
-                    );
-                    connections.shutdown().await;
-                    endpoint.close();
-                    return;
-                }
-            }
-        }
+        config.drain(drain_tx, connections).await;
+        endpoint.close();
     }
 }
 
 async fn serve_connection(
     connection: netune_quic::owned::Connection,
     local: SocketAddr,
-    config: Arc<ServerConfig>,
+    config: Arc<crate::listener::Listener>,
     settings: Arc<H3SettingsProfile>,
     handler: Arc<dyn Handler>,
-    permit: OwnedSemaphorePermit,
     mut drain: watch::Receiver<bool>,
 ) {
     let peer = connection.remote_address();
-    let recorder = if config.trace_sink.is_some() {
-        TraceCollector::start_ingress(config.trace_capacity)
-    } else {
-        TraceCollector::disabled()
+    let report = crate::lifecycle::Report::new(config.clone(), peer, local, ServedProtocol::Http3);
+    let recorder = report.connection.clone();
+    let handshake = tokio::select! { biased;
+        () = crate::listener::wait_for_drain(drain.clone()) => return,
+        result = tokio::time::timeout(
+            config.head_timeout,
+            H3ServerConnection::new(connection, &settings),
+        ) => result,
     };
-    let handshake = tokio::time::timeout(
-        config.head_timeout,
-        H3ServerConnection::new(connection, &settings),
-    )
-    .await;
     let mut h3 = match handshake {
         Ok(Ok(h3)) => h3,
         Ok(Err(error)) => {
-            crate::h1::record_error(
+            crate::diagnostic::record_error(
                 &recorder,
                 DiagnosticCode::SERVER_H3_HANDSHAKE,
                 DiagnosticPhase::Http3,
@@ -369,14 +292,12 @@ async fn serve_connection(
                     error: error.to_string(),
                 },
             );
-            hand_over(&config, peer, local, ServedProtocol::Http3, 0, &recorder);
-            drop(permit);
             return;
         }
         Err(_) => {
-            crate::h1::record_error(
+            crate::diagnostic::record_error(
                 &recorder,
-                DiagnosticCode::SERVER_TLS_HANDSHAKE,
+                DiagnosticCode::SERVER_H3_HANDSHAKE,
                 DiagnosticPhase::Http3,
                 "H3 handshake exceeded the configured bound",
             );
@@ -386,14 +307,11 @@ async fn serve_connection(
                     error: "H3 handshake exceeded the configured bound".to_owned(),
                 },
             );
-            hand_over(&config, peer, local, ServedProtocol::Http3, 0, &recorder);
-            drop(permit);
             return;
         }
     };
 
     let mut exchanges = 0u32;
-    let mut next_exchange = 1u32;
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -403,26 +321,40 @@ async fn serve_connection(
                     break;
                 }
             }
-            Some(_) = requests.join_next(), if !requests.is_empty() => {}
-            accepted = h3.accept_with_timeout(config.head_timeout) => {
+
+            Some(done) = requests.join_next(), if !requests.is_empty() => log_join(done, &recorder),
+            accepted = h3.accept_bounded(config.head_timeout, config.max_pending_h3_heads) => {
                 match accepted {
                     Ok(Some(request)) => {
-                        let exchange = next_exchange;
-                        next_exchange = next_exchange.saturating_add(1);
-                        exchanges = exchanges.saturating_add(1);
+                        let exchange = exchanges + 1;
+                        let (request, stream) = request.into_parts();
+                        if !recorder.try_admit(exchange, Some(stream.id()), request.headers()) {
+                            recorder.reject(0);
+                            stream.reject();
+                            continue;
+                        }
+                        exchanges = exchange;
+                        let received_at = tokio::time::Instant::now();
+                        let last = exchanges == config.max_requests_per_connection;
                         let handler = Arc::clone(&handler);
                         let config = Arc::clone(&config);
                         let recorder = recorder.clone();
                         requests.spawn(async move {
-                            serve_request(request, exchange, config, handler, recorder).await;
+                            if serve_request((request, stream), exchange, config, handler, recorder.clone(), received_at).catch_panic().await.is_err() {
+                                recorder.finish(exchange, crate::ExchangeOutcome::Failed);
+                                crate::diagnostic::record_error_stream(&recorder, exchange, DiagnosticCode::SERVER_IO, DiagnosticPhase::Http3, "request task panicked");
+                            }
                         });
+                        if last {
+                            break;
+                        }
                     }
                     Ok(None) => break,
                     Err(netune_http3::H3Error::Timeout(_)) => {
                         // One stream failed to produce a complete head; reset
                         // that stream and keep the QUIC connection available to
                         // its other streams.
-                        crate::h1::record_error(
+                        crate::diagnostic::record_error(
                             &recorder,
                             DiagnosticCode::SERVER_HEAD_TIMEOUT,
                             DiagnosticPhase::Http3,
@@ -430,7 +362,7 @@ async fn serve_connection(
                         );
                     }
                     Err(error) => {
-                        crate::h1::record_error(
+                        crate::diagnostic::record_error(
                             &recorder,
                             DiagnosticCode::SERVER_PROTOCOL,
                             DiagnosticPhase::Http3,
@@ -445,32 +377,57 @@ async fn serve_connection(
 
     // GOAWAY before waiting: a request that was accepted is still allowed
     // to finish, but no new stream should be started.
-    let _ = h3.shutdown().await;
-    while requests.join_next().await.is_some() {}
+    match tokio::time::timeout(config.write_timeout, h3.shutdown()).await {
+        Ok(Ok(())) => (),
+        Ok(Err(e)) => crate::diagnostic::record_error(
+            &recorder,
+            DiagnosticCode::SERVER_IO,
+            DiagnosticPhase::Http3,
+            e.to_string(),
+        ),
+        Err(_) => crate::diagnostic::record_error(
+            &recorder,
+            DiagnosticCode::SERVER_IO,
+            DiagnosticPhase::Http3,
+            "GOAWAY write timed out",
+        ),
+    }
+    while let Some(done) = requests.join_next().await {
+        log_join(done, &recorder);
+    }
+}
 
-    hand_over(
-        &config,
-        peer,
-        local,
-        ServedProtocol::Http3,
-        exchanges,
-        &recorder,
-    );
-    drop(permit);
+fn log_join(result: Result<(), tokio::task::JoinError>, recorder: &TraceCollector) {
+    if let Err(e) = result {
+        crate::diagnostic::record_error(
+            recorder,
+            DiagnosticCode::SERVER_IO,
+            DiagnosticPhase::Http3,
+            e.to_string(),
+        );
+    }
 }
 
 async fn serve_request(
-    request: netune_http3::H3ServerRequest,
+    (request, mut stream): (http::Request<()>, H3ServerStream),
     stream_id: u32,
-    config: Arc<ServerConfig>,
+    config: Arc<crate::listener::Listener>,
     handler: Arc<dyn Handler>,
-    recorder: TraceCollector,
+    recorder: crate::lifecycle::Connection,
+    received_at: tokio::time::Instant,
 ) {
-    let (request, mut stream) = request.into_parts();
-    let target_len = request
-        .uri()
+    let (mut parts, ()) = request.into_parts();
+    let path = parts
+        .uri
         .path_and_query()
-        .map_or(0, |path| path.as_str().len());
+        .map(|path| Bytes::copy_from_slice(path.as_str().as_bytes()))
+        .unwrap_or_else(|| Bytes::from_static(b"/"));
+    if !parts.headers.contains_key(header::HOST)
+        && let Some(authority) = parts.uri.authority()
+        && let Ok(value) = http::HeaderValue::from_str(authority.as_str())
+    {
+        parts.headers.insert(header::HOST, value);
+    }
     recorder.mark_stream(
         stream_id,
         EventKind::H3StreamStart,
@@ -480,169 +437,60 @@ async fn serve_request(
     recorder.mark_stream(
         stream_id,
         EventKind::RequestHeadComplete,
-        target_len as u32,
+        path.len() as u32,
         0,
     );
 
-    if request.method() == http::Method::CONNECT {
-        let _ = write_response(
-            &mut stream,
-            Response::not_implemented(),
-            &config,
-            &recorder,
-            stream_id,
-            false,
-        )
-        .await;
-        return;
-    }
-
-    let is_head = request.method() == http::Method::HEAD;
-    let incoming = incoming_request(&request);
-    crate::config::adopt_trace_id(&config, &recorder, &incoming.headers);
-    if config.require_host && !incoming.headers.contains_key(header::HOST) {
-        crate::h1::record_error_stream(
-            &recorder,
-            stream_id,
-            DiagnosticCode::SERVER_INVALID_REQUEST,
-            DiagnosticPhase::Http3,
-            "H3 request is missing the Host field",
-        );
-        let _ = write_response(
-            &mut stream,
-            Response::bad_request(),
-            &config,
-            &recorder,
-            stream_id,
-            false,
-        )
-        .await;
-        return;
-    }
-
-    recorder.mark_stream(stream_id, EventKind::HandlerStart, 0, 0);
-    let response = {
-        let mut source = H3BodySource {
-            stream: &mut stream,
-            timeout: config.body_timeout,
-            max_body_bytes: config.limits.max_body_bytes,
-            read: 0,
-        };
-        let body = RequestBody::new_at_stream(&mut source, recorder.clone(), stream_id);
-        let outcome = tokio::time::timeout(
-            config.handler_timeout,
-            handler.handle(incoming, body).catch_panic(),
-        )
-        .await;
-        match outcome {
-            Ok(Ok(response)) => response,
-            Ok(Err(payload)) => {
-                crate::h1::record_error_stream(
-                    &recorder,
-                    stream_id,
-                    DiagnosticCode::SERVER_HANDLER_PANIC,
-                    DiagnosticPhase::Server,
-                    crate::panic::describe(payload.as_ref()),
-                );
-                Response::internal_error()
-            }
-            Err(_) => {
-                crate::h1::record_error_stream(
-                    &recorder,
-                    stream_id,
-                    DiagnosticCode::SERVER_HANDLER_TIMEOUT,
-                    DiagnosticPhase::Server,
-                    "handler did not return within the configured bound",
-                );
-                Response::internal_error()
-            }
-        }
+    let head = StreamRequest {
+        method: parts.method,
+        path,
+        headers: parts.headers,
+        version: http::Version::HTTP_3,
+        received_at,
     };
+    let mut source = H3BodySource {
+        stream: &mut stream,
+    };
+    let response = head
+        .dispatch(&config, handler.as_ref(), &mut source, &recorder, stream_id)
+        .await;
 
     // The handler may have ignored the body. Reset the receive side rather than
     // letting unread DATA pin the stream and its flow-control budget.
     stream.cancel_body();
 
-    recorder.mark_stream(
-        stream_id,
-        EventKind::HandlerEnd,
-        response.head.status.as_u16() as u32,
-        0,
-    );
-    let _ = write_response(
-        &mut stream,
-        response,
-        &config,
-        &recorder,
-        stream_id,
-        is_head,
-    )
-    .await;
+    let outcome = match write_response(&mut stream, response, &config, &recorder, stream_id).await {
+        Ok(()) => crate::ExchangeOutcome::Completed,
+        Err(e) => {
+            crate::diagnostic::record_error_stream(
+                &recorder,
+                stream_id,
+                DiagnosticCode::SERVER_IO,
+                DiagnosticPhase::Http3,
+                e.to_string(),
+            );
+            crate::ExchangeOutcome::Failed
+        }
+    };
+    recorder.finish(stream_id, outcome);
 }
 
 struct H3BodySource<'a> {
     stream: &'a mut H3ServerStream,
-    timeout: Duration,
-    max_body_bytes: u64,
-    read: u64,
 }
 
 impl BodySource for H3BodySource<'_> {
+    fn take_trailers(&mut self) -> Option<http::HeaderMap> {
+        self.stream.take_trailers()
+    }
     fn next_chunk(&mut self) -> crate::body::ChunkFuture<'_> {
         Box::pin(async move {
-            let chunk = tokio::time::timeout(self.timeout, self.stream.recv_data())
+            self.stream
+                .recv_data()
                 .await
-                .map_err(|_| {
-                    HttpError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "HTTP/3 request body timed out",
-                    ))
-                })?
-                .map_err(|_| HttpError::Incomplete("HTTP/3 request body failed"))?;
-            let Some(chunk) = chunk else {
-                return Ok(None);
-            };
-            self.read = self.read.saturating_add(chunk.len() as u64);
-            if self.read > self.max_body_bytes {
-                return Err(HttpError::LimitExceeded("HTTP/3 request body too large"));
-            }
-            Ok(Some(chunk))
+                .map_err(|_| HttpError::Incomplete("HTTP/3 request body failed"))
         })
     }
-}
-
-fn incoming_request(request: &http::Request<()>) -> IncomingRequest {
-    let uri = request.uri();
-    let target = uri
-        .path_and_query()
-        .map(|path| Bytes::copy_from_slice(path.as_str().as_bytes()))
-        .unwrap_or_else(|| Bytes::from_static(b"/"));
-    let form = if request.method() == http::Method::CONNECT {
-        TargetForm::Authority
-    } else if uri.scheme().is_some() {
-        TargetForm::Absolute
-    } else {
-        TargetForm::Origin
-    };
-    let mut headers = request.headers().clone();
-    if !headers.contains_key(header::HOST)
-        && let Some(authority) = uri.authority()
-        && let Ok(value) = http::HeaderValue::from_str(authority.as_str())
-    {
-        headers.insert(header::HOST, value);
-    }
-    headers.remove(header::CONNECTION);
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.remove(header::UPGRADE);
-
-    IncomingRequest::new(
-        request.method().clone(),
-        target,
-        form,
-        http::Version::HTTP_3,
-        headers,
-        BodyKind::UntilClose,
-    )
 }
 
 async fn write_response(
@@ -651,19 +499,9 @@ async fn write_response(
     config: &ServerConfig,
     recorder: &TraceCollector,
     stream_id: u32,
-    is_head: bool,
 ) -> Result<(), netune_http3::H3Error> {
     let Response { head, body } = response;
-    let mut headers = head.headers;
-    headers.remove(header::CONNECTION);
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.remove(header::UPGRADE);
-    headers.remove(header::CONTENT_LENGTH);
-    let date = crate::date::http_date();
-    if let Ok(value) = http::HeaderValue::from_str(&date) {
-        headers.insert(header::DATE, value);
-    }
-
+    let headers = response_headers(head.headers);
     let mut response_head = http::Response::builder()
         .status(head.status)
         .body(())
@@ -679,34 +517,33 @@ async fn write_response(
         0,
     );
 
-    if is_head {
-        // HEAD carries the response head only; the body is discarded without
-        // becoming response bytes.
-    } else {
-        match body {
-            ResponseBody::Empty => {}
-            ResponseBody::Bytes(bytes) => {
-                if !bytes.is_empty() {
-                    let len = bytes.len() as u32;
-                    tokio::time::timeout(config.write_timeout, stream.send_data(bytes))
-                        .await
-                        .map_err(|_| netune_http3::H3Error::Timeout("response write"))??;
-                    recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
-                }
+    let mut written = 0u32;
+    match body {
+        ResponseBody::Empty => {}
+        ResponseBody::Bytes(bytes) => {
+            if !bytes.is_empty() {
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                written = len;
+                tokio::time::timeout(config.write_timeout, stream.send_data(bytes))
+                    .await
+                    .map_err(|_| netune_http3::H3Error::Timeout("response write"))??;
+                recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
             }
-            ResponseBody::Stream(mut stream_body) => {
-                while let Some(chunk) =
-                    timeout_chunk(config.write_timeout, &mut stream_body).await?
-                {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let len = chunk.len() as u32;
-                    tokio::time::timeout(config.write_timeout, stream.send_data(chunk))
-                        .await
-                        .map_err(|_| netune_http3::H3Error::Timeout("response write"))??;
-                    recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
-                }
+        }
+        ResponseBody::Stream(mut stream_body) => {
+            while let Some(chunk) =
+                crate::handler::next_response_chunk(&mut *stream_body, config.write_timeout)
+                    .await
+                    .map_err(|error| {
+                        netune_http3::H3Error::H3(format!("response body stream failed: {error}"))
+                    })?
+            {
+                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                written = written.saturating_add(len);
+                tokio::time::timeout(config.write_timeout, stream.send_data(chunk))
+                    .await
+                    .map_err(|_| netune_http3::H3Error::Timeout("response write"))??;
+                recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
             }
         }
     }
@@ -714,16 +551,6 @@ async fn write_response(
     tokio::time::timeout(config.write_timeout, stream.finish())
         .await
         .map_err(|_| netune_http3::H3Error::Timeout("response finish"))??;
-    recorder.mark_stream(stream_id, EventKind::ResponseEnd, 0, 0);
+    recorder.mark_stream(stream_id, EventKind::ResponseEnd, written, 0);
     Ok(())
-}
-
-async fn timeout_chunk(
-    timeout: Duration,
-    body: &mut Box<dyn BodyStream>,
-) -> Result<Option<Bytes>, netune_http3::H3Error> {
-    tokio::time::timeout(timeout, body.next_chunk())
-        .await
-        .map_err(|_| netune_http3::H3Error::Timeout("response body"))?
-        .map_err(|error| netune_http3::H3Error::H3(format!("response body stream failed: {error}")))
 }

@@ -94,6 +94,32 @@ repository:
    back, turning a `BodyStream` into a channel of `DATA` frames. An application's routing is written
    once.
 
+### Session ownership and backpressure
+
+The session decodes trailing HEADERS against the connection HPACK state.
+A live request accepts one terminal trailer block with END_STREAM. Its fields
+become available after DATA consumption. Invalid sequencing resets the stream.
+[Admission](0059-ingress-exchange-lifecycle.md) runs once before spawning a handler.
+A local capacity refusal emits one `StreamEvent::Refused`. A peer reset with
+the same wire code remains a stream failure.
+
+The session polls the socket, handler tasks, consumption receipts and response
+channels. The stream table owns outstanding bytes and task cancellation.
+A rotating cursor permits one DATA frame per turn. Each stream keeps at most
+one pending response chunk beyond its bounded producer channel. A stalled
+window has a write deadline. `CheckedStream` requires an explicit end marker
+so a cancelled or failed producer causes a stream reset.
+
+On quota exhaustion or shutdown the session sends GOAWAY and keeps driving
+admitted streams, including their uploads and window updates. Waiting only
+for handler completion would strand handlers waiting for more DATA.
+An unbounded forwarding queue would let a producer outrun a closed window.
+Awaiting a full upload channel in the socket reader would stall sibling streams.
+
+[Shared dispatch](0058-ingress-dispatch.md) records application body consumption
+and handler spans. Codec events cover the request head, actual response writes
+and stream failures in the ingress trace.
+
 ### Invariants & Behavioral Boundaries
 
 - **`[INV-SERVER-08]` One Connection Machine**: frame reading, `SETTINGS`, `PING`, `GOAWAY`, HPACK and
@@ -103,8 +129,10 @@ repository:
 - **`[INV-SERVER-09]` One Protocol Per Connection**: a connection is HTTP/1.1 or HTTP/2, decided from
   its first bytes or its ALPN result, and never upgraded in place. A listener that does not offer the
   protocol a peer asked for refuses it (`505`) rather than downgrading. *Enforced by*:
-  `the first bytes select the protocol` and `http2_is_refused_when_the_listener_does_not_offer_it` in
-  `tests/integration/production.rs`; there is no upgrade path in the accept loop.
+  `a_fragmented_preface_is_decided_once_and_replayed_verbatim` exercises
+  ambiguous prefixes under a single detection deadline. The codec receives
+  every byte including the prefix. The production test
+  `http2_is_refused_when_the_listener_does_not_offer_it` covers refusal.
 - **`[INV-SERVER-10]` A Multiplexed Log Is Split By Stream**: a trace whose events carry
   `stream != 0` is grouped by that field, never by position, and a connection-level failure is
   copied into every sub-log it ended. *Enforced by*: `split_multiplexed` in
@@ -112,7 +140,10 @@ repository:
 - **`[INV-SERVER-11]` Both Receive Windows Are Enforced And Credited On Consumption**: inbound `DATA`
   is charged against the connection window *and* the stream window, an overrun is a `FLOW_CONTROL_ERROR`,
   and credit is returned to each when the handler consumes bytes rather than when a frame arrives.
-  *Enforced by*: `H2Connection::consume_inbound` and `SessionState::recv_window`;
+  *Enforced by*: `H2Connection::consume_inbound`, `Upload::outstanding` and bounded
+  receipts from `H2Body`. Retiring a stream restores unused connection credit.
+  `a_paused_upload_does_not_block_another_stream_or_lose_credit` exercises
+  consumption during GOAWAY. The tests
   `a_body_larger_than_the_window_is_delivered_whole` and
   `a_request_body_larger_than_the_stream_window_is_accepted` drive 256 KiB through a 64 KiB window in
   each direction.

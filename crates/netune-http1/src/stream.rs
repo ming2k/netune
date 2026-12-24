@@ -146,6 +146,7 @@ impl BodyState {
                 need_crlf: false,
             },
             BodyKind::UntilClose => Self::UntilClose,
+            BodyKind::StreamEnd => unreachable!("HTTP/1 parser cannot emit stream framing"),
         }
     }
 }
@@ -168,6 +169,7 @@ pub(crate) struct Stream<R> {
     /// reader too: a handler that calls `next_chunk` in a loop never builds one large
     /// buffer, so a limit enforced only in `read_body_to_end` would be no limit at all.
     body_read: u64,
+    pub(crate) trailers: Option<http::HeaderMap>,
 }
 
 impl<R: AsyncRead + Unpin> Stream<R> {
@@ -180,6 +182,7 @@ impl<R: AsyncRead + Unpin> Stream<R> {
             limits,
             body: BodyState::Head,
             body_read: 0,
+            trailers: None,
         }
     }
 
@@ -296,6 +299,7 @@ impl<R: AsyncRead + Unpin> Stream<R> {
     pub(crate) fn set_body(&mut self, kind: BodyKind) {
         self.body = BodyState::from_kind(kind);
         self.body_read = 0;
+        self.trailers = None;
     }
 
     /// Refuse a framing that could not possibly be within `max_body_bytes`.
@@ -447,24 +451,17 @@ impl<R: AsyncRead + Unpin> Stream<R> {
     }
 
     async fn read_trailers(&mut self) -> Result<(), HttpError> {
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        loop {
-            let line = self
-                .read_line(self.limits.max_head_bytes.saturating_sub(bytes))
-                .await?;
-            bytes = bytes.saturating_add(line.len() + 2);
-            if bytes > self.limits.max_head_bytes {
-                return Err(HttpError::LimitExceeded("max_head_bytes"));
-            }
-            if line.is_empty() {
-                return Ok(());
-            }
-            count += 1;
-            if count > self.limits.max_headers {
-                return Err(HttpError::LimitExceeded("max_headers"));
-            }
+        let fields = self.read_header_block(0).await?;
+        if fields.contains_key(http::header::CONTENT_LENGTH)
+            || fields.contains_key(http::header::TRANSFER_ENCODING)
+            || fields.contains_key(http::header::HOST)
+            || fields.contains_key(http::header::TE)
+            || fields.contains_key(http::header::TRAILER)
+        {
+            return Err(HttpError::Protocol("framing or routing field in trailers"));
         }
+        self.trailers = (!fields.is_empty()).then_some(fields);
+        Ok(())
     }
 }
 
@@ -482,24 +479,43 @@ pub(crate) fn trim_ows(mut value: &[u8]) -> &[u8] {
 
 /// The framing headers, decomposed once for both roles.
 ///
-/// Returns `(is_chunked, lengths)`. The *policy* — what to do with a message that
+/// Returns `(is_chunked, length)`. The *policy* — what to do with a message that
 /// declares both, or with a body-less status — belongs to the role, because a
 /// request and a response disagree about all of it. The parsing does not.
-pub(crate) fn framing_headers(headers: &http::HeaderMap) -> (bool, Vec<u64>) {
+pub(crate) fn framing_headers(headers: &http::HeaderMap) -> Result<(bool, Option<u64>), HttpError> {
     let chunked = headers
         .get_all(http::header::TRANSFER_ENCODING)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
-    let lengths: Vec<u64> = headers
-        .get_all(http::header::CONTENT_LENGTH)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|value| value.trim().parse::<u64>().ok())
-        .collect();
-    (chunked, lengths)
+    Ok((chunked, declared_length(headers)?))
+}
+
+/// Repeated and comma-combined values must all name the same decimal length.
+pub(crate) fn declared_length(headers: &http::HeaderMap) -> Result<Option<u64>, HttpError> {
+    let mut declared = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        for part in value.as_bytes().split(|&byte| byte == b',') {
+            let digits = trim_ows(part);
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return Err(HttpError::Protocol("invalid content-length"));
+            }
+            let length = digits
+                .iter()
+                .try_fold(0u64, |n, digit| {
+                    n.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+                })
+                .ok_or(HttpError::Protocol("content-length overflow"))?;
+            if declared
+                .replace(length)
+                .is_some_and(|previous| previous != length)
+            {
+                return Err(HttpError::Protocol("conflicting content-length headers"));
+            }
+        }
+    }
+    Ok(declared)
 }
 
 #[cfg(test)]
@@ -535,13 +551,13 @@ mod tests {
             http::header::CONTENT_LENGTH,
             http::HeaderValue::from_static("5"),
         );
-        let (chunked, lengths) = framing_headers(&headers);
+        let (chunked, length) = framing_headers(&headers).expect("valid length");
         assert!(chunked, "the chunked coding is found among several");
-        assert_eq!(lengths, vec![5]);
+        assert_eq!(length, Some(5));
     }
 
     #[test]
-    fn framing_headers_sees_duplicate_lengths() {
+    fn framing_headers_refuses_conflicting_lengths() {
         let mut headers = http::HeaderMap::new();
         headers.append(
             http::header::CONTENT_LENGTH,
@@ -551,8 +567,23 @@ mod tests {
             http::header::CONTENT_LENGTH,
             http::HeaderValue::from_static("6"),
         );
-        let (chunked, lengths) = framing_headers(&headers);
-        assert!(!chunked);
-        assert_eq!(lengths, vec![5, 6]);
+        assert!(framing_headers(&headers).is_err());
+    }
+
+    #[test]
+    fn every_content_length_member_is_checked() {
+        let mut headers = http::HeaderMap::new();
+        for value in ["", "+1", "2,", "2, bogus", "18446744073709551616"] {
+            headers.insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_static(value),
+            );
+            assert!(declared_length(&headers).is_err(), "{value:?}");
+        }
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("05, 5"),
+        );
+        assert_eq!(declared_length(&headers).expect("equal lengths"), Some(5));
     }
 }

@@ -1,18 +1,16 @@
 //! HTTP/2 over an established connection or shared session.
 
+use super::upload::Upload;
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use netune_http1::{BodyKind, IncomingResponse};
 use netune_http2::{
-    H2ClientConnection, H2ClientSession, H2HeadFuture, H2ResponseEvent, H2ResponseHead,
-    H2StreamPermit, H2StreamReader,
+    H2ClientConnection, H2ClientSession, H2ResponseEvent, H2StreamPermit, H2StreamReader,
 };
 use netune_trace::{
     ConnectionInfo, DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind, RetryVerdict,
     TraceCollector,
 };
-use tokio::sync::oneshot;
-use tokio::task::AbortHandle;
 
 use crate::connect::Transport;
 use crate::error::NetError;
@@ -59,24 +57,6 @@ pub(super) async fn handshake(
     .map_err(|error| h2_error_traced("handshake", error, recorder))?;
 
     Ok(connection.into_session())
-}
-
-/// Abort a spawned request-body upload task if the caller abandons the
-/// exchange before upload completion.
-struct AbortOnDrop(Option<AbortHandle>);
-
-impl AbortOnDrop {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
 }
 
 /// Materialize the transport-stamped HTTP/2 fields into `extra_headers` and
@@ -192,18 +172,20 @@ pub(super) async fn exchange_on_session(
         .await
         .map_err(|error| h2_error_traced("request", error, recorder))?;
 
-    let (response, upload_abort, upload_done_rx) = if let Some(source) = stream_source {
+    let mut upload = if let Some(source) = stream_source {
         let sender = sender.ok_or_else(|| {
             NetError::Protocol("HTTP/2 session did not yield a streaming request sender".into())
         })?;
-        await_streaming_head(source, sender, head_fut, attempt, recorder).await?
+        let trace = recorder.clone();
+        Upload::spawn(async move { pump_request_body(source, sender, &trace).await })
     } else {
         recorder.mark(EventKind::RequestWriteEnd, initial_len as u32, 0);
-        let head = super::h1::bounded(attempt.config.response_head_timeout, head_fut.await_head())
-            .await?
-            .map_err(|error| h2_error_traced("request", error, recorder))?;
-        (head, AbortOnDrop(None), None)
+        Upload::complete(())
     };
+    let response = upload
+        .head(attempt.config.response_head_timeout, head_fut.await_head())
+        .await?
+        .map_err(|error| h2_error_traced("request", error, recorder))?;
 
     if response.end_stream {
         reader.mark_empty();
@@ -223,7 +205,7 @@ pub(super) async fn exchange_on_session(
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(BodyKind::Chunked, BodyKind::Length);
+        .map_or(BodyKind::StreamEnd, BodyKind::Length);
 
     let sampler = socket.as_ref().and_then(|socket| {
         crate::tcp_info::duplicate(socket)
@@ -236,8 +218,7 @@ pub(super) async fn exchange_on_session(
             reader: Some(reader),
             recorder: recorder.clone(),
             sampler,
-            upload_abort,
-            upload_done_rx,
+            upload,
             _in_flight: in_flight.take(),
         }),
         connection: info,
@@ -268,81 +249,13 @@ async fn pump_request_body(
     Ok(())
 }
 
-async fn await_streaming_head(
-    source: Box<dyn RequestBodySource>,
-    sender: netune_http2::H2RequestSender,
-    head_fut: H2HeadFuture,
-    attempt: Attempt<'_>,
-    recorder: &TraceCollector,
-) -> Result<
-    (
-        H2ResponseHead,
-        AbortOnDrop,
-        Option<oneshot::Receiver<Result<(), NetError>>>,
-    ),
-    NetError,
-> {
-    let recorder_upload = recorder.clone();
-    let (upload_done_tx, mut upload_done_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let outcome = pump_request_body(source, sender, &recorder_upload).await;
-        let _ = upload_done_tx.send(outcome);
-    });
-    let mut upload_abort = AbortOnDrop(Some(task.abort_handle()));
-    let mut head_fut = std::pin::pin!(head_fut.await_head());
-
-    tokio::select! {
-        head = &mut head_fut => {
-            let head = head.map_err(|error| h2_error_traced("request", error, recorder))?;
-            Ok((head, upload_abort, Some(upload_done_rx)))
-        }
-        upload = &mut upload_done_rx => {
-            upload_abort.disarm();
-            match upload {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(NetError::Protocol("HTTP/2 streaming upload aborted".into())),
-            }
-            let head = super::h1::bounded(attempt.config.response_head_timeout, head_fut)
-                .await?
-                .map_err(|error| h2_error_traced("request", error, recorder))?;
-            Ok((head, AbortOnDrop(None), None))
-        }
-    }
-}
-
 /// The unread body of an HTTP/2 response stream on a multiplexed session.
 struct Body {
     reader: Option<H2StreamReader>,
     recorder: TraceCollector,
     sampler: Option<Sampler>,
-    upload_abort: AbortOnDrop,
-    upload_done_rx: Option<oneshot::Receiver<Result<(), NetError>>>,
+    upload: Upload<()>,
     _in_flight: Option<PoolInFlightPermit>,
-}
-
-impl Body {
-    fn take_upload_error(&mut self) -> Option<NetError> {
-        let rx = self.upload_done_rx.as_mut()?;
-        match rx.try_recv() {
-            Ok(Ok(())) => {
-                self.upload_done_rx = None;
-                self.upload_abort.disarm();
-                None
-            }
-            Ok(Err(err)) => {
-                self.upload_done_rx = None;
-                self.upload_abort.disarm();
-                Some(err)
-            }
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.upload_done_rx = None;
-                self.upload_abort.disarm();
-                None
-            }
-            Err(oneshot::error::TryRecvError::Empty) => None,
-        }
-    }
 }
 
 impl BodySource for Body {
@@ -367,9 +280,7 @@ impl BodySource for Body {
                     // `End`.
                     H2ResponseEvent::Trailers(_) => continue,
                     H2ResponseEvent::End => {
-                        if let Some(err) = self.take_upload_error() {
-                            return Err(err);
-                        }
+                        self.upload.check()?;
                         return Ok(None);
                     }
                 }

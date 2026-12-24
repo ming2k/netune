@@ -18,6 +18,9 @@ use crate::proto::headers::{encode_response, encode_trailers};
 pub struct H3ServerConnection {
     connection: Connection,
     settings: H3SettingsProfile,
+    /// GOAWAY names the first excluded client bidirectional stream.
+    first_excluded: u64,
+    pending: tokio::task::JoinSet<Result<Option<H3ServerRequest>, H3Error>>,
 }
 
 impl std::fmt::Debug for H3ServerConnection {
@@ -42,6 +45,8 @@ impl H3ServerConnection {
         Ok(Self {
             connection,
             settings: settings.clone(),
+            first_excluded: 0,
+            pending: Default::default(),
         })
     }
 
@@ -61,59 +66,88 @@ impl H3ServerConnection {
         &mut self,
         head_timeout: std::time::Duration,
     ) -> Result<Option<H3ServerRequest>, H3Error> {
+        self.accept_bounded(head_timeout, 1).await
+    }
+
+    /// Return heads in completion order. Pending reads and their original
+    /// deadlines survive cancellation of this accept future.
+    pub async fn accept_bounded(
+        &mut self,
+        head_timeout: std::time::Duration,
+        limit: usize,
+    ) -> Result<Option<H3ServerRequest>, H3Error> {
         loop {
-            let Some(incoming) = self.connection.next_incoming().await? else {
-                return Ok(None);
-            };
-            let mut stream = H3Stream::new_with_prefix(
-                self.connection.shared().clone(),
-                incoming.id,
-                incoming.send,
-                incoming.recv,
-                incoming.prefix,
-            );
-            let resolved = tokio::time::timeout(head_timeout, stream.read_request_head()).await;
-            match resolved {
-                Ok(Ok(request)) => {
-                    if request
-                        .extensions()
-                        .get::<crate::proto::ExtendedConnectProtocol>()
-                        .is_some()
-                        && !self.connection.shared().local_extended_connect_enabled()
-                    {
-                        self.connection.shared().set_error(
-                            crate::proto::code::error_code::H3_MESSAGE_ERROR,
-                            "extended CONNECT was not negotiated",
-                        );
-                        stream.cancel_body();
-                        return Err(H3Error::H3(
-                            "extended CONNECT was not negotiated".to_string(),
-                        ));
-                    }
-                    return Ok(Some(H3ServerRequest {
-                        request,
-                        stream: H3ServerStream { stream },
-                    }));
+            tokio::select! {
+                biased;
+                Some(done) = self.pending.join_next(), if !self.pending.is_empty() => {
+                    let Some(request) = done.map_err(|e| H3Error::H3(e.to_string()))?? else { continue };
+                    self.first_excluded = self.first_excluded.max(request.stream.id() + 4);
+                    return Ok(Some(request));
                 }
-                Ok(Err(error))
-                    if matches!(
-                        error,
-                        H3Error::Connection { .. } | H3Error::Qpack(_) | H3Error::Frame(_)
-                    ) =>
+                incoming = self.connection.next_incoming(), if self.pending.len() < limit.max(1) => {
+                    let Some(incoming) = incoming? else { return Ok(None) };
+                    let stream = H3Stream::new_with_prefix(
+                        self.connection.shared().clone(),
+                        incoming.id,
+                        incoming.send,
+                        incoming.recv,
+                        incoming.prefix,
+                    );
+                    let deadline = tokio::time::Instant::now() + head_timeout;
+                    self.pending.spawn(Self::read_head(stream, deadline));
+                }
+            }
+        }
+    }
+
+    async fn read_head(
+        mut stream: H3Stream,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<H3ServerRequest>, H3Error> {
+        let resolved = tokio::time::timeout_at(deadline, stream.read_request_head()).await;
+        match resolved {
+            Ok(Ok(request)) => {
+                if request
+                    .extensions()
+                    .get::<crate::proto::ExtendedConnectProtocol>()
+                    .is_some()
+                    && !stream.shared().local_extended_connect_enabled()
                 {
-                    return Err(error);
-                }
-                // A malformed or over-large request head is a stream error: reset
-                // the stream and keep the QUIC connection available to its other
-                // streams.
-                Ok(Err(_)) => {
+                    stream.shared().set_error(
+                        crate::proto::code::error_code::H3_MESSAGE_ERROR,
+                        "extended CONNECT was not negotiated",
+                    );
                     stream.cancel_body();
-                    continue;
+                    return Err(H3Error::H3(
+                        "extended CONNECT was not negotiated".to_string(),
+                    ));
                 }
-                Err(_) => {
-                    stream.cancel_body();
-                    return Err(H3Error::Timeout("request head"));
-                }
+
+                Ok(Some(H3ServerRequest {
+                    request,
+                    stream: H3ServerStream { stream },
+                }))
+            }
+            // A reset while reading one request does not end the connection.
+            Ok(Err(H3Error::Frame(crate::proto::frame::FrameError::Io(_)))) => Ok(None),
+            Ok(Err(error))
+                if matches!(
+                    error,
+                    H3Error::Connection { .. } | H3Error::Qpack(_) | H3Error::Frame(_)
+                ) =>
+            {
+                Err(error)
+            }
+            // A malformed or over-large request head is a stream error: reset
+            // the stream and keep the QUIC connection available to its other
+            // streams.
+            Ok(Err(_)) => {
+                stream.cancel_body();
+                Ok(None)
+            }
+            Err(_) => {
+                stream.cancel_body();
+                Err(H3Error::Timeout("request head"))
             }
         }
     }
@@ -155,8 +189,8 @@ impl H3ServerConnection {
 
     /// Send a GOAWAY. The caller waits for in-flight requests to finish.
     pub async fn shutdown(&mut self) -> Result<(), H3Error> {
-        self.connection.send_goaway(0);
-        Ok(())
+        self.pending.shutdown().await;
+        self.connection.send_goaway(self.first_excluded).await
     }
 }
 
@@ -189,6 +223,11 @@ impl std::fmt::Debug for H3ServerStream {
 }
 
 impl H3ServerStream {
+    /// Refuse an unprocessed request before application dispatch.
+    pub fn reject(mut self) {
+        self.stream.reject();
+    }
+
     /// The wire stream id, for trace correlation.
     pub fn id(&self) -> u64 {
         self.stream.id()
@@ -227,6 +266,11 @@ impl H3ServerStream {
     /// Read the next request-body chunk, or `None` at end of stream.
     pub async fn recv_data(&mut self) -> Result<Option<Bytes>, H3Error> {
         self.stream.next_chunk(64 * 1024).await
+    }
+
+    /// Take decoded trailing fields once the body ends.
+    pub fn take_trailers(&mut self) -> Option<http::HeaderMap> {
+        self.stream.take_trailers()
     }
 
     /// Read request trailers after the body.

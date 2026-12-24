@@ -85,13 +85,12 @@ capability of anything long-running.
 
 ### Use as a dependency
 
-The dependency examples below require the `v0.2.0` release tag. Until it is published,
-use the last published tag `v0.1.4` with its matching documentation.
+Pin both dependencies to the same release tag.
 
 ```toml
 [dependencies]
-netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.0" }
-netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.2.0" }
+netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
+netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
 ```
 
 Pin a `tag` (or a `rev` for the strictest reproducibility) and upgrade
@@ -169,7 +168,7 @@ stages as if they had not happened.
 
 ## Status
 
-**`0.2.0` (Stable tier GA line)**. Every workspace crate is lockstep-versioned at `0.2.0`; HTTP/3, owned TLS (`netune-tls`), and `netune-probe` are Preview; WebTransport is Experimental (see [Stability and Production Boundaries](docs/reference/stability.md)).
+**`0.2.1` (Stable tier GA line)**. Every workspace crate is lockstep-versioned at `0.2.1`; HTTP/3, owned TLS (`netune-tls`), and `netune-probe` are Preview; WebTransport is Experimental (see [Stability and Production Boundaries](docs/reference/stability.md)).
 
 MSRV: 1.95.0. Tier-1 OS: Linux. License: MIT.
 

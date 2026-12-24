@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Changed
+
+- Updated workspace dependency pins and installation examples for `v0.2.1`.
+  The runtime and public API are unchanged from `0.2.0`. Users upgrading
+  from `0.1.x` should read the [migration guide](docs/reference/migration-0.2.0.md).
+
 ## [0.2.0] - 2026-12-24
 
 See [Migrating to 0.2.0](docs/reference/migration-0.2.0.md) for the HTTP/2

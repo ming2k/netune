@@ -353,8 +353,8 @@ impl H3ResponseStream {
         self.stream.id()
     }
 
-    /// The underlying owned QUIC connection.
-    pub fn quic_connection(&self) -> &netune_quic::owned::Connection {
+    /// The underlying QUIC connection.
+    pub fn quic_connection(&self) -> &netune_quic::Connection {
         &self.stream.shared().connection
     }
 
@@ -427,13 +427,14 @@ impl H3ResponseStream {
     }
 
     /// Read response trailers after the body has ended, if any.
+    ///
+    /// Drains any remaining unread body chunks under `max_body_bytes` and
+    /// `body_chunk_timeout`, releasing the stream permit on completion.
     pub async fn trailers(&mut self) -> Result<Option<http::HeaderMap>, H3Error> {
-        deadline(
-            "response trailers",
-            self.config.body_chunk_timeout,
-            self.stream.read_trailers(),
-        )
-        .await
+        while !self.finished {
+            let _ = self.next_chunk().await?;
+        }
+        Ok(self.stream.take_trailers())
     }
 
     /// Drain the response body, bounded by `max_body_bytes`.
@@ -452,7 +453,9 @@ impl H3ResponseStream {
         }
         let recorder = self.recorder.as_ref()?;
         let context = self.context.as_ref()?;
-        let snapshot = recorder.snapshot(Fidelity::l0());
+        // Use `peek_snapshot` so inspecting one exchange on a shared multiplexed
+        // connection does not finalize live connection-level trace sinks early.
+        let snapshot = recorder.peek_snapshot(Fidelity::l0());
         Some(
             RequestTrace::new(
                 snapshot.meta,
@@ -509,7 +512,7 @@ impl std::fmt::Debug for H3Session {
 impl H3Session {
     /// Start an HTTP/3 session over an established QUIC connection.
     pub async fn new_with_settings(
-        connection: &netune_quic::owned::Connection,
+        connection: &netune_quic::Connection,
         settings: H3SettingsProfile,
     ) -> Result<Self, H3Error> {
         settings
@@ -582,12 +585,9 @@ impl H3Session {
             .map(|quic| quic.endpoint().local_addr().port())
     }
 
-    /// The underlying owned QUIC connection, when this session owns one.
-    pub fn quic_connection(&self) -> Option<&netune_quic::owned::Connection> {
-        self.inner
-            .quic
-            .as_ref()
-            .map(netune_quic::QuicConnection::connection)
+    /// The underlying QUIC connection backing this HTTP/3 session.
+    pub fn quic_connection(&self) -> Option<&netune_quic::Connection> {
+        Some(&self.inner.connection.shared().connection)
     }
 
     /// The HTTP/3 SETTINGS profile in force for this connection.
@@ -725,7 +725,7 @@ impl std::fmt::Debug for H3Client {
 impl H3Client {
     /// Creates a new HTTP/3 client session over an established QUIC connection.
     pub async fn new(
-        connection: &netune_quic::owned::Connection,
+        connection: &netune_quic::Connection,
         recorder: Option<TraceCollector>,
     ) -> Result<Self, H3Error> {
         Self::new_with_config(connection, recorder, H3ClientConfig::default()).await
@@ -733,7 +733,7 @@ impl H3Client {
 
     /// Creates a session with explicit bounds and the default SETTINGS.
     pub async fn new_with_config(
-        connection: &netune_quic::owned::Connection,
+        connection: &netune_quic::Connection,
         recorder: Option<TraceCollector>,
         config: H3ClientConfig,
     ) -> Result<Self, H3Error> {
@@ -748,7 +748,7 @@ impl H3Client {
 
     /// Creates a session with an explicit SETTINGS profile and default bounds.
     pub async fn new_with_settings(
-        connection: &netune_quic::owned::Connection,
+        connection: &netune_quic::Connection,
         recorder: Option<TraceCollector>,
         settings: H3SettingsProfile,
     ) -> Result<Self, H3Error> {
@@ -763,7 +763,7 @@ impl H3Client {
 
     /// Creates a session with explicit SETTINGS and bounds.
     pub async fn new_with_settings_and_config(
-        connection: &netune_quic::owned::Connection,
+        connection: &netune_quic::Connection,
         recorder: Option<TraceCollector>,
         settings: H3SettingsProfile,
         config: H3ClientConfig,
@@ -1005,7 +1005,7 @@ impl H3Client {
     }
 
     /// The underlying QUIC connection, when this client owns one.
-    pub fn quic_connection(&self) -> Option<&netune_quic::owned::Connection> {
+    pub fn quic_connection(&self) -> Option<&netune_quic::Connection> {
         self.session.quic_connection()
     }
 
@@ -1021,7 +1021,7 @@ impl H3Client {
     pub fn early_data_accepted(&self) -> bool {
         self.session
             .quic_connection()
-            .is_some_and(netune_quic::owned::Connection::early_data_accepted)
+            .is_some_and(netune_quic::Connection::early_data_accepted)
     }
 
     /// Open an RFC 9220 extended CONNECT and return a full-duplex session.
@@ -1205,15 +1205,30 @@ async fn await_response(
     exchange: u32,
     permit: Arc<H3StreamPermit>,
 ) -> Result<H3ResponseStream, H3Error> {
+    const MAX_INTERIM_RESPONSES: usize = 16;
+    let head_deadline = tokio::time::Instant::now() + config.response_head_timeout;
+    let mut interim_count = 0usize;
     loop {
-        let response = deadline(
-            "response head",
-            config.response_head_timeout,
-            stream.read_response_head(),
-        )
-        .await?;
+        let response =
+            match tokio::time::timeout_at(head_deadline, stream.read_response_head()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(H3Error::Timeout("response head")),
+            };
 
+        if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+            // RFC 9114 §4.2: 101 Switching Protocols is forbidden in HTTP/3.
+            return Err(H3Error::H3(
+                "101 Switching Protocols is forbidden in HTTP/3".to_string(),
+            ));
+        }
         if response.status().is_informational() {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(H3Error::H3(
+                    "too many 1xx informational response heads".to_string(),
+                ));
+            }
             continue;
         }
 

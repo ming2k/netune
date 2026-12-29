@@ -11,28 +11,28 @@
 //! handler dispatch, body bounds, response translation and trace hand-over.
 
 use std::future::Future;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header;
 use netune_http1::HttpError;
-use netune_http3::{H3ServerConnection, H3ServerStream, H3SettingsProfile};
-use netune_quic::owned::{AcceptError, ServerOptions};
+use netune_http3::{H3Error, H3ServerConnection, H3ServerStream, H3SettingsProfile};
+use netune_quic::{AcceptError, ServerOptions};
 use netune_trace::{DiagnosticCode, DiagnosticPhase, EventKind, TraceCollector};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::body::BodySource;
-use crate::config::{ListenerEvent, ServerConfig, emit_listener};
-use crate::handler::{Handler, Response, ResponseBody};
+use crate::config::{ListenerEvent, ProtocolVia, ServerConfig, emit_listener};
+use crate::handler::{Handler, Response, ResponseBody, ResponseChunk};
 use crate::multiplexed::{StreamRequest, response_headers};
 use crate::panic::CatchPanic;
 use crate::service::{BindError, ServedProtocol};
 
 /// A bound HTTP/3 ingress listener.
 pub struct H3Server {
-    endpoint: netune_quic::owned::Endpoint,
+    endpoint: netune_quic::Endpoint,
     config: ServerConfig,
     settings: H3SettingsProfile,
     handler: Arc<dyn Handler>,
@@ -67,18 +67,16 @@ impl H3Server {
     ) -> Result<Self, BindError> {
         config.validate()?;
         settings.validate().map_err(BindError::Invalid)?;
-        let address = address
-            .as_ref()
-            .to_socket_addrs()
+        let address = tokio::net::lookup_host(address.as_ref())
+            .await
             .map_err(BindError::Bind)?
             .next()
             .ok_or(BindError::Invalid("HTTP/3 address did not resolve"))?;
 
         let server_config = Self::server_config(tls);
-        let endpoint =
-            netune_quic::owned::Endpoint::server(address.to_string().as_str(), server_config)
-                .await
-                .map_err(|error| BindError::Transport(error.to_string()))?;
+        let endpoint = netune_quic::Endpoint::server(address.to_string().as_str(), server_config)
+            .await
+            .map_err(|error| BindError::Transport(error.to_string()))?;
         Self::from_endpoint(endpoint, config, settings, handler)
     }
 
@@ -118,17 +116,14 @@ impl H3Server {
         config.validate()?;
         settings.validate().map_err(BindError::Invalid)?;
         let server_config = Self::server_config(tls);
-        let endpoint = netune_quic::owned::Endpoint::server_with_socket_and_options(
-            socket,
-            server_config,
-            options,
-        )
-        .await
-        .map_err(|error| BindError::Transport(error.to_string()))?;
+        let endpoint =
+            netune_quic::Endpoint::server_with_socket_and_options(socket, server_config, options)
+                .await
+                .map_err(|error| BindError::Transport(error.to_string()))?;
         Self::from_endpoint(endpoint, config, settings, handler)
     }
 
-    fn server_config(tls: Arc<rustls::ServerConfig>) -> netune_quic::owned::ServerConfigOwned {
+    fn server_config(tls: Arc<rustls::ServerConfig>) -> netune_quic::ServerConfig {
         let mut tls = (*tls).clone();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let transport = netune_quic::wire::transport_parameters::TransportParameters {
@@ -144,7 +139,7 @@ impl H3Server {
             reset_stream_at: true,
             ..Default::default()
         };
-        netune_quic::owned::ServerConfigOwned {
+        netune_quic::ServerConfig {
             tls: Arc::new(tls),
             transport,
             retry: true,
@@ -154,7 +149,7 @@ impl H3Server {
     }
 
     fn from_endpoint(
-        endpoint: netune_quic::owned::Endpoint,
+        endpoint: netune_quic::Endpoint,
         config: ServerConfig,
         settings: H3SettingsProfile,
         handler: Arc<dyn Handler>,
@@ -260,7 +255,7 @@ impl H3Server {
 }
 
 async fn serve_connection(
-    connection: netune_quic::owned::Connection,
+    connection: netune_quic::Connection,
     local: SocketAddr,
     config: Arc<crate::listener::Listener>,
     settings: Arc<H3SettingsProfile>,
@@ -268,7 +263,8 @@ async fn serve_connection(
     mut drain: watch::Receiver<bool>,
 ) {
     let peer = connection.remote_address();
-    let report = crate::lifecycle::Report::new(config.clone(), peer, local, ServedProtocol::Http3);
+    let mut report =
+        crate::lifecycle::Report::new(config.clone(), peer, local, ServedProtocol::Http3);
     let recorder = report.connection.clone();
     let handshake = tokio::select! { biased;
         () = crate::listener::wait_for_drain(drain.clone()) => return,
@@ -310,8 +306,10 @@ async fn serve_connection(
             return;
         }
     };
+    report.selected(ServedProtocol::Http3, ProtocolVia::Quic);
 
     let mut exchanges = 0u32;
+    let mut event_seq = 0u32;
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -326,23 +324,24 @@ async fn serve_connection(
             accepted = h3.accept_bounded(config.head_timeout, config.max_pending_h3_heads) => {
                 match accepted {
                     Ok(Some(request)) => {
-                        let exchange = exchanges + 1;
+                        event_seq = event_seq.saturating_add(1);
+                        let event_stream = event_seq;
                         let (request, stream) = request.into_parts();
-                        if !recorder.try_admit(exchange, Some(stream.id()), request.headers()) {
-                            recorder.reject(0);
+                        if !recorder.try_admit(event_stream, Some(stream.id()), request.headers()) {
+                            recorder.reject(event_stream);
                             stream.reject();
                             continue;
                         }
-                        exchanges = exchange;
+                        exchanges = exchanges.saturating_add(1);
                         let received_at = tokio::time::Instant::now();
-                        let last = exchanges == config.max_requests_per_connection;
+                        let last = exchanges >= config.max_requests_per_connection;
                         let handler = Arc::clone(&handler);
                         let config = Arc::clone(&config);
                         let recorder = recorder.clone();
                         requests.spawn(async move {
-                            if serve_request((request, stream), exchange, config, handler, recorder.clone(), received_at).catch_panic().await.is_err() {
-                                recorder.finish(exchange, crate::ExchangeOutcome::Failed);
-                                crate::diagnostic::record_error_stream(&recorder, exchange, DiagnosticCode::SERVER_IO, DiagnosticPhase::Http3, "request task panicked");
+                            if serve_request((request, stream), event_stream, config, handler, recorder.clone(), received_at).catch_panic().await.is_err() {
+                                recorder.finish(event_stream, crate::ExchangeOutcome::Failed);
+                                crate::diagnostic::record_error_stream(&recorder, event_stream, DiagnosticCode::SERVER_IO, DiagnosticPhase::Http3, "request task panicked");
                             }
                         });
                         if last {
@@ -437,7 +436,7 @@ async fn serve_request(
     recorder.mark_stream(
         stream_id,
         EventKind::RequestHeadComplete,
-        path.len() as u32,
+        u32::try_from(path.len()).unwrap_or(u32::MAX),
         0,
     );
 
@@ -485,10 +484,23 @@ impl BodySource for H3BodySource<'_> {
     }
     fn next_chunk(&mut self) -> crate::body::ChunkFuture<'_> {
         Box::pin(async move {
-            self.stream
-                .recv_data()
-                .await
-                .map_err(|_| HttpError::Incomplete("HTTP/3 request body failed"))
+            self.stream.recv_data().await.map_err(|error| match error {
+                H3Error::Timeout(_) => HttpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    error.to_string(),
+                )),
+                H3Error::BodyTooLarge { .. } => HttpError::LimitExceeded("max_body_bytes"),
+                H3Error::Frame(_)
+                | H3Error::Header(_)
+                | H3Error::Qpack(_)
+                | H3Error::Capsule(_)
+                | H3Error::Http(_)
+                | H3Error::H3(_) => HttpError::Protocol("malformed HTTP/3 request body"),
+                H3Error::Quic(_)
+                | H3Error::Connection { .. }
+                | H3Error::GoAway { .. }
+                | H3Error::Profile(_) => HttpError::Incomplete("HTTP/3 request body failed"),
+            })
         })
     }
 }
@@ -530,22 +542,37 @@ async fn write_response(
                 recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
             }
         }
-        ResponseBody::Stream(mut stream_body) => {
-            while let Some(chunk) =
-                crate::handler::next_response_chunk(&mut *stream_body, config.write_timeout)
-                    .await
-                    .map_err(|error| {
-                        netune_http3::H3Error::H3(format!("response body stream failed: {error}"))
-                    })?
+        ResponseBody::Stream(mut stream_body) => loop {
+            match crate::handler::next_response_chunk(&mut *stream_body, config.write_timeout).await
             {
-                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                written = written.saturating_add(len);
-                tokio::time::timeout(config.write_timeout, stream.send_data(chunk))
-                    .await
-                    .map_err(|_| netune_http3::H3Error::Timeout("response write"))??;
-                recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
+                ResponseChunk::Data(chunk) => {
+                    let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                    written = written.saturating_add(len);
+                    tokio::time::timeout(config.write_timeout, stream.send_data(chunk))
+                        .await
+                        .map_err(|_| netune_http3::H3Error::Timeout("response write"))??;
+                    recorder.mark_stream(stream_id, EventKind::ResponseChunkSent, len, 0);
+                }
+                ResponseChunk::End => break,
+                ResponseChunk::Error(error) => {
+                    return Err(netune_http3::H3Error::H3(format!(
+                        "response body stream failed: {error}"
+                    )));
+                }
+                ResponseChunk::Panic(message) => {
+                    crate::diagnostic::record_error_stream(
+                        recorder,
+                        stream_id,
+                        DiagnosticCode::SERVER_HANDLER_PANIC,
+                        DiagnosticPhase::Server,
+                        message,
+                    );
+                    return Err(netune_http3::H3Error::H3(
+                        "response body stream panicked".to_owned(),
+                    ));
+                }
             }
-        }
+        },
     }
 
     tokio::time::timeout(config.write_timeout, stream.finish())

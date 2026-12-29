@@ -5,8 +5,8 @@
 //! changes with every release of the browser being imitated and of the TLS
 //! engine doing the imitating. This module's purpose is therefore not "we
 //! have the right fingerprint" but "we can *see* our fingerprint at all" —
-//! the prerequisite for any impersonation work, since a stock rustls
-//! ClientHello cannot currently be shaped to a target profile.
+//! the prerequisite for verifying wire fingerprints independently of the TLS
+//! engine (whether stock rustls or the owned `netune-tls` engine).
 //!
 //! Everything here is pure: bytes in, structured view out, fingerprints as
 //! strings. No socket, no clock — consistent with `netune-trace`'s no-I/O
@@ -71,9 +71,8 @@ impl ClientHello {
         // Handshake header: type (1) + 24-bit length (3).
         let rest = bytes.strip_prefix(&[0x01u8])?;
         let (length_bytes, body) = take::<3>(rest)?;
-        if body.len() < read_u24(length_bytes) {
-            return None;
-        }
+        let msg_len = read_u24(length_bytes);
+        let body = body.get(..msg_len)?;
 
         // Body: legacy_version (2) + random (32) + session_id (1-byte
         // length) + cipher suites (2-byte length) + compression methods
@@ -234,15 +233,20 @@ pub fn ja4(hello: &ClientHello) -> Ja4 {
         a,
         "t{version_text}{}{:02}{:02}{}",
         if hello.has_sni { 'd' } else { 'i' },
-        ciphers.len(),
-        extensions.len(),
+        ciphers.len().min(99),
+        extensions.len().min(99),
         alpn_abbr.as_deref().unwrap_or("00")
     );
 
     // Cipher hash: 4-hex codes, lower case, comma-delimited, sorted.
-    let mut sorted_ciphers: Vec<String> = ciphers.iter().map(|c| format!("{c:04x}")).collect();
-    sorted_ciphers.sort();
-    let cipher_hash = sha256_hex_12(sorted_ciphers.join(",").as_bytes());
+    // An empty cipher list hashes to zeroes rather than to the digest of nothing.
+    let cipher_hash = if ciphers.is_empty() {
+        "000000000000".to_string()
+    } else {
+        let mut sorted_ciphers: Vec<String> = ciphers.iter().map(|c| format!("{c:04x}")).collect();
+        sorted_ciphers.sort();
+        sha256_hex_12(sorted_ciphers.join(",").as_bytes())
+    };
 
     // Extension hash: extensions sorted (SNI and ALPN removed), underscore,
     // signature algorithms in wire order.
@@ -275,8 +279,8 @@ pub fn ja4(hello: &ClientHello) -> Ja4 {
         fingerprint: format!("{a}_{cipher_hash}_{extension_hash}"),
         tls_version: version,
         has_sni: hello.has_sni,
-        cipher_count: ciphers.len() as u16,
-        extension_count: extensions.len() as u16,
+        cipher_count: u16::try_from(ciphers.len()).unwrap_or(u16::MAX),
+        extension_count: u16::try_from(extensions.len()).unwrap_or(u16::MAX),
         alpn_abbr,
     }
 }

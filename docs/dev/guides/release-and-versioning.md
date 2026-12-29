@@ -59,7 +59,7 @@ initial `0.0.z` resolver semantics. Consumers should pin the exact git tag or co
 Consumers depend on a tag:
 
 ```toml
-netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
+netune = { git = "https://github.com/ming2k/netune", tag = "v0.3.0" }
 ```
 
 - `tag` is the readable form, `rev = "<sha>"` the most reproducible. Never recommend `branch`.
@@ -147,5 +147,5 @@ readme.workspace = true
 
 ## Links
 
-- [ADR-0003](../adr/0003-workspace-decomposition-privilege-boundaries.md) — multi-crate decomposition and the requirement for workspace-wide version synchronization.
+- [ADR-0003](../../adr/0003-workspace-decomposition-privilege-boundaries.md) — multi-crate decomposition and the requirement for workspace-wide version synchronization.
 - [Contributor Environment & Test Setup](setup.md)

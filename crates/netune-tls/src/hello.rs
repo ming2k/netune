@@ -86,6 +86,33 @@ pub enum HelloError {
         /// The offending body length.
         len: usize,
     },
+    /// A length-prefixed wire vector exceeds its 8- or 16-bit length field.
+    #[error("wire vector of {len} bytes exceeds the {max}-byte length prefix limit")]
+    VectorTooLarge {
+        /// The offending vector length.
+        len: usize,
+        /// The maximum representable length.
+        max: usize,
+    },
+    /// The serialized ClientHello exceeds a single TLS plaintext record limit.
+    #[error("ClientHello record payload of {len} bytes exceeds the {max}-byte record limit")]
+    RecordTooLarge {
+        /// The offending payload length.
+        len: usize,
+        /// The maximum single-record plaintext length.
+        max: usize,
+    },
+    /// A blueprint configured more GREASE extension slots than the 16 distinct
+    /// RFC 8701 codepoints.
+    #[error(
+        "blueprint configures {count} GREASE extension slots, exceeding the {max}-value RFC 8701 space"
+    )]
+    TooManyGreaseSlots {
+        /// The offending slot count.
+        count: usize,
+        /// The RFC 8701 space size (16).
+        max: usize,
+    },
 }
 
 /// One `pre_shared_key` identity entry (RFC 8446 §4.2.11).
@@ -272,11 +299,11 @@ impl Extension {
                 // server_name_list: one entry, type 0x00 (host_name).
                 let mut entry = Vec::with_capacity(name.len() + 3);
                 entry.push(0x00);
-                put_u16_length_vector(&mut entry, name.as_bytes());
-                put_u16_length_vector(&mut body, &entry);
+                put_u16_length_vector(&mut entry, name.as_bytes())?;
+                put_u16_length_vector(&mut body, &entry)?;
             }
             ExtensionBody::EcPointFormats { formats } => {
-                put_u8_length_vector(&mut body, formats);
+                put_u8_length_vector(&mut body, formats)?;
             }
             ExtensionBody::RenegotiationInfo => {
                 // The empty renegotiation offer: the one-byte form every
@@ -293,13 +320,13 @@ impl Extension {
                 body.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
             }
             ExtensionBody::SupportedGroups { groups } => {
-                put_word_list(&mut body, groups);
+                put_word_list(&mut body, groups)?;
             }
             ExtensionBody::SignatureAlgorithms { schemes } => {
-                put_word_list(&mut body, schemes);
+                put_word_list(&mut body, schemes)?;
             }
             ExtensionBody::SignatureAlgorithmsCert { schemes } => {
-                put_word_list(&mut body, schemes);
+                put_word_list(&mut body, schemes)?;
             }
             ExtensionBody::Alpn { protocols } => {
                 if protocols.iter().any(|protocol| protocol.is_empty()) {
@@ -307,16 +334,16 @@ impl Extension {
                 }
                 let mut list = Vec::new();
                 for protocol in protocols {
-                    put_u8_length_vector(&mut list, protocol);
+                    put_u8_length_vector(&mut list, protocol)?;
                 }
-                put_u16_length_vector(&mut body, &list);
+                put_u16_length_vector(&mut body, &list)?;
             }
             ExtensionBody::SupportedVersions { versions } => {
-                let mut list = Vec::with_capacity(versions.len() * 2);
+                let mut list = Vec::with_capacity(versions.len().saturating_mul(2));
                 for &version in versions {
                     put_u16(&mut list, version);
                 }
-                put_u8_length_vector(&mut body, &list);
+                put_u8_length_vector(&mut body, &list)?;
             }
             ExtensionBody::KeyShare { shares } => {
                 for share in shares {
@@ -327,22 +354,25 @@ impl Extension {
                 let mut list = Vec::new();
                 for entry in shares {
                     put_u16(&mut list, entry.group);
-                    put_u16_length_vector(&mut list, &entry.share);
+                    put_u16_length_vector(&mut list, &entry.share)?;
                 }
-                put_u16_length_vector(&mut body, &list);
+                put_u16_length_vector(&mut body, &list)?;
             }
             ExtensionBody::Grease { body: raw, .. } => {
                 body.extend_from_slice(raw);
             }
             ExtensionBody::Padding { len } => {
+                if *len > usize::from(u16::MAX) {
+                    return Err(HelloError::ExtensionTooLarge { kind, len: *len });
+                }
                 body.resize(*len, 0x00);
             }
             ExtensionBody::CompressCertificate { algorithms } => {
-                let mut list = Vec::with_capacity(algorithms.len() * 2);
+                let mut list = Vec::with_capacity(algorithms.len().saturating_mul(2));
                 for &alg in algorithms {
                     put_u16(&mut list, alg);
                 }
-                put_u8_length_vector(&mut body, &list);
+                put_u8_length_vector(&mut body, &list)?;
             }
             ExtensionBody::RecordSizeLimit { limit } => {
                 put_u16(&mut body, *limit);
@@ -351,7 +381,7 @@ impl Extension {
                 body.extend_from_slice(ticket);
             }
             ExtensionBody::PskKeyExchangeModes { modes } => {
-                put_u8_length_vector(&mut body, modes);
+                put_u8_length_vector(&mut body, modes)?;
             }
             ExtensionBody::PostHandshakeAuth => {}
             ExtensionBody::Alps { protocols } => {
@@ -360,9 +390,9 @@ impl Extension {
                 }
                 let mut list = Vec::new();
                 for protocol in protocols {
-                    put_u8_length_vector(&mut list, protocol);
+                    put_u8_length_vector(&mut list, protocol)?;
                 }
-                put_u16_length_vector(&mut body, &list);
+                put_u16_length_vector(&mut body, &list)?;
             }
             ExtensionBody::PreSharedKey {
                 identities,
@@ -370,15 +400,15 @@ impl Extension {
             } => {
                 let mut id_list = Vec::new();
                 for id in identities {
-                    put_u16_length_vector(&mut id_list, &id.identity);
+                    put_u16_length_vector(&mut id_list, &id.identity)?;
                     id_list.extend_from_slice(&id.obfuscated_ticket_age.to_be_bytes());
                 }
-                put_u16_length_vector(&mut body, &id_list);
+                put_u16_length_vector(&mut body, &id_list)?;
                 let mut binder_list = Vec::new();
                 for binder in binders {
-                    put_u8_length_vector(&mut binder_list, binder);
+                    put_u8_length_vector(&mut binder_list, binder)?;
                 }
-                put_u16_length_vector(&mut body, &binder_list);
+                put_u16_length_vector(&mut body, &binder_list)?;
             }
             ExtensionBody::Raw { body: raw, .. } => {
                 body.extend_from_slice(raw);
@@ -391,7 +421,7 @@ impl Extension {
             });
         }
         put_u16(out, kind);
-        put_u16_length_vector(out, &body);
+        put_u16_length_vector(out, &body)?;
         Ok(())
     }
 }
@@ -439,15 +469,15 @@ impl ClientHello {
             Vec::with_capacity(64 + self.session_id.len() + self.cipher_suites.len() * 2);
         put_u16(&mut body, self.legacy_version);
         body.extend_from_slice(&self.random);
-        put_u8_length_vector(&mut body, &self.session_id);
+        put_u8_length_vector(&mut body, &self.session_id)?;
 
         let mut ciphers = Vec::with_capacity(self.cipher_suites.len() * 2);
         for &suite in &self.cipher_suites {
             put_u16(&mut ciphers, suite);
         }
-        put_u16_length_vector(&mut body, &ciphers);
+        put_u16_length_vector(&mut body, &ciphers)?;
 
-        put_u8_length_vector(&mut body, &self.compression_methods);
+        put_u8_length_vector(&mut body, &self.compression_methods)?;
 
         let mut extensions = Vec::new();
         for extension in &self.extensions {
@@ -458,7 +488,7 @@ impl ClientHello {
                 len: extensions.len(),
             });
         }
-        put_u16_length_vector(&mut body, &extensions);
+        put_u16_length_vector(&mut body, &extensions)?;
 
         if body.len() > 0x00ff_ffff {
             return Err(HelloError::HelloTooLarge { len: body.len() });
@@ -466,7 +496,7 @@ impl ClientHello {
 
         let mut message = Vec::with_capacity(4 + body.len());
         message.push(0x01); // handshake type: client_hello
-        put_u24(&mut message, body.len() as u32);
+        put_u24(&mut message, body.len())?;
         message.extend_from_slice(&body);
         Ok(message)
     }
@@ -476,9 +506,16 @@ impl ClientHello {
     /// 16-bit length, handshake message — through the shared record layer.
     ///
     /// # Errors
-    /// Same as [`ClientHello::serialize`].
+    /// Same as [`ClientHello::serialize`], plus [`HelloError::RecordTooLarge`]
+    /// if the encoded handshake message exceeds [`MAX_PLAINTEXT_LEN`](crate::record::MAX_PLAINTEXT_LEN).
     pub fn serialize_record(&self) -> Result<Vec<u8>, HelloError> {
         let message = self.serialize()?;
+        if message.len() > crate::record::MAX_PLAINTEXT_LEN {
+            return Err(HelloError::RecordTooLarge {
+                len: message.len(),
+                max: crate::record::MAX_PLAINTEXT_LEN,
+            });
+        }
         Ok(crate::record::unprotected_record(
             crate::record::CONTENT_HANDSHAKE,
             crate::record::LEGACY_VERSION_TLS12,
@@ -581,11 +618,12 @@ impl ClientHello {
             .map_err(|_| HelloError::HelloTooLarge {
                 len: serialized.len(),
             })?;
-        let finished_key = binder_key
-            .finished_key()
-            .map_err(|_| HelloError::HelloTooLarge {
-                len: serialized.len(),
-            })?;
+        let finished_key =
+            crate::zeroize::ZeroizingVec::new(binder_key.finished_key().map_err(|_| {
+                HelloError::HelloTooLarge {
+                    len: serialized.len(),
+                }
+            })?);
         let hmac_key = aws_lc_rs::hmac::Key::new(hash.hmac_algorithm(), &finished_key);
         let binder = aws_lc_rs::hmac::sign(&hmac_key, &transcript)
             .as_ref()
@@ -1441,6 +1479,12 @@ impl ClientHelloBlueprint {
                     }
                 }
                 ExtensionSlot::Grease { slot, body } => {
+                    if used_grease_ext_kinds.len() >= crate::wire::GREASE_VALUES.len() {
+                        return Err(HelloError::TooManyGreaseSlots {
+                            count: used_grease_ext_kinds.len() + 1,
+                            max: crate::wire::GREASE_VALUES.len(),
+                        });
+                    }
                     let seed_byte = params.grease_seed[4 + ((slot as usize) & 3)];
                     let mut idx = seed_byte & 0x0f;
                     let mut kind = grease_at(idx);

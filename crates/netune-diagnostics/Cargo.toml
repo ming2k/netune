@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Native diagnostic sinks and review bundles for netune traces"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
 readme.workspace = true
 keywords = ["observability", "diagnostics", "trace", "debugging"]
@@ -18,7 +18,7 @@ name = "netune-diagnose"
 path = "src/bin/netune-diagnose.rs"
 
 [dependencies]
-netune-trace = { path = "../netune-trace", version = "0.2.1" }
+netune-trace = { path = "../netune-trace", version = "0.3.0", features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

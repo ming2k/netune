@@ -99,7 +99,11 @@ pub fn decode_string<B: Buf>(
     }
     let payload = buf.copy_to_bytes(len);
     if huffman_encoded {
-        huffman::decode(&payload)
+        let decoded = huffman::decode(&payload)?;
+        if decoded.len() > max_len {
+            return Err(QpackError::HeaderTooLarge { limit: max_len });
+        }
+        Ok(decoded)
     } else {
         Ok(payload.to_vec())
     }

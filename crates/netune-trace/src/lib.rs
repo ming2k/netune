@@ -67,8 +67,6 @@ mod diagnose;
 mod diagnostic;
 mod diff;
 mod event;
-#[cfg(feature = "ja4")]
-mod forge;
 mod log;
 mod record;
 mod tap;
@@ -90,8 +88,6 @@ pub use diagnostic::{
 };
 pub use diff::{Divergence, EventView, TraceDiff, diff};
 pub use event::{Alpn, Event, EventKind, FrameClass, TimeSource};
-#[cfg(feature = "ja4")]
-pub use forge::{ClientHelloForge, RawExtension};
 pub use log::{EncodedEvent, EventLog, MAX_DELTA_NS};
 pub use record::{Flow, TraceCollector, TraceSink, TraceSummary};
 pub use tap::{Counters, NoTap, Ring, SocketTap, Tap, TapArtifact, TapLog};

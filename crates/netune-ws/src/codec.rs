@@ -83,7 +83,7 @@ impl FrameDecoder {
         }
 
         // Determine header size and payload length
-        let (payload_len, header_len) = match len_code {
+        let (payload_len, header_len): (usize, usize) = match len_code {
             126 => {
                 if buf.len() < 4 {
                     return Ok(None);
@@ -99,6 +99,12 @@ impl FrameDecoder {
                 let raw_len = u64::from_be_bytes([
                     buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
                 ]);
+                if (raw_len & (1 << 63)) != 0 {
+                    return Err(WsError::protocol(
+                        "64-bit payload length must have most significant bit set to 0 (RFC 6455 §5.2)",
+                        CloseCode::PROTOCOL_ERROR,
+                    ));
+                }
                 let len = usize::try_from(raw_len).map_err(|_| WsError::PayloadTooLarge {
                     length: usize::MAX,
                     max: max_frame_bytes,
@@ -119,7 +125,13 @@ impl FrameDecoder {
             });
         }
 
-        let total_frame_len = header_len + payload_len;
+        let total_frame_len =
+            header_len
+                .checked_add(payload_len)
+                .ok_or(WsError::PayloadTooLarge {
+                    length: payload_len,
+                    max: max_frame_bytes,
+                })?;
         if buf.len() < total_frame_len {
             // Wait for remaining bytes to arrive
             return Ok(None);
@@ -175,7 +187,28 @@ pub struct FrameEncoder;
 
 impl FrameEncoder {
     /// Encode a frame with optional masking into `out`.
-    pub fn encode(frame: &Frame, mask: Option<[u8; 4]>, out: &mut BytesMut) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WsError::Protocol`] with [`CloseCode::PROTOCOL_ERROR`] without
+    /// writing any bytes when a control frame is fragmented (`!fin`) or carries
+    /// more than 125 bytes of payload (RFC 6455 §5.5).
+    pub fn encode(frame: &Frame, mask: Option<[u8; 4]>, out: &mut BytesMut) -> Result<(), WsError> {
+        if frame.opcode.is_control() {
+            if !frame.fin {
+                return Err(WsError::protocol(
+                    "Control frames must not be fragmented (FIN must be set)",
+                    CloseCode::PROTOCOL_ERROR,
+                ));
+            }
+            if frame.payload.len() > 125 {
+                return Err(WsError::protocol(
+                    "Control frame payload cannot exceed 125 bytes",
+                    CloseCode::PROTOCOL_ERROR,
+                ));
+            }
+        }
+
         let b0 = (if frame.fin { 0x80 } else { 0 })
             | (if frame.rsv[0] { 0x40 } else { 0 })
             | (if frame.rsv[1] { 0x20 } else { 0 })
@@ -206,6 +239,7 @@ impl FrameEncoder {
         } else {
             out.extend_from_slice(&frame.payload);
         }
+        Ok(())
     }
 }
 
@@ -221,7 +255,7 @@ mod tests {
         let mask = Some([0xaa, 0xbb, 0xcc, 0xdd]);
 
         let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, mask, &mut buf);
+        FrameEncoder::encode(&frame, mask, &mut buf).unwrap();
 
         // Server decodes masked frame
         let decoded = FrameDecoder::decode(&mut buf, Role::Server, 64 * 1024)
@@ -240,7 +274,7 @@ mod tests {
         let frame = Frame::binary(payload.clone());
 
         let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut buf);
+        FrameEncoder::encode(&frame, None, &mut buf).unwrap();
 
         // Client decodes unmasked frame
         let decoded = FrameDecoder::decode(&mut buf, Role::Client, 64 * 1024)
@@ -256,7 +290,7 @@ mod tests {
     fn test_client_rejects_masked_server_frame() {
         let frame = Frame::ping(Bytes::from_static(b"test"));
         let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, Some([1, 2, 3, 4]), &mut buf);
+        FrameEncoder::encode(&frame, Some([1, 2, 3, 4]), &mut buf).unwrap();
 
         let err = FrameDecoder::decode(&mut buf, Role::Client, 1024).unwrap_err();
         match err {
@@ -269,7 +303,7 @@ mod tests {
     fn test_server_rejects_unmasked_client_frame() {
         let frame = Frame::text(Bytes::from_static(b"test"));
         let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut buf);
+        FrameEncoder::encode(&frame, None, &mut buf).unwrap();
 
         let err = FrameDecoder::decode(&mut buf, Role::Server, 1024).unwrap_err();
         match err {
@@ -280,12 +314,24 @@ mod tests {
 
     #[test]
     fn test_control_frame_payload_limit_enforced() {
+        // Encoder rejects >125-byte control frames before writing any bytes.
         let large_payload = Bytes::from(vec![0u8; 126]);
         let frame = Frame::ping(large_payload);
-        let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut buf);
+        let mut out = BytesMut::new();
+        let enc_err = FrameEncoder::encode(&frame, None, &mut out).unwrap_err();
+        assert!(out.is_empty());
+        match enc_err {
+            WsError::Protocol { code, .. } => assert_eq!(code, CloseCode::PROTOCOL_ERROR),
+            _ => panic!("Expected protocol error"),
+        }
 
-        let err = FrameDecoder::decode(&mut buf, Role::Client, 1024).unwrap_err();
+        // Decoder also rejects a raw wire Ping frame with 126-byte extended length.
+        let mut wire = BytesMut::new();
+        wire.extend_from_slice(&[0x89, 126]);
+        wire.extend_from_slice(&126u16.to_be_bytes());
+        wire.extend_from_slice(&[0u8; 126]);
+
+        let err = FrameDecoder::decode(&mut wire, Role::Client, 1024).unwrap_err();
         match err {
             WsError::Protocol { code, .. } => assert_eq!(code, CloseCode::PROTOCOL_ERROR),
             _ => panic!("Expected protocol error"),
@@ -294,11 +340,19 @@ mod tests {
 
     #[test]
     fn test_fragmented_control_frame_rejected() {
+        // Encoder rejects fragmented control frames before writing any bytes.
         let frame = Frame::new(false, Opcode::Ping, Bytes::from_static(b"ping"));
-        let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut buf);
+        let mut out = BytesMut::new();
+        let enc_err = FrameEncoder::encode(&frame, None, &mut out).unwrap_err();
+        assert!(out.is_empty());
+        match enc_err {
+            WsError::Protocol { code, .. } => assert_eq!(code, CloseCode::PROTOCOL_ERROR),
+            _ => panic!("Expected protocol error"),
+        }
 
-        let err = FrameDecoder::decode(&mut buf, Role::Client, 1024).unwrap_err();
+        // Decoder rejects a raw wire Ping frame with FIN=0.
+        let mut wire = BytesMut::from(&[0x09, 0x04, b'p', b'i', b'n', b'g'][..]);
+        let err = FrameDecoder::decode(&mut wire, Role::Client, 1024).unwrap_err();
         match err {
             WsError::Protocol { code, .. } => assert_eq!(code, CloseCode::PROTOCOL_ERROR),
             _ => panic!("Expected protocol error"),
@@ -310,7 +364,7 @@ mod tests {
         let text = "Full WebSocket Payload";
         let frame = Frame::text(Bytes::from_static(text.as_bytes()));
         let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut buf);
+        FrameEncoder::encode(&frame, None, &mut buf).unwrap();
 
         let full_bytes = buf.split();
         // Give only first 5 bytes
@@ -344,6 +398,23 @@ mod tests {
                 assert_eq!(max, 64);
             }
             _ => panic!("Expected payload too large"),
+        }
+    }
+
+    #[test]
+    fn test_64bit_length_with_msb_set_is_protocol_error_before_limit_check() {
+        for raw_len in [1u64 << 63, u64::MAX] {
+            let mut buf = BytesMut::new();
+            buf.extend_from_slice(&[0x82, 127]);
+            buf.extend_from_slice(&raw_len.to_be_bytes());
+
+            // Even with a tiny max_frame_bytes limit, RFC 6455 §5.2 requires
+            // MSB=1 on a 64-bit length to fail with PROTOCOL_ERROR (1002).
+            let err = FrameDecoder::decode(&mut buf, Role::Client, 64).unwrap_err();
+            match err {
+                WsError::Protocol { code, .. } => assert_eq!(code, CloseCode::PROTOCOL_ERROR),
+                other => panic!("Expected PROTOCOL_ERROR for {raw_len:#x}, got {other:?}"),
+            }
         }
     }
 }

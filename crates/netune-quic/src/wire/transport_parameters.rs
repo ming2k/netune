@@ -2,6 +2,8 @@
 
 //! QUIC transport parameters (RFC 9000 Section 18, RFC 9221 for DATAGRAM).
 
+use std::collections::HashSet;
+
 use bytes::{BufMut, BytesMut};
 
 use super::error::WireError;
@@ -176,12 +178,19 @@ impl TransportParameters {
             varint::encode(&mut out, 0)?;
         }
         if let Some(preferred) = &self.preferred_address {
+            if preferred.connection_id.len() > 20 {
+                return Err(invalid(
+                    PREFERRED_ADDRESS,
+                    "preferred address CID exceeds 20 bytes",
+                ));
+            }
             let mut payload = BytesMut::new();
             payload.put_slice(&preferred.ipv4);
             payload.put_u16(preferred.ipv4_port);
             payload.put_slice(&preferred.ipv6);
             payload.put_u16(preferred.ipv6_port);
-            varint::encode(&mut payload, preferred.connection_id.len() as u64)?;
+            // RFC 9000 §18.2: Connection ID Length is a single 8-bit unsigned integer.
+            payload.put_u8(preferred.connection_id.len() as u8);
             payload.put_slice(&preferred.connection_id);
             payload.put_slice(&preferred.stateless_reset_token);
             put_bytes(&mut out, PREFERRED_ADDRESS, &payload)?;
@@ -215,13 +224,12 @@ impl TransportParameters {
     /// Decode a transport-parameters payload.
     pub fn decode(mut payload: &[u8]) -> Result<Self, WireError> {
         let mut parameters = Self::default();
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         while !payload.is_empty() {
             let id = varint::decode(&mut payload)?;
-            if seen.contains(&id) {
+            if !seen.insert(id) {
                 return Err(WireError::DuplicateTransportParameter(id));
             }
-            seen.push(id);
             let len = usize::try_from(varint::decode(&mut payload)?)
                 .map_err(|_| WireError::IntegerOverflow)?;
             if payload.len() < len {
@@ -377,8 +385,9 @@ fn decode_preferred(value: &[u8]) -> Result<PreferredAddress, WireError> {
     cursor = &cursor[16..];
     let ipv6_port = u16::from_be_bytes([cursor[0], cursor[1]]);
     cursor = &cursor[2..];
-    let cid_len =
-        usize::try_from(varint::decode(&mut cursor)?).map_err(|_| WireError::IntegerOverflow)?;
+    // RFC 9000 §18.2: Connection ID Length is a single 8-bit unsigned integer.
+    let cid_len = usize::from(cursor[0]);
+    cursor = &cursor[1..];
     if cid_len > 20 || cursor.len() < cid_len + 16 {
         return Err(invalid(PREFERRED_ADDRESS, "invalid preferred address CID"));
     }

@@ -182,11 +182,128 @@ pub enum Frame {
 }
 
 impl Frame {
-    /// The number of bytes this frame encodes to.
+    /// The number of bytes this frame encodes to, without allocating.
     pub(crate) fn encoded_len(&self) -> Result<usize, WireError> {
-        let mut buffer = BytesMut::new();
-        self.encode(&mut buffer)?;
-        Ok(buffer.len())
+        fn vi(v: u64) -> Result<usize, WireError> {
+            if v > varint::MAX {
+                return Err(WireError::IntegerOverflow);
+            }
+            Ok(varint::encoded_len(v))
+        }
+        fn bytes_len(data: &[u8]) -> Result<usize, WireError> {
+            if data.len() > MAX_FRAME_PAYLOAD {
+                return Err(WireError::FieldTooLarge("frame data", MAX_FRAME_PAYLOAD));
+            }
+            Ok(vi(data.len() as u64)? + data.len())
+        }
+        match self {
+            Self::Padding { len } => {
+                if *len == 0 {
+                    return Err(WireError::InvalidFrame(
+                        "PADDING must contain at least one byte".to_string(),
+                    ));
+                }
+                Ok(*len)
+            }
+            Self::Ping | Self::HandshakeDone => Ok(1),
+            Self::Ack(ack) => {
+                if ack.first_ack_range > ack.largest_acknowledged {
+                    return Err(WireError::InvalidFrame(
+                        "ACK first range exceeds largest acknowledged".to_string(),
+                    ));
+                }
+                let mut total = 1
+                    + vi(ack.largest_acknowledged)?
+                    + vi(ack.ack_delay)?
+                    + vi(ack.ranges.len() as u64)?
+                    + vi(ack.first_ack_range)?;
+                for range in &ack.ranges {
+                    total += vi(range.gap)? + vi(range.range)?;
+                }
+                if let Some(ecn) = ack.ecn {
+                    total += vi(ecn.ect0)? + vi(ecn.ect1)? + vi(ecn.ce)?;
+                }
+                Ok(total)
+            }
+            Self::ResetStream {
+                stream_id,
+                error_code,
+                final_size,
+            } => Ok(1 + vi(*stream_id)? + vi(*error_code)? + vi(*final_size)?),
+            Self::ResetStreamAt {
+                stream_id,
+                error_code,
+                final_size,
+                reliable_size,
+            } => {
+                Ok(1 + vi(*stream_id)? + vi(*error_code)? + vi(*final_size)? + vi(*reliable_size)?)
+            }
+            Self::StopSending {
+                stream_id,
+                error_code,
+            } => Ok(1 + vi(*stream_id)? + vi(*error_code)?),
+            Self::Crypto { offset, data } => Ok(1 + vi(*offset)? + bytes_len(data)?),
+            Self::NewToken { token } => {
+                if token.is_empty() {
+                    return Err(WireError::InvalidFrame(
+                        "NEW_TOKEN token must not be empty".to_string(),
+                    ));
+                }
+                Ok(1 + bytes_len(token)?)
+            }
+            Self::Stream {
+                stream_id,
+                offset,
+                data,
+                ..
+            } => {
+                let offset_len = if *offset != 0 { vi(*offset)? } else { 0 };
+                Ok(1 + vi(*stream_id)? + offset_len + bytes_len(data)?)
+            }
+            Self::MaxData(v) | Self::DataBlocked(v) | Self::RetireConnectionId(v) => {
+                Ok(1 + vi(*v)?)
+            }
+            Self::MaxStreamData { stream_id, maximum }
+            | Self::StreamDataBlocked { stream_id, maximum } => {
+                Ok(1 + vi(*stream_id)? + vi(*maximum)?)
+            }
+            Self::MaxStreams { maximum, .. } | Self::StreamsBlocked { maximum, .. } => {
+                if *maximum > (1 << 60) {
+                    return Err(WireError::InvalidFrame(
+                        "stream limit exceeds 2^60".to_string(),
+                    ));
+                }
+                Ok(1 + vi(*maximum)?)
+            }
+            Self::NewConnectionId {
+                sequence,
+                retire_prior_to,
+                connection_id,
+                ..
+            } => {
+                if !(1..=20).contains(&connection_id.len()) {
+                    return Err(WireError::InvalidFrame(
+                        "connection ID length must be 1..=20".to_string(),
+                    ));
+                }
+                if retire_prior_to > sequence {
+                    return Err(WireError::InvalidFrame(
+                        "retire_prior_to exceeds sequence".to_string(),
+                    ));
+                }
+                Ok(1 + vi(*sequence)? + vi(*retire_prior_to)? + 1 + connection_id.len() + 16)
+            }
+            Self::PathChallenge(_) | Self::PathResponse(_) => Ok(1 + 8),
+            Self::ConnectionCloseTransport {
+                error_code,
+                frame_type,
+                reason,
+            } => Ok(1 + vi(*error_code)? + vi(*frame_type)? + bytes_len(reason)?),
+            Self::ConnectionCloseApplication { error_code, reason } => {
+                Ok(1 + vi(*error_code)? + bytes_len(reason)?)
+            }
+            Self::Datagram { data } => Ok(1 + bytes_len(data)?),
+        }
     }
 
     /// Decode one frame from `buf`. STREAM and DATAGRAM frames without a length
@@ -226,6 +343,11 @@ impl Frame {
             }
             0x07 => {
                 let token = read_bytes(buf, "NEW_TOKEN token")?;
+                if token.is_empty() {
+                    return Err(WireError::InvalidFrame(
+                        "NEW_TOKEN token must not be empty".to_string(),
+                    ));
+                }
                 Ok(Self::NewToken { token })
             }
             0x08..=0x0f => {
@@ -252,19 +374,35 @@ impl Frame {
                 stream_id: varint::decode(buf)?,
                 maximum: varint::decode(buf)?,
             }),
-            0x12 | 0x13 => Ok(Self::MaxStreams {
-                bidi: ty == 0x12,
-                maximum: varint::decode(buf)?,
-            }),
+            0x12 | 0x13 => {
+                let maximum = varint::decode(buf)?;
+                if maximum > (1 << 60) {
+                    return Err(WireError::InvalidFrame(
+                        "MAX_STREAMS exceeds 2^60".to_string(),
+                    ));
+                }
+                Ok(Self::MaxStreams {
+                    bidi: ty == 0x12,
+                    maximum,
+                })
+            }
             0x14 => Ok(Self::DataBlocked(varint::decode(buf)?)),
             0x15 => Ok(Self::StreamDataBlocked {
                 stream_id: varint::decode(buf)?,
                 maximum: varint::decode(buf)?,
             }),
-            0x16 | 0x17 => Ok(Self::StreamsBlocked {
-                bidi: ty == 0x16,
-                maximum: varint::decode(buf)?,
-            }),
+            0x16 | 0x17 => {
+                let maximum = varint::decode(buf)?;
+                if maximum > (1 << 60) {
+                    return Err(WireError::InvalidFrame(
+                        "STREAMS_BLOCKED exceeds 2^60".to_string(),
+                    ));
+                }
+                Ok(Self::StreamsBlocked {
+                    bidi: ty == 0x16,
+                    maximum,
+                })
+            }
             0x18 => {
                 let sequence = varint::decode(buf)?;
                 let retire_prior_to = varint::decode(buf)?;
@@ -273,8 +411,8 @@ impl Frame {
                         "NEW_CONNECTION_ID retire_prior_to exceeds sequence".to_string(),
                     ));
                 }
-                let cid_len = usize::try_from(varint::decode(buf)?)
-                    .map_err(|_| WireError::IntegerOverflow)?;
+                // RFC 9000 §19.15: Length is a single unsigned byte, not a varint.
+                let cid_len = usize::from(buf.try_get_u8().map_err(|_| WireError::UnexpectedEnd)?);
                 if !(1..=20).contains(&cid_len) {
                     return Err(WireError::InvalidFrame(
                         "NEW_CONNECTION_ID length must be 1..=20".to_string(),
@@ -370,6 +508,11 @@ impl Frame {
                 encode_bytes(out, data)?;
             }
             Self::NewToken { token } => {
+                if token.is_empty() {
+                    return Err(WireError::InvalidFrame(
+                        "NEW_TOKEN token must not be empty".to_string(),
+                    ));
+                }
                 varint::encode(out, 0x07)?;
                 encode_bytes(out, token)?;
             }
@@ -403,6 +546,11 @@ impl Frame {
                 varint::encode(out, *maximum)?;
             }
             Self::MaxStreams { bidi, maximum } => {
+                if *maximum > (1 << 60) {
+                    return Err(WireError::InvalidFrame(
+                        "MAX_STREAMS exceeds 2^60".to_string(),
+                    ));
+                }
                 varint::encode(out, if *bidi { 0x12 } else { 0x13 })?;
                 varint::encode(out, *maximum)?;
             }
@@ -416,6 +564,11 @@ impl Frame {
                 varint::encode(out, *maximum)?;
             }
             Self::StreamsBlocked { bidi, maximum } => {
+                if *maximum > (1 << 60) {
+                    return Err(WireError::InvalidFrame(
+                        "STREAMS_BLOCKED exceeds 2^60".to_string(),
+                    ));
+                }
                 varint::encode(out, if *bidi { 0x16 } else { 0x17 })?;
                 varint::encode(out, *maximum)?;
             }
@@ -438,7 +591,7 @@ impl Frame {
                 varint::encode(out, 0x18)?;
                 varint::encode(out, *sequence)?;
                 varint::encode(out, *retire_prior_to)?;
-                varint::encode(out, connection_id.len() as u64)?;
+                out.put_u8(connection_id.len() as u8);
                 out.put_slice(connection_id);
                 out.put_slice(reset_token);
             }
@@ -490,12 +643,21 @@ fn decode_ack(buf: &mut &[u8], ecn: bool) -> Result<Frame, WireError> {
             "ACK first range exceeds largest acknowledged".to_string(),
         ));
     }
+    let mut smallest = largest_acknowledged - first_ack_range;
     let mut ranges = Vec::with_capacity(range_count.min(1024));
     for _ in 0..range_count {
-        ranges.push(AckRange {
-            gap: varint::decode(buf)?,
-            range: varint::decode(buf)?,
-        });
+        let gap = varint::decode(buf)?;
+        let range = varint::decode(buf)?;
+        let gap_step = gap.checked_add(2).ok_or_else(|| {
+            WireError::InvalidFrame("ACK range gap overflows packet number".to_string())
+        })?;
+        let next_largest = smallest.checked_sub(gap_step).ok_or_else(|| {
+            WireError::InvalidFrame("ACK range underflows packet number 0".to_string())
+        })?;
+        smallest = next_largest.checked_sub(range).ok_or_else(|| {
+            WireError::InvalidFrame("ACK range width underflows packet number 0".to_string())
+        })?;
+        ranges.push(AckRange { gap, range });
     }
     let ecn = if ecn {
         Some(EcnCounts {

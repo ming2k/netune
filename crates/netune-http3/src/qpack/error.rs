@@ -93,15 +93,7 @@ pub enum QpackError {
     #[error("invalid QPACK decoder instruction")]
     DecoderStream,
 
-    /// A Section Acknowledgement does not match an outstanding block.
-    #[error("QPACK acknowledgement for stream {0} has no outstanding section")]
-    UnexpectedAcknowledgement(u64),
-
     /// An Insert Count Increment exceeds the encoder's insert count.
     #[error("QPACK Insert Count Increment exceeds the encoder insert count")]
     InvalidInsertCountIncrement,
-
-    /// A stream cancellation does not match an outstanding block.
-    #[error("QPACK cancellation for stream {0} has no outstanding section")]
-    UnexpectedCancellation(u64),
 }

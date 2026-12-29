@@ -32,9 +32,12 @@
 //! 5. **Engine seam in the `netune` orchestrator** — landed: [`driver`] is the
 //!    async `AsyncRead`/`AsyncWrite` wrapper, and `netune` selects it per
 //!    target through `TlsProfile` / `TlsRouterConnector`.
-//! 6. **rustls removal from the egress path** — landed: `netune` carries no
-//!    rustls; the only TLS engine on the TCP-TLS path is this crate
-//!    (`[INV-TLS-04]`).
+//! 6. **Audited default, explicit fingerprint opt-in
+//!    ([ADR-0054](https://github.com/ming2k/netune/blob/main/docs/adr/0054-audited-tls-default-and-owned-fingerprint-opt-in.md))** —
+//!    landed: plain egress TLS targets in `netune` use the audited `rustls`
+//!    path (`[INV-TLS-12]`); this crate is selected explicitly via a
+//!    `TlsProfile` or `netune-tls` engine choice, and `netune-tls` itself
+//!    carries zero third-party TLS production dependencies (`[INV-TLS-04]`).
 //!
 //! # Boundaries
 //!
@@ -46,8 +49,10 @@
 //!   (`[INV-TLS-05]`); `ring` is forbidden.
 //! - Never advertise what cannot be completed (`[INV-TLS-06]`): the offer list
 //!   is derived from the capability list.
-//! - No third-party TLS engine ships on this path (`[INV-TLS-04]`):
-//!   `rustls`/`tokio-rustls` appear only as `dev-dependencies`.
+//! - No third-party TLS engine ships in `netune-tls` (`[INV-TLS-04]`):
+//!   `rustls` appears only as a `dev-dependency` for differential tests;
+//!   plain egress TLS in `netune` uses `rustls` by default (`[INV-TLS-12]`),
+//!   while `TlsProfile` / `netune-tls` targets route to this crate.
 //!
 //! [`netune-quic`]: https://docs.rs/netune-quic
 //!
@@ -86,8 +91,8 @@ pub use key_schedule::{
 };
 pub use record::{
     CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
-    LEGACY_VERSION_TLS12, LEGACY_VERSION_TLS13, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN,
-    RECORD_HEADER_LEN, RecordError, RecordHeader, RecordProtector13, RecordUnprotector13,
-    unprotected_record,
+    LEGACY_VERSION_TLS12, LEGACY_VERSION_TLS13, MAX_CIPHERTEXT_LEN, MAX_CIPHERTEXT_LEN_TLS12,
+    MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN, RecordError, RecordHeader, RecordProtector13,
+    RecordUnprotector13, unprotected_record,
 };
 pub use verifier::{ChainError, Verifier};

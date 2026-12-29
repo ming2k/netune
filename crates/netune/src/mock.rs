@@ -407,7 +407,7 @@ impl Mock {
         *lock(&self.inner.fallback) = Some(Arc::new(transport));
     }
 
-    /// Queue a byte stream for the next upgrade ([`crate::Client::connect_ws`]).
+    /// Queue a byte stream for the next upgrade (`Client::connect_ws`).
     /// Typically one end of a `tokio::io::duplex` whose other end the test
     /// drives as the peer.
     pub fn push_stream(&self, stream: impl Transport + 'static) {

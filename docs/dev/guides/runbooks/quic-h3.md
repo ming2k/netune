@@ -16,7 +16,7 @@
 ## Diagnostic Playbook
 
 1. Read the terminal code: `NET-E-QUIC-FAILED`, `NET-E-H3-FAILED`, `NET-E-TLS-FAILED`, or `NET-E-SERVER-H3-HANDSHAKE`.
-2. Check `TraceMeta.identity.h3_profile` and `h3_settings_profile`; an unknown profile is a configuration failure, not a network failure.
+2. Check `RequestTrace.identity.h3_profile` and `h3_settings_profile`; an unknown profile is a configuration failure, not a network failure.
 3. For a handshake failure, compare `QuicStart`/`QuicEnd` and the TLS alert in the diagnostic message.
 4. For H3 stream failure, inspect the `stream` field and the H3 code field; a connection-level close is not a request-level reset.
 5. For MTU symptoms, read `NET-I-QUIC-PATH-MTU` and the validated MTU field; a black-holed probe must leave the old value unchanged.

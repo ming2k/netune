@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Request trace model, pure timing derivations, and TLS ClientHello JA3/JA4 fingerprints"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
 readme.workspace = true
 keywords = ["trace", "observability", "tls", "ja3", "ja4"]
@@ -14,10 +14,10 @@ categories = ["network-programming", "development-tools::debugging"]
 all-features = true
 
 [features]
-# JA3/JA4 parsing and the ClientHello forge are additive capabilities. They are
-# on by default because the fingerprint goldens and the egress TLS-path tests
-# depend on them; a consumer that only needs the event model can compile them
-# out without changing observation or identity defaults.
+# JA3/JA4 ClientHello parsing and fingerprinting are additive capabilities. They
+# are on by default because the fingerprint goldens and the egress TLS-path
+# tests depend on them; a consumer that only needs the event model can compile
+# them out without changing observation or identity defaults.
 default = ["ja4", "serde"]
 ja4 = []
 serde = ["dep:serde"]

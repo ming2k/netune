@@ -8,8 +8,4 @@
 
 #![allow(dead_code, unused_imports)]
 
-pub mod net;
 pub mod server;
-pub mod tls;
-
-pub use test_support::{ScriptedIo, http1};

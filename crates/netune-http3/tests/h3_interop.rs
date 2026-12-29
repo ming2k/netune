@@ -12,71 +12,15 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
 use netune_http3::{H3Client, H3ServerConnection, H3SettingsProfile};
-use netune_quic::QuicConnector;
-use netune_quic::owned::{Endpoint, ServerConfigOwned};
 use netune_quic::profile::QuicProfile;
 use netune_quic::wire::transport_parameters::TransportParameters;
-
-#[derive(Debug)]
-struct AcceptAnyCert;
-
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-        ]
-    }
-}
+use netune_quic::{Endpoint, QuicConnector, ServerConfig};
 
 fn server_endpoint() -> (quinn::Endpoint, std::net::SocketAddr) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let id = test_support::tls::identity(&["localhost"], &[b"h3"]);
     let config = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("server crypto"),
+        quinn::crypto::rustls::QuicServerConfig::try_from((*id.server).clone())
+            .expect("server crypto"),
     ));
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("addr");
@@ -91,33 +35,12 @@ fn server_endpoint() -> (quinn::Endpoint, std::net::SocketAddr) {
 }
 
 fn client_crypto() -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    config
+    (*test_support::tls::dangerous_client_config(&[b"h3"], false)).clone()
 }
 
 async fn owned_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let id = test_support::tls::identity(&["localhost"], &[b"h3"]);
+    let tls = id.server;
     let transport = TransportParameters {
         initial_max_data: Some(16 * 1024 * 1024),
         initial_max_stream_data_bidi_local: Some(1 << 20),
@@ -130,8 +53,8 @@ async fn owned_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
     };
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
-            tls: Arc::new(tls),
+        ServerConfig {
+            tls,
             transport,
             retry: true,
             congestion: netune_quic::CongestionAlgorithm::NewReno,

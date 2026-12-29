@@ -12,9 +12,10 @@ use netune_egress::EgressConfinement;
 use netune_trace::{EventKind, TraceCollector};
 use rustls_platform_verifier::BuilderVerifierExt;
 
+use crate::endpoint::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 use crate::error::QuicError;
-use crate::owned::{ClientConfigOwned, Connection, Endpoint, SessionCache};
 use crate::profile::{QuicProfile, QuicProfileRegistry};
+use crate::session::SessionCache;
 use crate::socket::{QuicSocketConfig, QuicUdpSocketFactory, TokioUdpSocketFactory};
 use crate::wire::transport_parameters::TransportParameters;
 
@@ -238,7 +239,16 @@ impl QuicConnector {
         if let Some(rec) = &recorder {
             rec.mark(EventKind::DnsStart, 0, 0);
         }
-        let addresses = self.resolver.resolve(host, port).await?;
+        let addresses = match self.resolver.resolve(host, port).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                if let Some(rec) = &recorder {
+                    rec.record_error(error.diagnostic());
+                    rec.mark(EventKind::DnsEnd, 0, 0);
+                }
+                return Err(error);
+            }
+        };
         if let Some(rec) = &recorder {
             rec.mark(
                 EventKind::DnsEnd,
@@ -247,9 +257,7 @@ impl QuicConnector {
             );
         }
         for address in &addresses {
-            self.confinement
-                .check(address.ip())
-                .map_err(|refused| QuicError::Connect(refused.to_string()))?;
+            self.confinement.check(address.ip())?;
         }
         let target_addr = addresses.first().copied().ok_or_else(|| QuicError::Dns {
             host: host.to_owned(),
@@ -329,9 +337,7 @@ impl QuicConnector {
         recorder: Option<TraceCollector>,
     ) -> Result<QuicConnection, QuicError> {
         // Confinement strictly precedes socket creation ([INV-EGRESS-01], [INV-QUIC-02]).
-        self.confinement
-            .check(target_addr.ip())
-            .map_err(|refused| QuicError::Connect(refused.to_string()))?;
+        self.confinement.check(target_addr.ip())?;
         if self.profile.keep_alive == Some(Duration::ZERO) {
             return Err(QuicError::Config(
                 "keep_alive must be greater than zero".to_string(),
@@ -349,7 +355,7 @@ impl QuicConnector {
             .connect_early(
                 target_addr,
                 server_name,
-                ClientConfigOwned {
+                ClientConfig {
                     tls,
                     transport,
                     versions: vec![
@@ -366,7 +372,7 @@ impl QuicConnector {
             .await?;
 
         Ok(QuicConnection {
-            _endpoint: endpoint,
+            endpoint,
             connection,
             recorder,
         })
@@ -439,7 +445,7 @@ impl QuicConnector {
 
 /// An established QUIC connection.
 pub struct QuicConnection {
-    _endpoint: Endpoint,
+    endpoint: Endpoint,
     connection: Connection,
     recorder: Option<TraceCollector>,
 }
@@ -460,7 +466,7 @@ impl QuicConnection {
 
     /// Borrows the endpoint that owns the UDP socket.
     pub fn endpoint(&self) -> &Endpoint {
-        &self._endpoint
+        &self.endpoint
     }
 
     /// Obtains an RFC 9221 datagram session over this connection.
@@ -469,9 +475,7 @@ impl QuicConnection {
     }
 
     /// Opens a new bidirectional stream and records the trace boundary.
-    pub async fn open_stream(
-        &self,
-    ) -> Result<(crate::owned::SendStream, crate::owned::RecvStream), QuicError> {
+    pub async fn open_stream(&self) -> Result<(SendStream, RecvStream), QuicError> {
         let (send, recv) = self.connection.open_bi().await?;
         if let Some(rec) = &self.recorder {
             rec.mark(EventKind::QuicStreamOpen, send.id() as u32, 1);

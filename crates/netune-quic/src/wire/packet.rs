@@ -302,15 +302,20 @@ impl RetryPacket {
     /// Decode a Retry packet from `buf`.
     pub fn decode(buf: &mut &[u8]) -> Result<Self, WireError> {
         let first = buf.try_get_u8().map_err(|_| WireError::UnexpectedEnd)?;
-        if first & 0x80 == 0 {
+        if first & 0x80 == 0 || first & 0x40 == 0 {
             return Err(WireError::InvalidPacket(
-                "Retry requires a long header".to_string(),
+                "Retry requires a long header with the fixed bit set".to_string(),
             ));
         }
         let version = buf.try_get_u32().map_err(|_| WireError::UnexpectedEnd)?;
         if version == 0 {
             return Err(WireError::InvalidPacket(
                 "Retry requires a nonzero version".to_string(),
+            ));
+        }
+        if LongType::from_bits_for(version, first) != LongType::Retry {
+            return Err(WireError::InvalidPacket(
+                "packet type bits do not indicate Retry".to_string(),
             ));
         }
         let destination_connection_id = read_cid(buf)?;

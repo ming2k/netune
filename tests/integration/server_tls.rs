@@ -6,8 +6,6 @@
 //! bounded in time, and the handshake's completion is a recorded fact (`IngressTlsEnd`).
 
 #![cfg(feature = "tls")]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +26,7 @@ struct Identity {
 
 /// Generate a self-signed identity for `name`, advertising `alpn`.
 fn identity(name: &'static str, alpn: &[&[u8]]) -> Identity {
-    let identity = crate::common::tls::identity(&[name], alpn);
+    let identity = test_support::tls::identity(&[name], alpn);
     Identity {
         server: identity.server,
         client: identity.client,

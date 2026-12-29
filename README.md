@@ -18,6 +18,7 @@ object you can inspect, fingerprint, and change:
 | [`netune-io`] | The byte path both directions share: `TimedIo` records every syscall boundary, `FaultIo` injects chaos. No socket, no policy. |
 | [`netune-diagnostics`] | Native diagnostic sinks and review bundles: stderr/JSONL output, redaction, manifest + trace + diagnosis artifacts. No socket, no orchestrator. |
 | [`netune-egress`] | Pure egress-address policy: `is_public_ip` and `EgressConfinement`, the one predicate every outbound transport (TCP, UDP, QUIC) checks before opening a socket. No I/O. |
+| [`netune-tls`] | Owned egress fingerprint TLS engine (ADR-0045, Preview): byte-exact ClientHello wire model and forge, TLS 1.2/1.3 handshake and record layer over `aws-lc`, opt-in via `TlsProfile` or `netune-tls` (ADR-0054). No socket. |
 | [`netune`] | **Egress**: DNS, TCP, TLS (rustls by default; owned fingerprint engine opt-in), connection pool (`Pool`), TLS fingerprint presets and routing (`TlsProfile`, `Preset`), proxies (HTTP CONNECT & SOCKS5), egress confinement, redirects, decompression, client WebSocket upgrade (`connect_ws`), safe stale-socket recovery. |
 | [`netune-server`] | **Ingress**: an observable listener serving **HTTP/1.1, HTTP/2 and optional HTTP/3** behind one handler — accept loop, admission control that sheds instead of queueing, separate phase bounds, streaming responses, request validation before dispatch, per-connection ingress traces, graceful drain. HTTP/3 is a peer QUIC listener, not a mode of the TCP server. A transport, not a framework. |
 | [`netune-webtransport`] | Owned WebTransport over HTTP/3 draft-17: sessions, bidi/uni streams, datagrams, flow-control/close capsules, reliable `RESET_STREAM_AT` and multi-session routing. Browser interoperability and draft-version negotiation remain experimental (ADR-0033). |
@@ -39,7 +40,7 @@ object you can inspect, fingerprint, and change:
 **Fingerprint** — inspect and configure TLS identity:
 
 - Pure wire parser: `netune-trace::ja4` parses ClientHello bytes and computes the JA4 fingerprint, cross-tool anchored against FoxIO's published test vectors.
-- Profile presets: named presets (`netune-default`, `antigravity-cli-stream`, `go-standard`, `chrome-current`, `firefox-current`, `safari-current`) configure the owned engine's declarative ClientHello; a plain TLS target uses rustls by default (ADR-0054).
+- Profile presets: named presets (`netune-default`, `antigravity-cli-unary`, `antigravity-cli-stream`, `go-standard`, `chrome-current`, `firefox-current`, `safari-current`) configure the owned engine's declarative ClientHello; a plain TLS target uses rustls by default (ADR-0054).
 - Per-request selection: `Target::with_tls_profile` picks the identity at request time; unknown profile names fail loudly.
 - Pool isolation: connection pool keys on the typed `(authority, ConnectionIdentity)` pair, preventing connection reuse across disparate TLS profiles or engines.
 
@@ -89,8 +90,8 @@ Pin both dependencies to the same release tag.
 
 ```toml
 [dependencies]
-netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
-netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
+netune = { git = "https://github.com/ming2k/netune", tag = "v0.3.0" }
+netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.3.0" }
 ```
 
 Pin a `tag` (or a `rev` for the strictest reproducibility) and upgrade
@@ -157,9 +158,10 @@ stages as if they had not happened.
   - [Crates Reference](docs/reference/crates.md)
   - [System Architecture](docs/reference/architecture.md)
   - [Stability and Production Boundaries](docs/reference/stability.md)
+  - [Migrating to 0.3.0](docs/reference/migration-0.3.0.md)
   - [Migrating to 0.2.0](docs/reference/migration-0.2.0.md)
   - [Migrating to 0.1.0 (GA)](docs/reference/migration-0.1.0.md)
-- **Security**: [Security Policy](.github/SECURITY.md)
+- **Security & Governance**: [Security Policy](.github/SECURITY.md) · [Project Governance](docs/governance.md)
 - **Explanation**: [all articles](docs/explanation/index.md)
   - [Structural Privilege Boundaries](docs/explanation/privilege-boundaries.md)
 - **Architecture Decisions**: [ADR Registry](docs/adr/index.md)
@@ -168,7 +170,7 @@ stages as if they had not happened.
 
 ## Status
 
-**`0.2.1` (Stable tier GA line)**. Every workspace crate is lockstep-versioned at `0.2.1`; HTTP/3, owned TLS (`netune-tls`), and `netune-probe` are Preview; WebTransport is Experimental (see [Stability and Production Boundaries](docs/reference/stability.md)).
+**`0.3.0` (Stable tier GA line)**. Every workspace crate is lockstep-versioned at `0.3.0`; HTTP/3, owned TLS (`netune-tls`), and `netune-probe` are Preview; WebTransport is Experimental (see [Stability and Production Boundaries](docs/reference/stability.md)).
 
 MSRV: 1.95.0. Tier-1 OS: Linux. License: MIT.
 
@@ -181,6 +183,7 @@ MSRV: 1.95.0. Tier-1 OS: Linux. License: MIT.
 [`netune-io`]: crates/netune-io
 [`netune-diagnostics`]: crates/netune-diagnostics
 [`netune-egress`]: crates/netune-egress
+[`netune-tls`]: crates/netune-tls
 [`netune-webtransport`]: crates/netune-webtransport
 [`netune`]: crates/netune
 [`netune-server`]: crates/netune-server

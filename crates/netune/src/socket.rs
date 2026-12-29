@@ -237,17 +237,20 @@ impl SocketConfig {
     /// # Why this is one predicate
     ///
     /// [`connect`] has a fast path (`TcpStream::connect`) for the common case and a manual
-    /// socket for the pre-connect case. That fast path used to test `mark.is_none()` only, so
-    /// every other pre-connect option was **silently dropped**: a caller that set
-    /// `bind_device` or `bind_address` got an unbound socket that left through the default
-    /// route while its configuration said otherwise. Adding an option here is what keeps the
-    /// two paths from drifting again.
+    /// socket for the pre-connect case. Options that govern the SYN packet or route lookup
+    /// (`SO_MARK`, `SO_BINDTODEVICE`, `bind`, `IP_TOS`/`IPV6_TCLASS`, `SO_RCVBUF`/`SO_SNDBUF`
+    /// window scale, `TCP_MAXSEG`, and `TCP_FASTOPEN_CONNECT`) must be applied before
+    /// `connect(2)` so the kernel honors them on the initial SYN.
     #[must_use]
     pub(crate) fn needs_manual_socket(&self) -> bool {
         self.mark.is_some()
             || self.bind_device.is_some()
             || self.bind_address.is_some()
             || self.tos.is_some()
+            || self.recv_buffer_size.is_some()
+            || self.send_buffer_size.is_some()
+            || self.mss.is_some()
+            || self.tcp_fast_open
     }
 
     /// Apply these configuration knobs to a connected [`TcpStream`].
@@ -259,6 +262,25 @@ impl SocketConfig {
     /// differently from how it was configured with nothing to point at. A knob that cannot
     /// work on this platform is reported with `ErrorKind::Unsupported` rather than ignored.
     pub fn apply(&self, stream: &TcpStream) -> Result<(), io::Error> {
+        self.apply_post_connect(stream)?;
+
+        let sock = socket2::SockRef::from(stream);
+        if let Some(rcv) = self.recv_buffer_size {
+            sock.set_recv_buffer_size(rcv)?;
+        }
+        if let Some(snd) = self.send_buffer_size {
+            sock.set_send_buffer_size(snd)?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mss) = self.mss {
+            sock.set_tcp_mss(mss)?;
+        }
+        Ok(())
+    }
+
+    /// Apply only post-connect TCP options (used after [`connect`] has already
+    /// applied all pre-connect SYN options on the manual socket path).
+    pub(crate) fn apply_post_connect(&self, stream: &TcpStream) -> Result<(), io::Error> {
         // `TCP_NODELAY` is the default-on knob: report a failure rather than let a caller
         // believe Nagle was disabled when it was not.
         stream.set_nodelay(self.nodelay)?;
@@ -271,138 +293,30 @@ impl SocketConfig {
             apply_keepalive(stream, idle)?;
         }
 
-        if self.tcp_fast_open {
-            apply_tcp_fast_open(stream)?;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let fd = stream.as_raw_fd();
-
-            if let Some(rcv) = self.recv_buffer_size {
-                let size = rcv as libc::c_int;
-                // SAFETY: valid socket fd and standard SOL_SOCKET option.
-                let result = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_RCVBUF,
-                        std::ptr::from_ref(&size).cast(),
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    )
-                };
-                if result != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-
-            if let Some(snd) = self.send_buffer_size {
-                let size = snd as libc::c_int;
-                // SAFETY: valid socket fd and standard SOL_SOCKET option.
-                let result = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_SNDBUF,
-                        std::ptr::from_ref(&size).cast(),
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    )
-                };
-                if result != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-
-            #[cfg(target_os = "linux")]
-            if let Some(mss) = self.mss {
-                let val = mss as libc::c_int;
-                // SAFETY: valid socket fd and IPPROTO_TCP option.
-                let result = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::IPPROTO_TCP,
-                        libc::TCP_MAXSEG,
-                        std::ptr::from_ref(&val).cast(),
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    )
-                };
-                if result != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-        }
-
         Ok(())
     }
 }
 
 /// Enables `SO_KEEPALIVE` and sets the idle time before the first probe.
-///
-/// `TCP_KEEPIDLE` is Linux's name for the same value macOS calls `TCP_KEEPALIVE`; the two are
-/// handled separately so a caller gets the setting it asked for on either.
 fn apply_keepalive(stream: &TcpStream, idle: Duration) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = stream.as_raw_fd();
-        let on: libc::c_int = 1;
-        // SAFETY: `fd` is a live socket; `on` is a live `c_int` passed with its own length.
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_KEEPALIVE,
-                std::ptr::from_ref(&on).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // A sub-second idle time would be rounded to zero, which the kernel reads as "no
-        // change"; one second is the floor the syscall accepts.
-        let seconds = idle.as_secs().max(1) as libc::c_int;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let option = libc::TCP_KEEPIDLE;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let option = libc::TCP_KEEPALIVE;
-        // SAFETY: as above, with an `IPPROTO_TCP` option of the same `c_int` width.
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                option,
-                std::ptr::from_ref(&seconds).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (stream, idle);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TCP keepalive is only supported on Unix",
-        ))
-    }
+    let sock = socket2::SockRef::from(stream);
+    sock.set_keepalive(true)?;
+    // A sub-second idle time would be rounded to zero, which the kernel reads as "no
+    // change"; one second is the floor the syscall accepts.
+    let keepalive = socket2::TcpKeepalive::new().with_time(idle.max(Duration::from_secs(1)));
+    sock.set_tcp_keepalive(&keepalive)
 }
 
-/// Enables `TCP_FASTOPEN_CONNECT`.
+/// Enables `TCP_FASTOPEN_CONNECT` on a TCP socket before `connect(2)`.
 ///
-/// The option is set after the handshake has begun but before any data is written, which is
-/// the point: it lets the first `write` carry a payload in the SYN instead of waiting a round
-/// trip. A kernel without it returns `ENOPROTOOPT`, which is reported rather than swallowed.
-fn apply_tcp_fast_open(stream: &TcpStream) -> io::Result<()> {
+/// Setting the option before `connect(2)` lets the first `write` carry payload
+/// bytes in the SYN instead of waiting an extra round trip. A kernel without it
+/// returns `ENOPROTOOPT`, which is reported rather than swallowed.
+fn apply_tcp_fast_open(socket: &Socket) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
-        let fd = stream.as_raw_fd();
+        let fd = socket.as_raw_fd();
         let on: libc::c_int = 1;
         // SAFETY: `fd` is a live socket; `on` is a live `c_int` passed with its own length.
         let result = unsafe {
@@ -421,7 +335,7 @@ fn apply_tcp_fast_open(stream: &TcpStream) -> io::Result<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = stream;
+        let _ = socket;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "TCP_FASTOPEN_CONNECT is only supported on Linux",
@@ -431,10 +345,10 @@ fn apply_tcp_fast_open(stream: &TcpStream) -> io::Result<()> {
 
 /// Connects `address`, applying pre-connect options when any are configured.
 ///
-/// Without pre-connect options this is exactly [`TcpStream::connect`]. With a
-/// mark, the socket must be created by hand: `SO_MARK` is consulted when the
-/// route for the SYN is chosen, so applying it after the handshake would be
-/// too late.
+/// Without pre-connect options this is exactly [`TcpStream::connect`]. With
+/// pre-connect options (`SO_MARK`, `SO_BINDTODEVICE`, `bind_address`, `tos`,
+/// `recv_buffer_size`, `send_buffer_size`, `mss`, or `tcp_fast_open`), the
+/// socket is created and configured before `connect(2)` so the SYN carries them.
 pub(crate) async fn connect(address: SocketAddr, config: &SocketConfig) -> io::Result<TcpStream> {
     if !config.needs_manual_socket() {
         return TcpStream::connect(address).await;
@@ -447,7 +361,7 @@ pub(crate) async fn connect(address: SocketAddr, config: &SocketConfig) -> io::R
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_nonblocking(true)?;
-    apply_pre_connect_options(&socket, config)?;
+    apply_pre_connect_options(&socket, config, true)?;
 
     match socket.connect(&address.into()) {
         // Connected immediately, or the connection is in progress.
@@ -488,7 +402,7 @@ pub(crate) fn udp_socket(
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
-    apply_pre_connect_options(&socket, config)?;
+    apply_pre_connect_options(&socket, config, false)?;
     tokio::net::UdpSocket::from_std(socket.into())
 }
 
@@ -501,26 +415,9 @@ pub(crate) fn udp_socket(
 pub(crate) fn udp_max_datagram_size(socket: &tokio::net::UdpSocket) -> io::Result<usize> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
-        let fd = socket.as_raw_fd();
-        let mut size: libc::c_int = 0;
-        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: valid UDP socket fd, and `size`/`length` describe the buffer
-        // `setsockopt`/`getsockopt` write into.
-        let result = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                std::ptr::from_mut(&mut size).cast(),
-                &mut length,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let size = socket2::SockRef::from(socket).send_buffer_size()?;
         // Linux reports double the usable value for bookkeeping overhead.
-        let usable = (size.max(0) as usize) / 2;
+        let usable = size / 2;
         if usable == 0 {
             return Ok(UDP_MAX_PAYLOAD);
         }
@@ -534,7 +431,11 @@ pub(crate) fn udp_max_datagram_size(socket: &tokio::net::UdpSocket) -> io::Resul
     }
 }
 
-fn apply_pre_connect_options(socket: &Socket, config: &SocketConfig) -> io::Result<()> {
+fn apply_pre_connect_options(
+    socket: &Socket,
+    config: &SocketConfig,
+    is_tcp: bool,
+) -> io::Result<()> {
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     if let Some(mark) = config.mark {
         socket.set_mark(mark)?;
@@ -578,6 +479,25 @@ fn apply_pre_connect_options(socket: &Socket, config: &SocketConfig) -> io::Resu
         apply_tos(socket, tos)?;
     }
 
+    if let Some(rcv) = config.recv_buffer_size {
+        socket.set_recv_buffer_size(rcv)?;
+    }
+
+    if let Some(snd) = config.send_buffer_size {
+        socket.set_send_buffer_size(snd)?;
+    }
+
+    if is_tcp {
+        #[cfg(target_os = "linux")]
+        if let Some(mss) = config.mss {
+            socket.set_tcp_mss(mss)?;
+        }
+
+        if config.tcp_fast_open {
+            apply_tcp_fast_open(socket)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -594,44 +514,22 @@ fn socket_domain_is_v4(socket: &Socket) -> io::Result<bool> {
 }
 
 /// Applies `IP_TOS` (`IPV6_TCLASS` for a v6 socket).
-///
-/// The two families use different levels and options for the same field, and `socket2` has no
-/// portable setter, so this is a direct `setsockopt`.
 fn apply_tos(socket: &Socket, tos: u8) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = socket.as_raw_fd();
-        let v4 = socket_domain_is_v4(socket)?;
-        let (level, option) = if v4 {
-            (libc::IPPROTO_IP, libc::IP_TOS)
-        } else {
-            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-        };
-        let value = libc::c_int::from(tos);
-        // SAFETY: `fd` is a live socket owned by the caller, and `value` is a live `c_int`
-        // whose address is passed with its own length.
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                option,
-                std::ptr::from_ref(&value).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
+    let v4 = socket_domain_is_v4(socket)?;
+    if v4 {
+        socket.set_tos_v4(u32::from(tos))
+    } else {
+        #[cfg(unix)]
+        {
+            socket.set_tclass_v6(u32::from(tos))
         }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (socket, tos);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "IP_TOS is only supported on Unix",
-        ))
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "IPV6_TCLASS is only supported on Unix",
+            ))
+        }
     }
 }
 
@@ -681,6 +579,22 @@ mod tests {
                 .needs_manual_socket()
         );
         assert!(SocketConfig::default().with_tos(0xb8).needs_manual_socket());
+        assert!(
+            SocketConfig::default()
+                .with_recv_buffer_size(65_536)
+                .needs_manual_socket()
+        );
+        assert!(
+            SocketConfig::default()
+                .with_send_buffer_size(65_536)
+                .needs_manual_socket()
+        );
+        assert!(SocketConfig::default().with_mss(1400).needs_manual_socket());
+        assert!(
+            SocketConfig::default()
+                .with_tcp_fast_open(true)
+                .needs_manual_socket()
+        );
     }
 
     #[tokio::test]
@@ -743,7 +657,7 @@ mod tests {
         // configuration claims a device, so `ENODEV` has to surface.
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
         let config = SocketConfig::default().with_bind_device("daer-no-such-device");
-        let error = apply_pre_connect_options(&socket, &config).expect_err("must fail");
+        let error = apply_pre_connect_options(&socket, &config, true).expect_err("must fail");
         assert_eq!(error.raw_os_error(), Some(libc::ENODEV), "{error}");
     }
 }

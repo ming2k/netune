@@ -36,6 +36,8 @@
 //! the harness knows it injected must not pollute the trace the harness is
 //! using to judge real transport behaviour.
 
+use std::future::Future;
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -43,17 +45,21 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Fallback delay cap used when `now + duration` overflows `Instant`.
+const MAX_OVERFLOW_DELAY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// One misbehaviour, positioned by the payload-byte offset it fires at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
     /// Stall for `duration` before delivering further bytes, then continue.
     Delay(Duration),
     /// Deliver at most `per_read` bytes per read while the offset is within
-    /// `span` bytes of the fault's position.
+    /// `span` bytes of the fault's position. A `per_read` of `0` is clamped to
+    /// `1` so a split never fabricates a zero-byte EOF.
     Split {
         /// Number of bytes over which the split cap remains active.
         span: usize,
-        /// Maximum bytes delivered per `poll_read` while active.
+        /// Maximum bytes delivered per `poll_read` while active (minimum 1).
         per_read: usize,
     },
     /// EOF at the offset: the declared body simply stops.
@@ -100,58 +106,69 @@ impl FaultScript {
     /// script's state plus `now`, no task runtime — which is what makes the
     /// ordering rules unit-testable without an executor.
     fn admit(&mut self, now: Instant) -> Admit {
-        // A delay in progress finishes before anything else is considered.
-        if let Some(deadline) = self.delay_until {
-            if now < deadline {
-                return Admit::Wait(deadline);
+        loop {
+            // A delay in progress finishes before anything else is considered.
+            if let Some(deadline) = self.delay_until {
+                if now < deadline {
+                    return Admit::Wait(deadline);
+                }
+                self.delay_until = None;
+                self.next += 1; // the delay has fully fired
             }
-            self.delay_until = None;
-            self.next += 1; // the delay has fully fired
-        }
-        // A split in progress caps reads until its span is delivered.
-        if let Some(budget) = self.split_budget {
-            if self.delivered >= self.split_until {
-                self.split_budget = None;
-            } else {
-                self.split_budget = Some(budget);
-                return Admit::Read(Some(budget));
+            // A split in progress caps reads until its span is delivered.
+            if let Some(budget) = self.split_budget {
+                if self.delivered >= self.split_until {
+                    self.split_budget = None;
+                } else {
+                    let cap = budget.max(1);
+                    self.split_budget = Some(cap);
+                    return Admit::Read(Some(cap));
+                }
             }
-        }
-        // The next fault fires once the flow reaches its offset.
-        let Some((offset, fault)) = self.faults.get(self.next).map(|(o, f)| (*o, f.clone())) else {
-            return Admit::Read(None);
-        };
-        if offset > self.delivered {
-            // Stop this read at the fault's offset. An uncapped read could
-            // deliver past it, and the fault would then fire late, or never
-            // if the stream had nothing more to give.
-            return Admit::Read(Some(offset - self.delivered));
-        }
-        match fault {
-            Fault::Delay(duration) => {
-                self.delay_until = Some(now + duration);
-                self.admit(now)
+            // The next fault fires once the flow reaches its offset.
+            let Some((offset, fault)) = self.faults.get(self.next).map(|(o, f)| (*o, f.clone()))
+            else {
+                return Admit::Read(None);
+            };
+            if offset > self.delivered {
+                // Stop this read at the fault's offset. An uncapped read could
+                // deliver past it, and the fault would then fire late, or never
+                // if the stream had nothing more to give.
+                return Admit::Read(Some(offset - self.delivered));
             }
-            Fault::Split { span, per_read } => {
-                self.next += 1;
-                self.split_budget = Some(per_read);
-                self.split_until = self.delivered + span;
-                Admit::Read(Some(per_read))
-            }
-            Fault::Truncate => {
-                self.next += 1;
-                Admit::Eof
-            }
-            Fault::Reset => {
-                self.next += 1;
-                Admit::Reset
+            match fault {
+                Fault::Delay(duration) => {
+                    let deadline = now
+                        .checked_add(duration)
+                        .or_else(|| now.checked_add(MAX_OVERFLOW_DELAY))
+                        .unwrap_or(now);
+                    self.delay_until = Some(deadline);
+                }
+                Fault::Split { span, per_read } => {
+                    self.next += 1;
+                    if span == 0 {
+                        continue;
+                    }
+                    let cap = per_read.max(1);
+                    self.split_budget = Some(cap);
+                    self.split_until = self.delivered.saturating_add(span);
+                    return Admit::Read(Some(cap));
+                }
+                Fault::Truncate => {
+                    self.next += 1;
+                    return Admit::Eof;
+                }
+                Fault::Reset => {
+                    self.next += 1;
+                    return Admit::Reset;
+                }
             }
         }
     }
 
     /// Record a successful read of `bytes` payload bytes.
     fn delivered(&mut self, bytes: usize) {
-        self.delivered += bytes;
+        self.delivered = self.delivered.saturating_add(bytes);
         // A split whose span has been delivered is finished.
         if self.split_budget.is_some() && self.delivered >= self.split_until {
             self.split_budget = None;
@@ -177,12 +194,17 @@ enum Admit {
 pub struct FaultIo<I> {
     inner: I,
     script: Arc<Mutex<FaultScript>>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<I> FaultIo<I> {
     /// Wrap `inner` with `script`.
     pub fn new(inner: I, script: Arc<Mutex<FaultScript>>) -> Self {
-        Self { inner, script }
+        Self {
+            inner,
+            script,
+            sleep: None,
+        }
     }
 
     /// Recover the wrapped stream.
@@ -210,9 +232,43 @@ impl<I: AsyncRead + Unpin> AsyncRead for FaultIo<I> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let admit = {
-            let mut script = this.script.lock().unwrap_or_else(|e| e.into_inner());
-            script.admit(Instant::now())
+        let mut min_now: Option<Instant> = None;
+        let admit = loop {
+            let mut now = tokio::time::Instant::now().into_std();
+            if let Some(floor) = min_now {
+                now = now.max(floor);
+            }
+            let admit = {
+                let mut script = this.script.lock().unwrap_or_else(|e| e.into_inner());
+                script.admit(now)
+            };
+            match admit {
+                Admit::Wait(deadline) => {
+                    let target = tokio::time::Instant::from_std(deadline);
+                    let sleep = match this.sleep.as_mut() {
+                        Some(sleep) => {
+                            if sleep.deadline() != target {
+                                sleep.as_mut().reset(target);
+                            }
+                            sleep
+                        }
+                        None => this
+                            .sleep
+                            .insert(Box::pin(tokio::time::sleep_until(target))),
+                    };
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => {
+                            this.sleep = None;
+                            min_now = Some(deadline);
+                        }
+                    }
+                }
+                other => {
+                    this.sleep = None;
+                    break other;
+                }
+            }
         };
         match admit {
             Admit::Reset => {
@@ -223,10 +279,7 @@ impl<I: AsyncRead + Unpin> AsyncRead for FaultIo<I> {
             }
             // Zero-byte read = EOF, the same signal a half-closed peer gives.
             Admit::Eof => return Poll::Ready(Ok(())),
-            Admit::Wait(deadline) => {
-                wake_at(deadline, cx);
-                return Poll::Pending;
-            }
+            Admit::Wait(_) => unreachable!("wait handled above"),
             Admit::Read(Some(cap)) if cap < buf.remaining() => {
                 // Read into a smaller buffer to enforce the split, then
                 // advance the caller's buffer by what arrived.
@@ -261,6 +314,18 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for FaultIo<I> {
         Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
@@ -268,17 +333,6 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for FaultIo<I> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
-}
-
-/// Register the waker to run again at `deadline`. `tokio::time::sleep`
-/// cannot be awaited from inside a `poll_*`, so a one-shot timer task wakes
-/// the reader — spawned only on the faulted path, never on clean bytes.
-fn wake_at(deadline: Instant, cx: &mut Context<'_>) {
-    let waker = cx.waker().clone();
-    tokio::spawn(async move {
-        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-        waker.wake();
-    });
 }
 
 #[cfg(test)]

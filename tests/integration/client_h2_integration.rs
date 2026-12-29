@@ -6,8 +6,6 @@
 //! is returned, whether body chunks arrive incrementally, and whether a finished
 //! exchange returns the negotiated connection to the pool.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

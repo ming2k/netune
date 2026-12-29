@@ -4,27 +4,19 @@
 //! is that the public failure boundary returns a registered diagnostic and a
 //! trace id even when the caller selected `Observation::Off`.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use http::Method;
 use netune::{
     AttemptError, Client, ClientConfig, Observation, Pool, RequestHead, Target, TcpConnector,
     TraceConfig,
 };
 use netune_trace::Outcome;
+use test_support::net::closed_address;
 
 fn expect_failure(result: Result<netune::Response, AttemptError>) -> AttemptError {
     match result {
         Ok(_) => panic!("the port is closed, so the attempt must fail"),
         Err(error) => error,
     }
-}
-
-fn closed_address() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
-    let address = listener.local_addr().expect("local address");
-    drop(listener);
-    address.to_string()
 }
 
 #[tokio::test]

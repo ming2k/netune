@@ -151,6 +151,58 @@ fn supported_versions_takes_the_maximum() {
     assert_eq!(hello.supported_versions_max, Some(0x0304));
 }
 
+#[test]
+fn parsing_ignores_trailing_bytes_past_message_length() {
+    // A valid extension-free ClientHello followed by bytes that look like an
+    // extensions block; msg_len stops before those trailing bytes, so they must
+    // not be parsed as extensions.
+    let mut bytes = hello_bytes(&[]);
+    bytes.extend_from_slice(&[
+        0x00, 0x06, // fake extension block length
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, // fake SNI extension
+    ]);
+    let hello = ClientHello::parse(&bytes).expect("valid hello with trailing data");
+    assert!(hello.extensions.is_empty());
+    assert!(!hello.has_sni);
+}
+
+#[test]
+fn ja4_caps_cipher_and_extension_counts_at_99() {
+    let mut hello = minimal_hello(0x0303, Some(0x0304));
+    // Pick 120 non-GREASE cipher suites and 110 non-GREASE extensions.
+    hello.cipher_suites = (0x0100u16..0x0300)
+        .filter(|&c| !is_grease(c))
+        .take(120)
+        .collect();
+    hello.extensions = (0x0100u16..0x0300)
+        .filter(|&e| !is_grease(e))
+        .take(110)
+        .collect();
+
+    let result = ja4(&hello);
+    assert_eq!(result.cipher_count, 120);
+    assert_eq!(result.extension_count, 110);
+    let a = result.fingerprint.split('_').next().expect("a section");
+    assert_eq!(a, "t13d9999h2");
+}
+
+#[test]
+fn ja4_empty_or_grease_only_ciphers_hash_to_zeroes() {
+    let mut empty = minimal_hello(0x0303, Some(0x0304));
+    empty.cipher_suites.clear();
+    let empty_ja4 = ja4(&empty);
+    let parts: Vec<&str> = empty_ja4.fingerprint.split('_').collect();
+    assert_eq!(parts[0], "t13d0009h2");
+    assert_eq!(parts[1], "000000000000");
+
+    let mut grease_only = minimal_hello(0x0303, Some(0x0304));
+    grease_only.cipher_suites = vec![0x0A0A, 0x1A1A, 0xFAFA];
+    let grease_ja4 = ja4(&grease_only);
+    let grease_parts: Vec<&str> = grease_ja4.fingerprint.split('_').collect();
+    assert_eq!(grease_parts[0], "t13d0009h2");
+    assert_eq!(grease_parts[1], "000000000000");
+}
+
 // -- helpers ----------------------------------------------------------
 
 /// The FoxIO worked example as structured fields (see the doc's cipher

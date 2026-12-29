@@ -85,6 +85,22 @@ impl RequestHead {
     }
 }
 
+/// Validate a raw wire header `(name, value)` pair before serialization.
+///
+/// Rejects empty names, colons, CR, LF, NUL, non-token bytes in header names
+/// (RFC 9110 §5.6.2), and CR, LF, NUL, or control bytes outside HTAB in header
+/// values (RFC 9110 §5.5) so CRLF / header injection is impossible.
+pub(crate) fn validate_raw_header(name: &str, value: &str) -> Result<(), crate::HttpError> {
+    if name.is_empty() || !name.bytes().all(crate::stream::is_tchar) {
+        return Err(crate::HttpError::Protocol("invalid raw header name"));
+    }
+    // Reject NUL, CR, LF, all other C0 control bytes outside HTAB, and DEL.
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+        return Err(crate::HttpError::Protocol("invalid raw header value"));
+    }
+    Ok(())
+}
+
 /// How a message body is framed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

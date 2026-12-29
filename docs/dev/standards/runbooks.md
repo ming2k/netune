@@ -1,7 +1,7 @@
 # Subsystem Runbook & Playbook Standards
 
 This document establishes the standards for authoring, structuring, and
-maintaining subsystem runbooks and diagnostic playbooks under `docs/dev/runbooks/`.
+maintaining subsystem runbooks and diagnostic playbooks under `docs/dev/guides/runbooks/`.
 
 ---
 
@@ -24,7 +24,7 @@ blackholes, proxy authentication quirks, packet inspection filters with
 | :--- | :--- | :--- | :--- |
 | **Explanation** | Conceptual understanding | High-level architecture, protocol state machines, timing and trace models. | `docs/explanation/` |
 | **ADR** | Decision contracts | Why a protocol architecture or design boundary was chosen, rejected alternatives, trade-offs. | `docs/adr/` |
-| **Runbook** | Operational execution | Wire quirks registries, diagnostic commands, packet capture recipes, A/B isolation steps. | `docs/dev/runbooks/` |
+| **Runbook** | Operational execution | Wire quirks registries, diagnostic commands, packet capture recipes, A/B isolation steps. | `docs/dev/guides/runbooks/` |
 | **Postmortem** | Failure retrospective | Blameless timeline and defense-in-depth analysis of major transport or session failures. | `docs/dev/postmortems/` |
 
 ---
@@ -47,28 +47,26 @@ blackholes, proxy authentication quirks, packet inspection filters with
 
 ## 3. Standard Runbook Structure
 
-Every subsystem runbook under `docs/dev/runbooks/` must follow this structure:
+Every subsystem runbook under `docs/dev/guides/runbooks/` must include the four
+required H2 sections enforced by `DOC-016`:
 
-### 1. Target Subsystem & Reference Environment
+### `## Target Subsystem & Reference Environment`
 - Kernel, socket, and privilege baselines (e.g. `CAP_NET_RAW` for `netune-probe`, SO_BINDTODEVICE requirements).
 - External tools and network topologies required (e.g. `tcpdump`, `tshark`, loopback mock servers, upstream proxies).
 - Active feature gates (e.g. `--features inject`).
 
-### 2. Core Protocol Rules & Invariants
+### `## Core Protocol Rules & Invariants`
 - Summary of non-negotiable operational invariants (e.g. confinement checks before connect, no pooling of WebSocket sockets, unidirectional orchestrator constraints).
 - Pointers to governing ADRs and architecture specifications.
 
-### 3. Wire / Middlebox / Vendor Quirks Registry
-- Known behaviors, anomalies, and edge cases of specific middleboxes, TLS endpoints, HTTP/2 peers, or proxy daemons.
-- Concrete defensive mechanisms or byte-level mitigations implemented in code.
-
-### 4. Diagnostic Playbook & Verification Recipes
+### `## Diagnostic Playbook`
 - Step-by-step commands to reproduce, inspect, and verify transport behavior.
 - Local mock/loopback recipes (no external network required).
 - Packet capture filters and trace event inspection recipes (`TraceSink`, `EventLog`).
 - Fast failure classification (symptom -> root cause -> verified fix).
+- Where a subsystem has recurring middlebox or peer anomalies, add a `### Wire / Middlebox / Vendor Quirks` subsection with concrete byte-level mitigations.
 
-### 5. Do-Not-Regress Checklist
+### `## Do-Not-Regress Checklist`
 - Explicit, verifiable checks that must pass before delivering changes to the subsystem.
 
 ---

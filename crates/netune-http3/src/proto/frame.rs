@@ -72,6 +72,9 @@ pub enum FrameError {
     /// Decoding a `SETTINGS` frame payload failed.
     #[error("invalid SETTINGS frame: {0}")]
     Settings(#[from] SettingsError),
+    /// An HTTP/2-reserved frame type was received on HTTP/3 (RFC 9114 §7.2.8).
+    #[error("HTTP/2-reserved frame type 0x{0:x} is forbidden in HTTP/3")]
+    ReservedFrame(u64),
     /// The underlying stream read or write failed.
     #[error("HTTP/3 stream read failed: {0}")]
     Io(String),
@@ -107,6 +110,11 @@ pub async fn read_frame<R: FrameRead + Unpin>(
 
     if ty == frame_type::DATA {
         return Ok(Some(Frame::Data(len)));
+    }
+    // RFC 9114 §7.2.8: HTTP/2 frame types 0x02, 0x06, 0x08, 0x09 are reserved
+    // and MUST be treated as H3_FRAME_UNEXPECTED.
+    if matches!(ty, 0x02 | 0x06 | 0x08 | 0x09) {
+        return Err(FrameError::ReservedFrame(ty));
     }
 
     let known_payload = matches!(
@@ -195,17 +203,23 @@ pub(crate) async fn read_varint<R: FrameRead + Unpin>(
 }
 
 async fn read_exact<R: FrameRead + Unpin>(reader: &mut R, len: usize) -> Result<Bytes, FrameError> {
-    let mut payload = BytesMut::zeroed(len);
-    let mut filled = 0;
-    while filled < len {
+    if len == 0 {
+        return Ok(Bytes::new());
+    }
+    // Cap initial reservation to avoid OOM amplification on an unauthenticated
+    // multi-megabyte declared length before the peer sends payload bytes.
+    let mut payload = BytesMut::with_capacity(len.min(64 * 1024));
+    let mut scratch = [0u8; 8192];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(scratch.len());
         let read = reader
-            .read(&mut payload[filled..])
+            .read(&mut scratch[..want])
             .await?
             .ok_or(FrameError::UnexpectedEnd)?;
         if read == 0 {
             return Err(FrameError::UnexpectedEnd);
         }
-        filled += read;
+        payload.extend_from_slice(&scratch[..read]);
     }
     Ok(payload.freeze())
 }
@@ -249,7 +263,9 @@ pub async fn write_settings<W: FrameWrite + Unpin>(
     settings: &Settings,
 ) -> Result<(), FrameError> {
     let mut frame = BytesMut::new();
-    settings.encode(&mut frame);
+    settings
+        .try_encode(&mut frame)
+        .map_err(|_| FrameError::VarInt)?;
     writer.write_all(&frame).await
 }
 

@@ -228,6 +228,177 @@ fn seq_and_ack_are_independent_dials() {
     }
 }
 
+#[test]
+fn built_ethernet_header_places_destination_mac_before_source_mac() {
+    let forged = spec();
+    let bytes = build_ethernet_ipv4_tcp(&forged);
+    assert_eq!(&bytes[0..6], &forged.destination_mac);
+    assert_eq!(&bytes[6..12], &forged.source_mac);
+    assert_eq!(&bytes[12..14], &ETHERTYPE_IPV4.to_be_bytes());
+}
+
+#[test]
+fn ipv4_more_fragments_bit_is_rejected_while_dont_fragment_is_accepted() {
+    let mut mf = frame(
+        ([10, 0, 0, 1], 443),
+        ([10, 0, 0, 2], 51_234),
+        FLAG_ACK,
+        b"hi",
+    );
+    // MF = 1, fragment offset = 0 (first fragment).
+    mf[ETH_HEADER_LEN + 6] = 0x20;
+    mf[ETH_HEADER_LEN + 7] = 0x00;
+    assert_eq!(parse_ethernet_ipv4_tcp(&mf), None);
+
+    // DF = 1, MF = 1, fragment offset = 0.
+    mf[ETH_HEADER_LEN + 6] = 0x60;
+    assert_eq!(parse_ethernet_ipv4_tcp(&mf), None);
+
+    // DF = 1, MF = 0, fragment offset = 0 (normal unfragmented packet).
+    mf[ETH_HEADER_LEN + 6] = 0x40;
+    let parsed = parse_ethernet_ipv4_tcp(&mf).expect("DF-only frame must parse");
+    assert_eq!(parsed.payload_len, 2);
+}
+
+#[test]
+fn malformed_ip_total_len_is_rejected() {
+    for bad_total_len in [0u16, 10, 19, 20, 39] {
+        let mut bytes = frame(
+            ([10, 0, 0, 1], 443),
+            ([10, 0, 0, 2], 51_234),
+            FLAG_ACK,
+            b"hi",
+        );
+        bytes[ETH_HEADER_LEN + 2..ETH_HEADER_LEN + 4].copy_from_slice(&bad_total_len.to_be_bytes());
+        assert_eq!(
+            parse_ethernet_ipv4_tcp(&bytes),
+            None,
+            "total_len={bad_total_len} must be rejected"
+        );
+    }
+
+    // TCP data offset = 24 bytes -> header_len + data_offset = 44; total_len = 40 must fail.
+    let mut with_opts = frame(
+        ([10, 0, 0, 1], 443),
+        ([10, 0, 0, 2], 51_234),
+        FLAG_ACK,
+        b"1234",
+    );
+    with_opts[ETH_HEADER_LEN + 20 + 12] = 0x60; // 24-byte TCP header
+    with_opts[ETH_HEADER_LEN + 2..ETH_HEADER_LEN + 4].copy_from_slice(&40u16.to_be_bytes());
+    assert_eq!(parse_ethernet_ipv4_tcp(&with_opts), None);
+}
+
+#[test]
+fn ipv4_checksum_ok_rejects_short_and_odd_length_headers() {
+    assert!(!ipv4_checksum_ok(&[]));
+    assert!(!ipv4_checksum_ok(&[0xFF, 0xFF]));
+    assert!(!ipv4_checksum_ok(&[0xFF; 18]));
+
+    let bytes = build_ethernet_ipv4_tcp(&spec());
+    let mut odd_header = bytes[ETH_HEADER_LEN..ETH_HEADER_LEN + 20].to_vec();
+    assert!(ipv4_checksum_ok(&odd_header));
+    odd_header.push(0x00);
+    assert!(!ipv4_checksum_ok(&odd_header));
+}
+
+#[test]
+fn built_frames_carry_valid_rfc9293_tcp_checksums() {
+    for payload in [b"" as &[u8], b"data: forged\n\n", b"abc"] {
+        let mut forged = spec();
+        forged.flags = if payload.is_empty() {
+            FLAG_RST | FLAG_ACK
+        } else {
+            FLAG_PSH | FLAG_ACK
+        };
+        forged.payload = payload;
+        let bytes = build_ethernet_ipv4_tcp(&forged);
+        let tcp = &bytes[ETH_HEADER_LEN + 20..];
+        assert!(
+            tcp_checksum_ok(forged.source.0, forged.destination.0, tcp),
+            "TCP checksum must verify for payload len {}",
+            payload.len()
+        );
+        // Corrupting the pseudo-header IP must fail verification.
+        assert!(!tcp_checksum_ok([127, 0, 0, 2], forged.destination.0, tcp));
+
+        // Corrupting a TCP byte must fail verification.
+        let mut corrupted = tcp.to_vec();
+        corrupted[13] ^= 0x01;
+        assert!(!tcp_checksum_ok(
+            forged.source.0,
+            forged.destination.0,
+            &corrupted
+        ));
+    }
+
+    // Odd payload byte mutation must also be caught.
+    let mut odd = spec();
+    odd.flags = FLAG_PSH | FLAG_ACK;
+    odd.payload = b"abc";
+    let mut bytes = build_ethernet_ipv4_tcp(&odd);
+    *bytes.last_mut().unwrap() ^= 0x01;
+    let tcp = &bytes[ETH_HEADER_LEN + 20..];
+    assert!(!tcp_checksum_ok(odd.source.0, odd.destination.0, tcp));
+}
+
+#[test]
+fn oversized_payload_never_silently_wraps_ipv4_total_len() {
+    static OVERSIZED: [u8; MAX_IPV4_TCP_PAYLOAD + 100] = [0xAB; MAX_IPV4_TCP_PAYLOAD + 100];
+    static EXACT_MAX: [u8; MAX_IPV4_TCP_PAYLOAD] = [0xCD; MAX_IPV4_TCP_PAYLOAD];
+
+    let mut oversized_spec = spec();
+    oversized_spec.flags = FLAG_PSH | FLAG_ACK;
+    oversized_spec.payload = &OVERSIZED;
+    assert_eq!(try_build_ethernet_ipv4_tcp(&oversized_spec), None);
+
+    let clamped = build_ethernet_ipv4_tcp(&oversized_spec);
+    let ip_total_len =
+        u16::from_be_bytes([clamped[ETH_HEADER_LEN + 2], clamped[ETH_HEADER_LEN + 3]]);
+    assert_eq!(ip_total_len, u16::MAX);
+    assert!(ipv4_checksum_ok(
+        &clamped[ETH_HEADER_LEN..ETH_HEADER_LEN + 20]
+    ));
+    assert!(tcp_checksum_ok(
+        oversized_spec.source.0,
+        oversized_spec.destination.0,
+        &clamped[ETH_HEADER_LEN + 20..]
+    ));
+    let parsed = parse_ethernet_ipv4_tcp(&clamped).expect("clamped frame parses");
+    assert_eq!(parsed.payload_len, MAX_IPV4_TCP_PAYLOAD as u32);
+
+    let mut max_spec = spec();
+    max_spec.flags = FLAG_PSH | FLAG_ACK;
+    max_spec.payload = &EXACT_MAX;
+    let built = try_build_ethernet_ipv4_tcp(&max_spec).expect("exact max payload succeeds");
+    assert_eq!(
+        parse_ethernet_ipv4_tcp(&built).expect("parse").payload_len,
+        MAX_IPV4_TCP_PAYLOAD as u32
+    );
+}
+
+#[test]
+fn segment_predicates_match_tcp_segment() {
+    let bare = crate::Segment {
+        at_ns: 0,
+        outbound: true,
+        payload_len: 0,
+        flags: FLAG_ACK,
+        seq: 1,
+        ack: 2,
+    };
+    assert!(bare.is_bare_ack());
+    assert!(!bare.carries_data());
+
+    let data = crate::Segment {
+        payload_len: 5,
+        flags: FLAG_PSH | FLAG_ACK,
+        ..bare
+    };
+    assert!(data.carries_data());
+    assert!(!data.is_bare_ack());
+}
+
 // The privilege gate is structural, not a test: `Capture::send_frame`
 // exists only under `--features inject`, so the default build has no
 // transmit path to call. `cargo build` (no features) + `cargo build

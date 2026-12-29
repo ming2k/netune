@@ -35,7 +35,7 @@ impl std::fmt::Debug for H3ServerConnection {
 impl H3ServerConnection {
     /// Start HTTP/3 on an accepted QUIC connection.
     pub async fn new(
-        connection: netune_quic::owned::Connection,
+        connection: netune_quic::Connection,
         settings: &H3SettingsProfile,
     ) -> Result<Self, H3Error> {
         settings
@@ -139,10 +139,10 @@ impl H3ServerConnection {
                 Err(error)
             }
             // A malformed or over-large request head is a stream error: reset
-            // the stream and keep the QUIC connection available to its other
-            // streams.
+            // the stream with H3_MESSAGE_ERROR (RFC 9114 §4.1.2) and keep the
+            // QUIC connection available to its other streams.
             Ok(Err(_)) => {
-                stream.cancel_body();
+                stream.reset_with(crate::proto::code::error_code::H3_MESSAGE_ERROR);
                 Ok(None)
             }
             Err(_) => {
@@ -233,8 +233,8 @@ impl H3ServerStream {
         self.stream.id()
     }
 
-    /// The underlying owned QUIC connection.
-    pub fn quic_connection(&self) -> &netune_quic::owned::Connection {
+    /// The underlying QUIC connection.
+    pub fn quic_connection(&self) -> &netune_quic::Connection {
         &self.stream.shared().connection
     }
 

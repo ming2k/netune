@@ -293,7 +293,18 @@ pub fn decode_request(fields: &[HeaderField]) -> Result<Request<()>, HeaderError
     if protocol.is_some() && !is_connect {
         return Err(HeaderError::UnexpectedPseudo(":protocol"));
     }
-    if !is_connect || protocol.is_some() {
+    if is_connect && protocol.is_none() {
+        // RFC 9114 §4.4: plain CONNECT MUST omit :scheme and :path and MUST include :authority.
+        if scheme.is_some() {
+            return Err(HeaderError::UnexpectedPseudo(":scheme"));
+        }
+        if path.is_some() {
+            return Err(HeaderError::UnexpectedPseudo(":path"));
+        }
+        if authority.is_none() {
+            return Err(HeaderError::MissingPseudo(":authority"));
+        }
+    } else {
         if scheme.is_none() {
             return Err(HeaderError::MissingPseudo(":scheme"));
         }
@@ -302,19 +313,22 @@ pub fn decode_request(fields: &[HeaderField]) -> Result<Request<()>, HeaderError
         }
     }
 
-    if authority.is_none() {
-        authority = headers
-            .get(HOST)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| Authority::try_from(value).map_err(|_| HeaderError::InvalidValue))
-            .transpose()?;
-    } else if let Some(host) = headers.get(HOST) {
-        let host = host.to_str().map_err(|_| HeaderError::InvalidValue)?;
-        if authority
-            .as_ref()
-            .is_some_and(|value| value.as_str() != host)
-        {
-            return Err(HeaderError::ContradictedAuthority);
+    let mut host_values = headers.get_all(HOST).iter();
+    if let Some(first_host) = host_values.next() {
+        let first_str = first_host.to_str().map_err(|_| HeaderError::InvalidValue)?;
+        let first_auth = Authority::try_from(first_str).map_err(|_| HeaderError::InvalidValue)?;
+        for extra_host in host_values {
+            let extra_str = extra_host.to_str().map_err(|_| HeaderError::InvalidValue)?;
+            if !extra_str.eq_ignore_ascii_case(first_str) {
+                return Err(HeaderError::ContradictedAuthority);
+            }
+        }
+        if let Some(existing) = &authority {
+            if !existing.as_str().eq_ignore_ascii_case(first_str) {
+                return Err(HeaderError::ContradictedAuthority);
+            }
+        } else {
+            authority = Some(first_auth);
         }
     }
 
@@ -375,9 +389,11 @@ pub fn decode_response(fields: &[HeaderField]) -> Result<Response<()>, HeaderErr
                             .map_err(|_| HeaderError::InvalidValue)?,
                     )?;
                 }
-                b":method" | b":scheme" | b":authority" | b":path" | b":protocol" => {
-                    return Err(HeaderError::UnexpectedPseudo(":status"));
-                }
+                b":method" => return Err(HeaderError::UnexpectedPseudo(":method")),
+                b":scheme" => return Err(HeaderError::UnexpectedPseudo(":scheme")),
+                b":authority" => return Err(HeaderError::UnexpectedPseudo(":authority")),
+                b":path" => return Err(HeaderError::UnexpectedPseudo(":path")),
+                b":protocol" => return Err(HeaderError::UnexpectedPseudo(":protocol")),
                 _ => return Err(HeaderError::InvalidName),
             }
         } else {
@@ -403,7 +419,15 @@ pub fn decode_trailers(fields: &[HeaderField]) -> Result<HeaderMap, HeaderError>
     let mut headers = HeaderMap::new();
     for field in fields {
         if field.name.first() == Some(&b':') {
-            return Err(HeaderError::UnexpectedPseudo(":status"));
+            return Err(match field.name.as_slice() {
+                b":status" => HeaderError::UnexpectedPseudo(":status"),
+                b":method" => HeaderError::UnexpectedPseudo(":method"),
+                b":scheme" => HeaderError::UnexpectedPseudo(":scheme"),
+                b":authority" => HeaderError::UnexpectedPseudo(":authority"),
+                b":path" => HeaderError::UnexpectedPseudo(":path"),
+                b":protocol" => HeaderError::UnexpectedPseudo(":protocol"),
+                _ => HeaderError::InvalidName,
+            });
         }
         insert_regular(&mut headers, field)?;
     }

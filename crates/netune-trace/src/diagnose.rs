@@ -9,7 +9,7 @@ use std::fmt;
 
 use crate::diagnostic::{
     DiagnosticCode, DiagnosticLevel, DiagnosticPhase, DiagnosticRecord, DiagnosticTable,
-    RetryVerdict,
+    RetryVerdict, Sensitivity,
 };
 use crate::event::EventKind;
 use crate::log::EventLog;
@@ -68,15 +68,17 @@ impl Diagnosis {
                 "  code: {} ({:?}, {:?})\n",
                 terminal.code, terminal.level, terminal.retry
             ));
-            if !terminal.message.is_empty() {
+            if !terminal.message.is_empty() && terminal.message_sensitivity != Sensitivity::Secret {
                 out.push_str(&format!("  message: {}\n", terminal.message));
             }
             for field in &terminal.fields {
-                if field.sensitivity != crate::diagnostic::Sensitivity::Secret {
+                if field.sensitivity != Sensitivity::Secret {
                     out.push_str(&format!("  {}: {}\n", field.key, field.value));
                 }
             }
-            if let Some(cause) = &terminal.cause {
+            if let Some(cause) = &terminal.cause
+                && terminal.cause_sensitivity != Sensitivity::Secret
+            {
                 out.push_str(&format!("  cause: {cause}\n"));
             }
         } else {
@@ -109,12 +111,18 @@ pub fn diagnose(
     let mut last_phase = DiagnosticPhase::Dispatch;
     let mut last_error: Option<(DiagnosticCode, u32)> = None;
     let mut completed = false;
+    let mut saw_retry = false;
 
     for event in log.iter() {
         last_phase = phase_of(event.kind).unwrap_or(last_phase);
         match event.kind {
             EventKind::Error => {
                 last_error = Some((DiagnosticCode::from_raw(event.a), event.b));
+            }
+            EventKind::Retry => {
+                last_error = None;
+                completed = false;
+                saw_retry = true;
             }
             EventKind::Validated | EventKind::ResponseEnd | EventKind::H3Finished => {
                 completed = true;
@@ -132,8 +140,13 @@ pub fn diagnose(
         })
         // A disabled timeline has no `Error` event, but its diagnostic table is
         // still the record of the failure. Evidence is not a function of the
-        // observation tier.
-        .or_else(|| diagnostics.last_error().cloned());
+        // observation tier. Do not resurrect an earlier attempt's error after a
+        // retry cleared it or after the timeline proved completion.
+        .or_else(|| {
+            (!saw_retry && !completed)
+                .then(|| diagnostics.last_error().cloned())
+                .flatten()
+        });
 
     let outcome = if terminal.is_some() {
         Outcome::Failed
@@ -176,53 +189,53 @@ pub fn diagnose(
 }
 
 fn phase_of(kind: EventKind) -> Option<DiagnosticPhase> {
-    // A diagnostic does not name the phase it happened in; the last transport
-    // event before it does. Reporting `Unknown` here would erase that fact.
-    if kind == EventKind::Error || kind == EventKind::Note {
-        return None;
-    }
-    Some(match kind {
-        EventKind::Dispatch | EventKind::Retry => DiagnosticPhase::Dispatch,
-        EventKind::DnsStart | EventKind::DnsEnd => DiagnosticPhase::Dns,
-        EventKind::TcpStart | EventKind::TcpEnd => DiagnosticPhase::Tcp,
-        EventKind::TlsStart | EventKind::TlsEnd | EventKind::TlsInfo => DiagnosticPhase::Tls,
-        EventKind::ProxyTunnel => DiagnosticPhase::Proxy,
-        EventKind::ConnectReused | EventKind::ConnectStaleDiscarded => DiagnosticPhase::Pool,
-        EventKind::RequestWriteStart | EventKind::RequestWriteEnd => DiagnosticPhase::Request,
+    // Byte-path I/O, socket telemetry, bookkeeping and diagnostics can occur
+    // inside any phase; preserve the enclosing transport phase rather than
+    // overwriting it.
+    match kind {
+        EventKind::Dispatch | EventKind::Retry | EventKind::Redirect => {
+            Some(DiagnosticPhase::Dispatch)
+        }
+        EventKind::DnsStart | EventKind::DnsEnd => Some(DiagnosticPhase::Dns),
+        EventKind::TcpStart | EventKind::TcpEnd => Some(DiagnosticPhase::Tcp),
+        EventKind::TlsStart | EventKind::TlsEnd | EventKind::TlsInfo => Some(DiagnosticPhase::Tls),
+        EventKind::ProxyTunnel => Some(DiagnosticPhase::Proxy),
+        EventKind::ConnectReused | EventKind::ConnectStaleDiscarded => Some(DiagnosticPhase::Pool),
+        EventKind::RequestWriteStart | EventKind::RequestWriteEnd => Some(DiagnosticPhase::Request),
         EventKind::HeadComplete
         | EventKind::BodyStart
         | EventKind::ChunkBoundary
         | EventKind::Trailers
         | EventKind::BodyEnd
-        | EventKind::Read
-        | EventKind::Write
-        | EventKind::Segment
         | EventKind::ProtocolFrame
         | EventKind::Payload
-        | EventKind::Validated
-        | EventKind::TcpInfo
-        | EventKind::Redirect
-        | EventKind::UdpOpen
-        | EventKind::UdpDatagram => DiagnosticPhase::Response,
-        EventKind::WsFrame => DiagnosticPhase::WebSocket,
+        | EventKind::Validated => Some(DiagnosticPhase::Response),
+        EventKind::WsFrame => Some(DiagnosticPhase::WebSocket),
         EventKind::QuicStart | EventKind::QuicEnd | EventKind::QuicStreamOpen => {
-            DiagnosticPhase::Quic
+            Some(DiagnosticPhase::Quic)
         }
         EventKind::H3StreamStart | EventKind::H3HeadComplete | EventKind::H3Finished => {
-            DiagnosticPhase::Http3
+            Some(DiagnosticPhase::Http3)
         }
-        EventKind::IngressDispatch => DiagnosticPhase::Listener,
-        EventKind::IngressTlsEnd => DiagnosticPhase::Tls,
+        EventKind::IngressDispatch => Some(DiagnosticPhase::Listener),
+        EventKind::IngressTlsEnd => Some(DiagnosticPhase::Tls),
         EventKind::RequestHeadComplete
         | EventKind::RequestBodyStart
-        | EventKind::RequestBodyEnd => DiagnosticPhase::Request,
-        EventKind::HandlerStart | EventKind::HandlerEnd => DiagnosticPhase::Server,
+        | EventKind::RequestBodyEnd => Some(DiagnosticPhase::Request),
+        EventKind::HandlerStart | EventKind::HandlerEnd => Some(DiagnosticPhase::Server),
         EventKind::ResponseHeadSent | EventKind::ResponseChunkSent | EventKind::ResponseEnd => {
-            DiagnosticPhase::Response
+            Some(DiagnosticPhase::Response)
         }
-        EventKind::TimeJump | EventKind::DiagnosticDropped => DiagnosticPhase::Trace,
-        EventKind::Error | EventKind::Note => DiagnosticPhase::Unknown,
-    })
+        EventKind::UdpOpen | EventKind::UdpDatagram => Some(DiagnosticPhase::Unknown),
+        EventKind::Read
+        | EventKind::Write
+        | EventKind::Segment
+        | EventKind::TcpInfo
+        | EventKind::TimeJump
+        | EventKind::DiagnosticDropped
+        | EventKind::Error
+        | EventKind::Note => None,
+    }
 }
 
 fn next_checks(code: Option<DiagnosticCode>, phase: DiagnosticPhase) -> Vec<String> {
@@ -348,5 +361,148 @@ mod tests {
         log.push_at(1, EventKind::Validated, 0, 0);
         let diagnosis = diagnose(&meta(), Fidelity::l1(), &log, &DiagnosticTable::default());
         assert_eq!(diagnosis.outcome, Outcome::Succeeded);
+    }
+
+    #[test]
+    fn render_text_redacts_secret_message_cause_and_fields() {
+        let mut log = EventLog::with_capacity(8);
+        log.push_at(0, EventKind::Dispatch, 0, 0);
+        let mut diagnostics = DiagnosticTable::default();
+        let sequence = diagnostics.push(
+            DiagnosticRecord::new(DiagnosticCode::EGRESS_PROXY_FAILED)
+                .with_secret_message("secret-proxy-token-msg")
+                .with_secret_cause("secret-proxy-password-cause")
+                .with_secret_field("authorization", "Bearer top-secret")
+                .with_public_field("authority", "proxy.example.invalid:8080"),
+        );
+        log.push_at(
+            1,
+            EventKind::Error,
+            DiagnosticCode::EGRESS_PROXY_FAILED.raw(),
+            sequence,
+        );
+
+        let diagnosis = diagnose(&meta(), Fidelity::l0(), &log, &diagnostics);
+        let rendered = diagnosis.render_text();
+        assert!(
+            rendered.contains("proxy.example.invalid:8080"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("secret-proxy-token-msg"), "{rendered}");
+        assert!(
+            !rendered.contains("secret-proxy-password-cause"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Bearer top-secret"), "{rendered}");
+        assert!(!rendered.contains("  message:"), "{rendered}");
+        assert!(!rendered.contains("  cause:"), "{rendered}");
+    }
+
+    #[test]
+    fn retry_clears_previous_error_when_later_attempt_succeeds() {
+        let mut log = EventLog::with_capacity(16);
+        log.push_at(0, EventKind::Dispatch, 0, 0);
+        log.push_at(1, EventKind::TcpStart, 0, 0);
+        let mut diagnostics = DiagnosticTable::default();
+        let sequence = diagnostics
+            .push(DiagnosticRecord::new(DiagnosticCode::EGRESS_TCP_FAILED).with_message("reset"));
+        log.push_at(
+            2,
+            EventKind::Error,
+            DiagnosticCode::EGRESS_TCP_FAILED.raw(),
+            sequence,
+        );
+        log.push_at(3, EventKind::Retry, 2, 0);
+        log.push_at(4, EventKind::TcpStart, 0, 0);
+        log.push_at(5, EventKind::TcpEnd, 0, 0);
+        log.push_at(6, EventKind::HeadComplete, 0, 0);
+        log.push_at(7, EventKind::Validated, 0, 0);
+
+        let diagnosis = diagnose(&meta(), Fidelity::l1(), &log, &diagnostics);
+        assert_eq!(diagnosis.outcome, Outcome::Succeeded);
+        assert!(diagnosis.terminal.is_none());
+        assert_eq!(diagnosis.last_phase, DiagnosticPhase::Response);
+    }
+
+    #[test]
+    fn retry_without_completion_or_second_error_is_incomplete() {
+        let mut log = EventLog::with_capacity(16);
+        log.push_at(0, EventKind::Dispatch, 0, 0);
+        let mut diagnostics = DiagnosticTable::default();
+        let sequence = diagnostics
+            .push(DiagnosticRecord::new(DiagnosticCode::EGRESS_TCP_FAILED).with_message("reset"));
+        log.push_at(
+            1,
+            EventKind::Error,
+            DiagnosticCode::EGRESS_TCP_FAILED.raw(),
+            sequence,
+        );
+        log.push_at(2, EventKind::Retry, 2, 0);
+        log.push_at(3, EventKind::TcpStart, 0, 0);
+
+        let diagnosis = diagnose(&meta(), Fidelity::l1(), &log, &diagnostics);
+        assert_eq!(diagnosis.outcome, Outcome::Incomplete);
+        assert!(diagnosis.terminal.is_none());
+        assert_eq!(diagnosis.last_phase, DiagnosticPhase::Tcp);
+    }
+
+    #[test]
+    fn byte_io_tcp_info_udp_and_redirect_do_not_misclassify_as_response() {
+        // Write + TcpInfo during request upload stays in Request phase.
+        let mut req_log = EventLog::with_capacity(16);
+        req_log.push_at(0, EventKind::Dispatch, 0, 0);
+        req_log.push_at(1, EventKind::RequestWriteStart, 0, 0);
+        req_log.push_at(2, EventKind::Write, 512, 0);
+        req_log.push_at(3, EventKind::Segment, 512, 0);
+        req_log.push_at(4, EventKind::TcpInfo, 20_000, 1);
+        let req_diag = diagnose(
+            &meta(),
+            Fidelity::l1(),
+            &req_log,
+            &DiagnosticTable::default(),
+        );
+        assert_eq!(req_diag.last_phase, DiagnosticPhase::Request);
+
+        // Read/Write during TLS stays in Tls phase.
+        let mut tls_log = EventLog::with_capacity(16);
+        tls_log.push_at(0, EventKind::Dispatch, 0, 0);
+        tls_log.push_at(1, EventKind::TlsStart, 0, 0);
+        tls_log.push_at(2, EventKind::Write, 256, 0);
+        tls_log.push_at(3, EventKind::Read, 256, 0);
+        let tls_diag = diagnose(
+            &meta(),
+            Fidelity::l1(),
+            &tls_log,
+            &DiagnosticTable::default(),
+        );
+        assert_eq!(tls_diag.last_phase, DiagnosticPhase::Tls);
+
+        // UdpOpen / UdpDatagram never report Response.
+        let mut udp_log = EventLog::with_capacity(16);
+        udp_log.push_at(0, EventKind::Dispatch, 0, 0);
+        udp_log.push_at(1, EventKind::DnsStart, 0, 0);
+        udp_log.push_at(2, EventKind::DnsEnd, 0, 0);
+        udp_log.push_at(3, EventKind::UdpOpen, 1, 0);
+        udp_log.push_at(4, EventKind::UdpDatagram, 64, 0);
+        let udp_diag = diagnose(
+            &meta(),
+            Fidelity::l0(),
+            &udp_log,
+            &DiagnosticTable::default(),
+        );
+        assert_eq!(udp_diag.last_phase, DiagnosticPhase::Unknown);
+
+        // Redirect resets to Dispatch (not Response).
+        let mut redir_log = EventLog::with_capacity(16);
+        redir_log.push_at(0, EventKind::Dispatch, 0, 0);
+        redir_log.push_at(1, EventKind::RequestWriteEnd, 64, 0);
+        redir_log.push_at(2, EventKind::Redirect, 302, 0);
+        let redir_diag = diagnose(
+            &meta(),
+            Fidelity::l0(),
+            &redir_log,
+            &DiagnosticTable::default(),
+        );
+        assert_eq!(redir_diag.last_phase, DiagnosticPhase::Dispatch);
     }
 }

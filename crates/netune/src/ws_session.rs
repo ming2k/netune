@@ -120,10 +120,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsSession<S> {
             if let Some((sent, _)) = &self.ping_in_flight
                 && sent.elapsed() >= self.config.pong_timeout
             {
-                return Err(NetError::Protocol(format!(
+                let msg = format!(
                     "WebSocket pong deadline exceeded: no pong within {:?}",
                     self.config.pong_timeout
-                )));
+                );
+                self.stream.record_session_error(msg.clone());
+                return Err(NetError::Protocol(msg));
             }
 
             // Decide the next action's deadline: answer the outstanding ping's
@@ -169,10 +171,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsSession<S> {
                     if let Some((sent, _)) = &self.ping_in_flight
                         && sent.elapsed() >= self.config.pong_timeout
                     {
-                        return Err(NetError::Protocol(format!(
+                        let msg = format!(
                             "WebSocket pong deadline exceeded: no pong within {:?}",
                             self.config.pong_timeout
-                        )));
+                        );
+                        self.stream.record_session_error(msg.clone());
+                        return Err(NetError::Protocol(msg));
                     }
 
                     // A pong discharges the outstanding probe only if its

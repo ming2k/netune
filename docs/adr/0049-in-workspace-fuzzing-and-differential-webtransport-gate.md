@@ -16,6 +16,19 @@ superseded_by: null
   [ADR-0038](0038-webtransport-external-interoperability.md),
   [ADR-0044](0044-test-architecture-nextest-and-tiered-entry-points.md)
 
+> **Amendment (2026-12-29): Supplemental Per-Crate Nightly libFuzzer Harnesses.**
+> The mandatory PR and soak parser fuzzing remains in-workspace on stable Rust
+> (`crates/*/tests/fuzz.rs` under `cargo nextest`, including `netune-tls` added
+> by [ADR-0053](0053-unified-multiplexed-protocols-and-pool-governance.md)), and
+> top-level `fuzz/`, `interop/`, and `scripts/` trees remain strictly forbidden
+> (`ARCH-014`). In addition, five crates (`netune-http1`, `netune-http2`,
+> `netune-http3`, `netune-quic`, `netune-tls`) carry isolated per-crate Nightly
+> `cargo-fuzz` (`libfuzzer-sys`) harnesses under `crates/<crate>/fuzz/` driven
+> by the weekly `.github/workflows/fuzz.yml` workflow alongside Nightly ASan
+> verification of `netune-tls`. These per-crate harnesses provide LLVM
+> SanitizerCoverage edge instrumentation without reintroducing a top-level
+> `fuzz/` workspace or weakening the stable PR gate.
+
 ---
 
 ## Context and Problem Statement
@@ -77,8 +90,8 @@ Each file defines:
 
 ### Invariants & Behavioral Boundaries
 
-- **`[INV-TEST-05]` Single Workspace and Lockfile for All Verification Suites**: every unit, differential, integration, end-to-end and parser-fuzz target lives inside the primary Cargo workspace, resolves against the root `Cargo.lock`, compiles on stable Rust under `cargo check --workspace --all-targets`, and runs under `cargo nextest`. No top-level `fuzz/`, `interop/` or `scripts/` tree may exist. Enforced by `ARCH-014`.
-- **`[INV-TEST-06]` Dual-Tier In-Workspace Parser Fuzzing**: every wire parser crate (`netune-http1`, `netune-http2`, `netune-http3`, `netune-quic`, `netune-webtransport`) owns a `tests/fuzz.rs` target executing a deterministic corpus/truncation/mutation pass on every PR and a deep `#[ignore]` soak campaign under `--profile soak`. Enforced by `crates/*/tests/fuzz.rs` and `.github/workflows/fuzz.yml`.
+- **`[INV-TEST-05]` Single Workspace and Lockfile for All Mandatory Verification Suites**: every unit, differential, integration, end-to-end and mandatory parser-fuzz target lives inside the primary Cargo workspace, resolves against the root `Cargo.lock`, compiles on stable Rust under `cargo check --workspace --all-targets`, and runs under `cargo nextest`. No top-level `fuzz/`, `interop/` or `scripts/` tree may exist. Supplemental per-crate Nightly `cargo-fuzz` harnesses live strictly inside `crates/<crate>/fuzz/` and never replace the mandatory stable `tests/fuzz.rs` targets. Enforced by `ARCH-014`.
+- **`[INV-TEST-06]` Dual-Tier In-Workspace Parser Fuzzing**: every wire parser crate (`netune-http1`, `netune-http2`, `netune-http3`, `netune-quic`, `netune-tls`, `netune-webtransport`) owns a `tests/fuzz.rs` target executing a deterministic corpus/truncation/mutation pass on every PR and a deep `#[ignore]` soak campaign under `--profile soak`, optionally supplemented by a per-crate Nightly `crates/<crate>/fuzz/` libFuzzer harness in `.github/workflows/fuzz.yml`. Enforced by `crates/*/tests/fuzz.rs` and `.github/workflows/fuzz.yml`.
 
 ### Consequences
 
@@ -103,3 +116,16 @@ Each file defines:
 - Amends: [ADR-0037](0037-webtransport-draft17-completion-gate.md),
   [ADR-0038](0038-webtransport-external-interoperability.md),
   [ADR-0044](0044-test-architecture-nextest-and-tiered-entry-points.md)
+
+> **Amendment (2026-12-29): Supplemental Per-Crate Nightly libFuzzer Harnesses.**
+> The mandatory PR and soak parser fuzzing remains in-workspace on stable Rust
+> (`crates/*/tests/fuzz.rs` under `cargo nextest`, including `netune-tls` added
+> by [ADR-0053](0053-unified-multiplexed-protocols-and-pool-governance.md)), and
+> top-level `fuzz/`, `interop/`, and `scripts/` trees remain strictly forbidden
+> (`ARCH-014`). In addition, five crates (`netune-http1`, `netune-http2`,
+> `netune-http3`, `netune-quic`, `netune-tls`) carry isolated per-crate Nightly
+> `cargo-fuzz` (`libfuzzer-sys`) harnesses under `crates/<crate>/fuzz/` driven
+> by the weekly `.github/workflows/fuzz.yml` workflow alongside Nightly ASan
+> verification of `netune-tls`. These per-crate harnesses provide LLVM
+> SanitizerCoverage edge instrumentation without reintroducing a top-level
+> `fuzz/` workspace or weakening the stable PR gate.

@@ -31,12 +31,11 @@ pub mod handshake;
 pub mod mask;
 /// Fragmented message reassembly and close-reason parsing.
 pub mod message;
+mod rng;
 
 pub use codec::{FrameDecoder, FrameEncoder};
 pub use error::WsError;
 pub use frame::{CloseCode, Frame, Limits, Opcode, Role};
-pub use handshake::{
-    WS_GUID, compute_accept_key, generate_key, generate_nonce, sha1, verify_handshake,
-};
+pub use handshake::{WS_GUID, compute_accept_key, generate_key, verify_handshake};
 pub use mask::{apply_mask, generate_mask};
-pub use message::{CloseReason, DataOpcode, Message, MessageAssembler};
+pub use message::{CloseReason, Message, MessageAssembler};

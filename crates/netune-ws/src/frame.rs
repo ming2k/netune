@@ -109,12 +109,19 @@ impl CloseCode {
     pub const MANDATORY_EXTENSION: Self = Self(1010);
     /// 1011: Internal Server Error.
     pub const INTERNAL_ERROR: Self = Self(1011);
+    /// 1012: Service Restart (IANA WebSocket Close Code Registry).
+    pub const SERVICE_RESTART: Self = Self(1012);
+    /// 1013: Try Again Later (IANA WebSocket Close Code Registry).
+    pub const TRY_AGAIN_LATER: Self = Self(1013);
+    /// 1014: Bad Gateway (IANA WebSocket Close Code Registry).
+    pub const BAD_GATEWAY: Self = Self(1014);
     /// 1015: TLS Handshake failure (Designation only; must NOT be sent on the wire).
     pub const TLS_HANDSHAKE: Self = Self(1015);
 
-    /// Checks if a close code is legal to transmit on the wire according to RFC 6455 §7.4.2.
+    /// Checks if a close code is legal to transmit on the wire according to
+    /// RFC 6455 §7.4.2 and the IANA WebSocket Close Code Registry.
     pub fn is_wire_legal(&self) -> bool {
-        matches!(self.0, 1000..=1003 | 1007..=1011 | 3000..=4999)
+        matches!(self.0, 1000..=1003 | 1007..=1014 | 3000..=4999)
     }
 }
 

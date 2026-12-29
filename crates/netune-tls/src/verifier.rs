@@ -15,10 +15,36 @@
 //! both are `webpki`'s, driven by `aws-lc`'s verification algorithms
 //! (`[INV-TLS-05]`).
 
+use std::sync::OnceLock;
+
 use thiserror::Error;
 
 use rustls_pki_types as pki_types;
 use webpki::EndEntityCert;
+
+/// Parse and cache the Mozilla root trust anchors once per process so every
+/// handshake reuses the parsed slice rather than re-parsing ~140 certificates.
+fn mozilla_root_anchors() -> Result<&'static [pki_types::TrustAnchor<'static>], ChainError> {
+    static ANCHORS: OnceLock<Result<Vec<pki_types::TrustAnchor<'static>>, String>> =
+        OnceLock::new();
+    let cached = ANCHORS.get_or_init(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|cert| {
+                // A parse failure would be a bundle defect, not a data
+                // condition; surface it as one typed refusal.
+                webpki::anchor_from_trusted_cert(cert)
+                    .map_err(|error| format!("Mozilla root bundle: {error}"))
+            })
+            .collect()
+    });
+    match cached {
+        Ok(anchors) => Ok(anchors.as_slice()),
+        Err(reason) => Err(ChainError::Validation {
+            reason: reason.clone(),
+        }),
+    }
+}
 
 /// Which trust anchors a chain is validated against.
 #[derive(Debug, Clone)]
@@ -90,19 +116,10 @@ pub fn verify_chain(
     let time = current_time();
     match policy {
         Verifier::WebpkiRoots => {
-            let anchors: Vec<pki_types::TrustAnchor<'_>> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                .iter()
-                .map(|cert| {
-                    // A parse failure would be a bundle defect, not a
-                    // data condition; surface it as one typed refusal.
-                    webpki::anchor_from_trusted_cert(cert).map_err(|error| ChainError::Validation {
-                        reason: format!("Mozilla root bundle: {error}"),
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let anchors = mozilla_root_anchors()?;
             end.verify_for_usage(
                 webpki::ALL_VERIFICATION_ALGS,
-                &anchors,
+                anchors,
                 &intermediates,
                 time,
                 webpki::KeyUsage::server_auth(),

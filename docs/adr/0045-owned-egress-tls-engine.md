@@ -93,18 +93,11 @@ byte-exact ClientHello serialization the profile layer fully controls.
 (`netune-server`, `netune-quic`); in the egress TCP-TLS path it is demoted to a
 dev-only differential oracle of `netune-tls`.
 
-> Implementation status: **the migration gate (step 6) is complete.** The wire
-> model and the byte-exact ClientHello forge (golden corpus from the 1.5.9
-> captures) are landed; the key schedule and the TLS 1.3 AEAD record layer
-> are landed against the RFC 8448 §3 vectors (secrets, traffic keys,
-> finished keys, transcript hashes, and three record ciphertexts reproduced
-> byte-for-byte); the TLS 1.3 client state machine is landed — it completes
-> the RFC 8448 §3 handshake offline and completes a live differential
-> handshake against a `rustls` server with the `go_identity` hello, hybrid
-> X25519MLKEM768 agreement, ALPN negotiation and application-data exchange
-> in both directions. The TLS 1.2 CBC capability (step 4), the engine seam
-> (step 5) and the rustls removal (step 6) are tracked in this record until
-> the gate in step 6 completes.
+> Implementation status: **all six migration stages are landed**, with step 6
+> amended by [ADR-0054](0054-audited-tls-default-and-owned-fingerprint-opt-in.md)
+> so plain egress TLS targets default to `rustls` while the owned `netune-tls`
+> engine is opt-in by profile or explicit engine selection and remains Preview
+> until its independent security audit completes.
 
 ### 1. Scope: what "own" covers and what it does not
 
@@ -178,33 +171,23 @@ that has not passed its gate is not the production path.
    ServerKeyExchange with parameter signatures, ClientKeyExchange in the
    clear, change_cipher_spec, Finished under the fresh keys), the TLS 1.2
    key schedule through the `aws-lc` PRF facade (SHA-256/SHA-384) and the
-   `aws-lc-sys` FFI for the MD5+SHA-1 dual PRF of the `_SHA` suites, and the
-   extended master secret (RFC 7627) as the mandatory derivation — the
-   hello offers EMS and the machine refuses a server that drops it.
-   Landed with the dual differential (rustls TLS 1.2 GCM under both PRF
-   hashes) and the CBC goldens.
-5. Engine seam in `netune`: `Target::with_tls_engine` selects the engine per
-   request, the choice enters `ConnectionIdentity` (and thereby the pool
-   key), the `netune-tls` driver drives the sans-IO machine over the
-   transport and hands back an `AsyncRead`/`AsyncWrite` stream, the
-   profile's cipher/group lists map onto the hello with refusals for
-   unmapped values, and the verifier seam bridges the platform trust store.
-   Landed with the integration-tier differential over the full egress chain.
-   Note: the chain validator is `rustls-platform-verifier`'s webpki
-   validator — a verifier, not a TLS engine ([`INV-TLS-04`] does not forbid
-   it); swapping it for a standalone `webpki`-based validator is part of
-   step 6's removal work.
-4. TLS 1.2 client handshake: ECDHE GCM and the four CBC suites, renegotiation
-   extension semantics, session resumption decision (the Go client's resumed
-   hello is a *different* hello shape; resumption is either reproduced
-   explicitly or out of scope by documented decision — never silently absent).
-5. Engine seam in `netune`: the orchestrator's TLS connector selects
-   `netune-tls` for TCP-TLS egress; `netune-server` (ADR-0015) and
-   `netune-quic` (ADR-0028) keep rustls under their own ADRs.
-6. Default selection: rustls remains the audited default for plain egress TLS
-   targets; the owned engine is selected by a profile or `netune-tls`
-   (ADR-0054). `check-architecture.py` whitelists rustls for `netune`,
-   `netune-server`, `netune-quic` and `test-support`, and never for
+   `aws-lc-sys` FFI for the MD5+SHA-1 dual PRF of the `_SHA` suites, ECDHE GCM
+   and the four CBC suites with constant-time padding/MAC validation, and
+   extended master secret (RFC 7627) plus secure renegotiation enforcement —
+   landed with live `rustls` TLS 1.2 differential tests and openssl-derived
+   CBC goldens.
+5. Engine seam in `netune`: `Target::with_tls_engine` and
+   `Target::with_tls_profile` select the engine per request, the choice enters
+   `ConnectionIdentity` (and thereby the pool key), the `netune-tls` driver
+   drives the sans-IO machine over the transport and hands back an
+   `AsyncRead`/`AsyncWrite` stream, the profile's cipher/group lists map onto
+   the hello with refusals for unmapped values, and certificate validation
+   runs via `rustls-webpki` + `webpki-root-certs`. Landed with full egress
+   integration and differential suites.
+6. Default selection (amended by ADR-0054): `rustls` remains the audited
+   default for plain egress TLS targets; the owned engine is selected by a
+   profile or `netune-tls`. `check-architecture.py` whitelists `rustls` for
+   `netune`, `netune-server`, `netune-quic` and `test-support`, and never for
    `netune-tls`'s own production dependencies.
 
 ### 5. Differential tests are the acceptance criterion
@@ -319,7 +302,7 @@ live oracle:
   [ADR-0028](0028-owned-quic.md)
 - RFCs: [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) (TLS 1.3),
   [RFC 5246](https://www.rfc-editor.org/rfc/rfc5246) (TLS 1.2),
-  [RFC 9147](https://www.rfc-editor.org/rfc/rfc9147) (hybrid groups)
+  RFC 10024 (hybrid key exchange in TLS 1.3)
 - Tests: `crates/netune-tls/src/wire.rs`, `crates/netune-tls/src/hello.rs`,
   `crates/netune-tls/src/key_schedule.rs`, `crates/netune-tls/src/record.rs`,
   `crates/netune-tls/src/key_exchange.rs`, `crates/netune-tls/src/handshake.rs`,

@@ -308,20 +308,7 @@ async fn soak_h3_stream_churn_and_fd_bounds() {
     use netune_quic::QuicConnector;
     use netune_quic::profile::QuicProfile;
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .unwrap();
+    let identity = test_support::tls::identity(&["localhost"], &[b"h3"]);
     let observer = Arc::new(netune_server::CollectingObserver::default());
     let mut config = ServerConfig::default()
         .with_trace_sink(observer.clone())
@@ -330,7 +317,7 @@ async fn soak_h3_stream_churn_and_fd_bounds() {
     let server = netune_server::H3Server::bind(
         "127.0.0.1:0",
         config,
-        Arc::new(tls),
+        identity.server,
         H3SettingsProfile::dynamic(),
         Arc::new(Echo),
     )
@@ -342,12 +329,7 @@ async fn soak_h3_stream_churn_and_fd_bounds() {
         let _ = stop.await;
     }));
 
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(crate::common::tls::AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let mut h3_client = H3Client::connect_with_settings(
         &connector,

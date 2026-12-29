@@ -15,7 +15,10 @@ use crate::error::{ConnectError, ConnectErrorKind, NetError, ResolveError, Resol
 use crate::exchange::{Attempt, BodySource, BoxFuture, Exchange, Released, Request, RequestBody};
 use crate::pool::PoolInFlightPermit;
 
-const NO_INTERNAL_TIMEOUT: Duration = Duration::from_secs(86_400);
+/// Sentinel duration used inside `H3ClientConfig` so the orchestrator
+/// (`Client::attempt`, `Upload::head`, `Body::pull`) remains the single owner
+/// of request/head/body-idle deadlines without racing a second internal timer.
+const ORCHESTRATOR_MANAGED_TIMEOUT: Duration = Duration::from_secs(365 * 86_400);
 
 /// Dial QUIC through `quic`, honoring inherited egress confinement, and start
 /// the owned HTTP/3 state machine.
@@ -67,7 +70,9 @@ pub(super) async fn exchange_on_session(
         NetError::Protocol("HTTP/3 was selected but no H3 request plan was resolved".into())
     })?;
 
-    let (authority, extra_headers) = super::request_parts(&request.head, &plan.target.authority);
+    let (authority, mut extra_headers) =
+        super::request_parts(&request.head, super::host_field_value(&plan.target));
+    let _ = super::stamp_multiplexed_headers(&mut extra_headers, request, attempt.config);
     let path = if request.head.target.is_empty() {
         "/"
     } else {
@@ -93,18 +98,9 @@ pub(super) async fn exchange_on_session(
         .map_err(|error| NetError::Protocol(format!("HTTP/3 request invalid: {error}")))?;
 
     let h3_config = H3ClientConfig {
-        request_timeout: attempt
-            .config
-            .request_timeout
-            .unwrap_or(NO_INTERNAL_TIMEOUT),
-        response_head_timeout: attempt
-            .config
-            .response_head_timeout
-            .unwrap_or(NO_INTERNAL_TIMEOUT),
-        body_chunk_timeout: attempt
-            .config
-            .body_idle_timeout
-            .unwrap_or(NO_INTERNAL_TIMEOUT),
+        request_timeout: ORCHESTRATOR_MANAGED_TIMEOUT,
+        response_head_timeout: ORCHESTRATOR_MANAGED_TIMEOUT,
+        body_chunk_timeout: ORCHESTRATOR_MANAGED_TIMEOUT,
         max_body_bytes: usize::MAX,
     };
 
@@ -193,6 +189,7 @@ struct Body {
 impl BodySource for Body {
     fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, NetError>> {
         Box::pin(async move {
+            self.upload.check()?;
             let Some(stream) = self.stream.as_mut() else {
                 return Ok(None);
             };
@@ -223,6 +220,11 @@ fn h3_error(context: &str, error: H3Error) -> NetError {
         H3Error::GoAway { id } if context == "request" => {
             NetError::RetryableProtocol(format!("HTTP/3 {context}: peer sent GOAWAY (id {id})"))
         }
+        H3Error::Timeout(waiting_for) => NetError::Timeout {
+            phase: DiagnosticPhase::Http3,
+            waiting_for,
+            limit: Duration::ZERO,
+        },
         H3Error::Quic(qerr) => quic_error(context, qerr),
         H3Error::Profile(msg) => {
             NetError::Connect(ConnectError::config(DiagnosticPhase::Http3, msg))
@@ -263,17 +265,12 @@ fn quic_error(context: &str, error: QuicError) -> NetError {
                 NetError::Io(io)
             }
         }
-        QuicError::Connect(msg) => {
-            if msg.contains("egress confinement refused") {
-                NetError::Security(msg)
-            } else {
-                NetError::Connect(ConnectError::new(
-                    DiagnosticPhase::Quic,
-                    ConnectErrorKind::Protocol,
-                    msg,
-                ))
-            }
-        }
+        QuicError::Confinement(refused) => NetError::Security(refused.to_string()),
+        QuicError::Connect(msg) => NetError::Connect(ConnectError::new(
+            DiagnosticPhase::Quic,
+            ConnectErrorKind::Protocol,
+            msg,
+        )),
         QuicError::Closed(msg) => {
             if context == "handshake" {
                 NetError::Connect(ConnectError::new(

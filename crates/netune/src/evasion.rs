@@ -72,12 +72,29 @@ impl<T> SegmentingIo<T> {
         }
     }
 
-    /// Construct the preset tuned for SNI segmentation: 24-byte chunks with
-    /// 2 ms pacing for the first 512 bytes.
+    /// Wrap `inner` according to a named evasion policy, returning it boxed.
+    pub(crate) fn apply_policy(
+        inner: T,
+        policy: EvasionPolicy,
+    ) -> Box<dyn crate::connect::Transport>
+    where
+        T: crate::connect::Transport + 'static,
+    {
+        match policy {
+            EvasionPolicy::None => Box::new(inner),
+            policy => match SegmentingIo::for_policy(inner, policy) {
+                Some(wrapped) => Box::new(wrapped),
+                None => unreachable!("non-None EvasionPolicy always builds SegmentingIo"),
+            },
+        }
+    }
+
+    /// Construct the preset tuned for SNI segmentation from [`EvasionPolicy::sni_split`].
     pub fn for_sni(inner: T) -> Self {
-        let mut wrapped = Self::new(inner, 24, 512);
-        wrapped.inter_chunk_gap = Some(Duration::from_millis(2));
-        wrapped
+        match Self::for_policy(inner, EvasionPolicy::sni_split()) {
+            Some(wrapped) => wrapped,
+            None => unreachable!("EvasionPolicy::sni_split always yields a SegmentingIo"),
+        }
     }
 
     /// Set an inter-chunk delay to guarantee discrete TCP segment transmission.
@@ -130,7 +147,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SegmentingIo<T> {
         }
 
         let to_write = if self.written < self.segment_limit {
-            min(buf.len(), self.chunk_size)
+            min(
+                buf.len(),
+                min(self.chunk_size, self.segment_limit - self.written),
+            )
         } else {
             buf.len()
         };
@@ -203,9 +223,7 @@ mod tests {
         segmented.write_all(b"KLMNOPQRST").await.expect("write_all");
 
         let recorded_chunks = recorder.chunks.lock().unwrap().clone();
-        for &chunk in &recorded_chunks[..2] {
-            assert!(chunk <= 10, "chunk was {chunk}");
-        }
+        assert_eq!(recorded_chunks, vec![10, 10, 5, 5]);
 
         let all_data = recorder.data.lock().unwrap().clone();
         assert_eq!(all_data, b"0123456789abcdefghijKLMNOPQRST");

@@ -50,8 +50,9 @@ enum Framing {
 
 /// Writes one response head plus its body, enforcing the framing it declared.
 ///
-/// Construct with [`ResponseWriter::start`], which writes and flushes the head; feed the
-/// body with [`ResponseWriter::write`]; close with [`ResponseWriter::finish`].
+/// Construct with [`ResponseWriter::start`], which writes the head (and flushes
+/// immediately for chunked streams); feed the body with [`ResponseWriter::write`];
+/// close and flush with [`ResponseWriter::finish`].
 ///
 /// Dropping the writer without calling `finish` is not an error the type can detect, but
 /// the caller that does it leaves a chunked body unterminated, so the transport treats a
@@ -100,6 +101,19 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
                     "a 1xx/204 response may not carry content-length",
                 ));
             }
+            if head.headers.contains_key(http::header::TRANSFER_ENCODING) {
+                return Err(HttpError::Protocol(
+                    "a 1xx/204 response may not carry transfer-encoding",
+                ));
+            }
+        }
+
+        if head.headers.contains_key(http::header::CONTENT_LENGTH)
+            && head.headers.contains_key(http::header::TRANSFER_ENCODING)
+        {
+            return Err(HttpError::Protocol(
+                "a response may not carry both content-length and transfer-encoding",
+            ));
         }
 
         let framing = match head.body {
@@ -131,7 +145,12 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
         encode_head(&mut out, head)?;
         let mut io = io;
         io.write_all(&out).await?;
-        io.flush().await?;
+        // Flush immediately for chunked streaming responses so peers receive
+        // headers before the first chunk is generated. Fixed-length and
+        // body-less responses flush once in `finish`.
+        if write_body && matches!(framing, Framing::Chunked) {
+            io.flush().await?;
+        }
 
         Ok(Self {
             io,
@@ -190,14 +209,17 @@ impl<W: AsyncWrite + Unpin> ResponseWriter<W> {
                 "a body was written for a head that declares no framing",
             )),
             Framing::Length(declared) => {
-                let after = self.written + bytes.len() as u64;
+                let Some(after) = self.written.checked_add(bytes.len() as u64) else {
+                    return Err(HttpError::Protocol(
+                        "the body exceeds the content-length the head declared",
+                    ));
+                };
                 if after > declared {
                     return Err(HttpError::Protocol(
                         "the body exceeds the content-length the head declared",
                     ));
                 }
                 self.io.write_all(bytes).await?;
-                self.io.flush().await?;
                 self.written = after;
                 Ok(())
             }
@@ -292,10 +314,18 @@ pub async fn write_interim<W: AsyncWrite + Unpin>(
 /// costs a parser a branch.
 fn encode_head(out: &mut BytesMut, head: &ResponseHead) -> Result<(), HttpError> {
     let status = head.status;
+    let reason = head.reason.bytes_for(status);
+    // Reject NUL, CR, LF, all other C0 control bytes outside HTAB, and DEL.
+    if reason
+        .iter()
+        .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
+        return Err(HttpError::Protocol("invalid byte in reason phrase"));
+    }
     out.put_slice(b"HTTP/1.1 ");
     out.put_slice(status.as_str().as_bytes());
     out.put_slice(b" ");
-    out.put_slice(head.reason.bytes_for(status));
+    out.put_slice(reason);
     out.put_slice(b"\r\n");
     for (name, value) in head.headers.iter() {
         out.put_slice(name.as_str().as_bytes());

@@ -34,6 +34,7 @@
 //! rather than a zero. That is `[INV-SERVER-02]`: the same contract the egress
 //! derivation obeys, applied to the other direction of travel.
 
+use crate::derive::{span, us};
 use crate::event::EventKind;
 use crate::trace::RequestTrace;
 use crate::verdict::{Reading, Reason};
@@ -66,19 +67,6 @@ pub struct DerivedIngress {
     pub response_bytes: Reading<u64>,
     /// The status the handler produced, when it produced one.
     pub status: Reading<u16>,
-}
-
-const NANOS_PER_MICRO: u64 = 1_000;
-
-fn us(ns: u64) -> u64 {
-    ns / NANOS_PER_MICRO
-}
-
-fn span(start: Option<u64>, end: Option<u64>) -> Reading<u64> {
-    match (start, end) {
-        (Some(start), Some(end)) if end >= start => Reading::measured(us(end - start)),
-        _ => Reading::not_applicable(Reason::PhaseAbsent),
-    }
 }
 
 fn count(value: Option<u32>) -> Reading<u64> {
@@ -187,9 +175,14 @@ fn split_exchanges(log: &crate::log::EventLog) -> Vec<crate::log::EventLog> {
         {
             continue;
         }
-        let mut sub = crate::log::EventLog::with_capacity(slice.len() + 1);
-        // The exchange's own origin: when the connection became free for it.
-        sub.push_at(origin_at, EventKind::IngressDispatch, 0, 0);
+        let has_dispatch = slice
+            .iter()
+            .any(|event| event.kind == EventKind::IngressDispatch);
+        let mut sub = crate::log::EventLog::with_capacity(slice.len() + usize::from(!has_dispatch));
+        if !has_dispatch {
+            // The exchange's own origin: when the connection became free for it.
+            sub.push_at(origin_at, EventKind::IngressDispatch, 0, 0);
+        }
         for event in slice {
             sub.push_at_stream(event.at_ns, event.stream, event.kind, event.a, event.b);
         }
@@ -274,7 +267,6 @@ fn derive_single(log: &crate::log::EventLog) -> DerivedIngress {
     let mut origin = None;
     let mut tls_end = None;
     let mut head = None;
-    let mut body_start = None;
     let mut body_end = None;
     let mut handler_start = None;
     let mut handler_end = None;
@@ -289,11 +281,7 @@ fn derive_single(log: &crate::log::EventLog) -> DerivedIngress {
         match event.kind {
             EventKind::IngressDispatch => origin = origin.or(Some(at)),
             EventKind::IngressTlsEnd => tls_end = tls_end.or(Some(at)),
-            EventKind::RequestHeadComplete => {
-                head = head.or(Some(at));
-                request_bytes = Some(event.a);
-            }
-            EventKind::RequestBodyStart => body_start = body_start.or(Some(at)),
+            EventKind::RequestHeadComplete => head = head.or(Some(at)),
             EventKind::RequestBodyEnd => {
                 body_end = body_end.or(Some(at));
                 // The body-end event carries the total body bytes; a request with

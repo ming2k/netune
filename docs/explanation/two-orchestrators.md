@@ -177,9 +177,11 @@ was standing in for, not simply deleted.
   no `netune-ws` edge in `netune-server`'s manifest to pretend otherwise.
 - **No framework.** No routing, no extractors, no middleware, no JSON. A transport that knows
   how your application routes is useful to one application.
-- **No TLS termination.** TLS belongs in front of the listener or in the application's own accept
-  loop; `Protocols::alpn()` is the list a terminator should offer, in the order that makes a
-  browser choose HTTP/2.
+- **Opt-in TLS termination only, no mTLS or resumption policy.** Self-terminated TLS lives behind
+  the opt-in `tls` feature (`TlsTermination`, [ADR-0015](../adr/0015-self-terminated-tls.md)) and
+  remains absent from default builds; client certificates, session-resumption bounds, and cipher
+  policy belong to the caller's `rustls::ServerConfig` or an external terminator using
+  `Protocols::alpn()`.
 - **No metrics façade.** A trace is not a metric (`ADR-0010`). A consumer that wants counters
   writes them; this crate owes the event vocabulary and the guarantee that an event is emitted
   before the operation it records returns.

@@ -60,6 +60,17 @@ pub const MIN_MAX_FRAME_SIZE: u32 = 16_384;
 /// The largest legal `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2).
 pub const MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
 
+/// Local upper bound on the HPACK encoder's dynamic table size (64 KiB).
+///
+/// RFC 7541 §4.2 allows an encoder to choose any size up to the peer's advertised
+/// `SETTINGS_HEADER_TABLE_SIZE`. Capping our encoder prevents a hostile peer sending
+/// `SETTINGS_HEADER_TABLE_SIZE = u32::MAX` from forcing unbounded table allocation.
+pub const MAX_ENCODER_TABLE_SIZE: usize = 65_536;
+
+/// Hard upper bound on `CONTINUATION` frames permitted in a single header block
+/// (CVE-2024-27316 mitigation).
+pub(crate) const MAX_CONTINUATION_FRAMES: usize = 64;
+
 /// Protocol error codes (RFC 9113 §7).
 pub mod error_code {
     /// Graceful shutdown or normal closure (`0x0`).
@@ -151,6 +162,17 @@ impl Role {
         match self {
             Self::Client => 1,
             Self::Server => 0,
+        }
+    }
+
+    /// The first legal stream id this role may originate (RFC 9113 §5.1.1).
+    ///
+    /// Clients originate odd stream ids starting at `1`; servers originate even
+    /// stream ids starting at `2` (stream `0` is reserved for connection control).
+    pub const fn first_stream_id(self) -> u32 {
+        match self {
+            Self::Client => 1,
+            Self::Server => 2,
         }
     }
 
@@ -389,6 +411,18 @@ impl PeerSettings {
     }
 }
 
+/// Coalesced HPACK dynamic-table size updates queued for the next header block.
+///
+/// RFC 7541 §4.2 permits at most two updates at the start of a header block: the
+/// smallest size reached since the previous block (if smaller than both the initial
+/// and final sizes), followed by the final target size.
+#[derive(Debug, Clone, Copy)]
+struct PendingTableUpdate {
+    initial: usize,
+    min: usize,
+    target: usize,
+}
+
 /// The connection-level state both roles share.
 ///
 /// Holds the transport, the read buffer, the HPACK pair and the framing bookkeeping. It has no
@@ -412,8 +446,8 @@ pub struct H2Connection<T> {
     pub(crate) settings_acked: bool,
     /// Whether the peer sent `GOAWAY`, and the last stream id it covered.
     pub(crate) goaway_last_stream: Option<u32>,
-    /// A dynamic-table size update that must precede our next header block.
-    pending_table_update: Vec<u8>,
+    /// Coalesced dynamic-table size update(s) to emit before our next header block.
+    pending_table_update: Option<PendingTableUpdate>,
     /// Bound on any single frame write, when the role set one.
     write_deadline: Option<std::time::Duration>,
 }
@@ -448,10 +482,10 @@ impl<T> H2Connection<T> {
             read_buf: BytesMut::with_capacity(16 * 1024),
             connection_send_window: DEFAULT_WINDOW,
             connection_recv_window: DEFAULT_WINDOW,
-            next_stream_id: role.own_parity(),
+            next_stream_id: role.first_stream_id(),
             settings_acked: false,
             goaway_last_stream: None,
-            pending_table_update: Vec::new(),
+            pending_table_update: None,
             write_deadline: None,
         }
     }
@@ -463,7 +497,7 @@ impl<T> H2Connection<T> {
     /// wrapped id into one the peer has already closed.
     pub fn allocate_stream_id(&mut self) -> Option<u32> {
         let id = self.next_stream_id;
-        if id > 0x7FFF_FFFE {
+        if id == 0 || id > 0x7FFF_FFFF {
             return None;
         }
         self.next_stream_id = id.checked_add(2)?;
@@ -959,6 +993,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> H2Connection<T> {
             // tree a suggestion). Discarding it rather than erroring is what keeps a client that
             // sends priorities from breaking our connection.
             Frame::Priority { .. } => Ok(()),
+            // RFC 9113 §4.1: unknown extension frames MUST be ignored outside a
+            // `HEADERS`/`CONTINUATION` header block.
+            Frame::Unknown { .. } => Ok(()),
             Frame::WindowUpdate {
                 stream_id,
                 increment,
@@ -992,19 +1029,47 @@ impl<T: AsyncRead + AsyncWrite + Unpin> H2Connection<T> {
 
     /// Adopt the peer's `SETTINGS`, including its effect on our sends.
     ///
-    /// A change to `HEADER_TABLE_SIZE` becomes a pending dynamic-table size update, emitted at
-    /// the head of our next header block (RFC 7541 §4.2 requires it to be the first thing in the
-    /// block, which is why it is buffered here rather than written immediately).
+    /// Changes to `HEADER_TABLE_SIZE` are capped at [`MAX_ENCODER_TABLE_SIZE`] and coalesced
+    /// into at most two RFC 7541 §4.2 dynamic-table size updates emitted at the head of our
+    /// next header block.
     pub(crate) fn apply_peer_settings(&mut self, settings: &[(u16, u32)]) -> Result<(), H2Error> {
-        let previous_table_size = self.peer.header_table_size;
         self.peer.apply(settings)?;
-        if self.peer.header_table_size != previous_table_size {
-            self.encoder.set_max_size(
-                self.peer.header_table_size as usize,
-                &mut self.pending_table_update,
-            );
+        for &(id, value) in settings {
+            if id == SETTING_HEADER_TABLE_SIZE {
+                let target = (value as usize).min(MAX_ENCODER_TABLE_SIZE);
+                let current = self.encoder.table().max_size();
+                if target != current || self.pending_table_update.is_some() {
+                    self.encoder.resize(target);
+                    self.pending_table_update = Some(match self.pending_table_update {
+                        Some(pending) => PendingTableUpdate {
+                            initial: pending.initial,
+                            min: pending.min.min(target),
+                            target,
+                        },
+                        None => PendingTableUpdate {
+                            initial: current,
+                            min: target,
+                            target,
+                        },
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    fn take_table_update_prefix(&mut self) -> Vec<u8> {
+        let Some(pending) = self.pending_table_update.take() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if pending.min < pending.target && pending.min < pending.initial {
+            crate::hpack::encode_integer(pending.min, 5, 0x20, &mut out);
+            crate::hpack::encode_integer(pending.target, 5, 0x20, &mut out);
+        } else if pending.target != pending.initial || pending.min < pending.initial {
+            crate::hpack::encode_integer(pending.target, 5, 0x20, &mut out);
+        }
+        out
     }
 
     /// Encode a header list, preceded by any pending dynamic-table size update.
@@ -1012,32 +1077,51 @@ impl<T: AsyncRead + AsyncWrite + Unpin> H2Connection<T> {
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
-        if self.pending_table_update.is_empty() {
+        let prefix = self.take_table_update_prefix();
+        if prefix.is_empty() {
             return self.encoder.encode(headers);
         }
-        let mut out = std::mem::take(&mut self.pending_table_update);
+        let mut out = prefix;
         out.extend_from_slice(&self.encoder.encode(headers));
+        Bytes::from(out)
+    }
+
+    /// Encode a raw-bytes header list, preceded by any pending dynamic-table size update.
+    pub(crate) fn encode_header_block_bytes<'a, I>(&mut self, headers: I) -> Bytes
+    where
+        I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    {
+        let prefix = self.take_table_update_prefix();
+        if prefix.is_empty() {
+            return self.encoder.encode_bytes(headers);
+        }
+        let mut out = prefix;
+        out.extend_from_slice(&self.encoder.encode_bytes(headers));
         Bytes::from(out)
     }
 
     /// Read a header block, reassembling `CONTINUATION` frames.
     ///
-    /// The reassembled block is bounded by our advertised `SETTINGS_MAX_HEADER_LIST_SIZE`.
-    /// Without that bound a peer can send a `HEADERS` frame followed by an endless stream of
-    /// `CONTINUATION` frames and grow this buffer without limit — the "CONTINUATION flood".
-    /// The bound is checked after every frame so a single chunk cannot overshoot it.
+    /// The reassembled block is bounded by both our advertised
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE` and [`MAX_CONTINUATION_FRAMES`], and empty
+    /// non-final `CONTINUATION` frames are refused immediately (CVE-2024-27316).
     ///
     /// # Errors
     ///
-    /// [`H2Error::Protocol`] when a foreign frame interleaves: RFC 9113 §6.10 requires the
-    /// continuation sequence to be contiguous, and a decoder that tolerated a gap would accept a
-    /// header block assembled from two different streams' fragments. Also when the reassembled
+    /// [`H2Error::Protocol`] when a foreign frame or mismatched `stream_id` interleaves
+    /// (RFC 9113 §6.10), when a `CONTINUATION` flood is attempted, or when the reassembled
     /// block exceeds the advertised bound.
     pub(crate) async fn read_header_block(
         &mut self,
+        expected_stream_id: u32,
         first: Bytes,
         end_headers: bool,
     ) -> Result<Bytes, H2Error> {
+        if expected_stream_id == 0 {
+            return Err(H2Error::Protocol(
+                "header block cannot belong to stream 0".into(),
+            ));
+        }
         let limit = self.local.max_header_list_size as usize;
         let mut block = BytesMut::from(&first[..]);
         if block.len() > limit {
@@ -1046,14 +1130,31 @@ impl<T: AsyncRead + AsyncWrite + Unpin> H2Connection<T> {
         if end_headers {
             return Ok(block.freeze());
         }
+        let mut continuations = 0usize;
         loop {
             let frame = self.read_frame().await?;
             match frame {
                 Frame::Continuation {
+                    stream_id,
                     end_headers,
                     header_block,
-                    ..
                 } => {
+                    if stream_id == 0 || stream_id != expected_stream_id {
+                        return Err(H2Error::Protocol(format!(
+                            "CONTINUATION for stream {stream_id} inside header block for stream {expected_stream_id}"
+                        )));
+                    }
+                    if header_block.is_empty() && !end_headers {
+                        return Err(H2Error::Protocol(
+                            "empty non-final CONTINUATION frame is forbidden".into(),
+                        ));
+                    }
+                    continuations += 1;
+                    if continuations > MAX_CONTINUATION_FRAMES {
+                        return Err(H2Error::Protocol(format!(
+                            "header block exceeded {MAX_CONTINUATION_FRAMES} CONTINUATION frames"
+                        )));
+                    }
                     block.extend_from_slice(&header_block);
                     if block.len() > limit {
                         return Err(Self::header_block_too_large(block.len(), limit));
@@ -1265,7 +1366,7 @@ mod tests {
             .expect("second continuation");
 
         let error = connection
-            .read_header_block(Bytes::from_static(&[0u8; 48]), false)
+            .read_header_block(1, Bytes::from_static(&[0u8; 48]), false)
             .await
             .expect_err("an endless continuation stream must not grow without bound");
         assert!(
@@ -1287,12 +1388,155 @@ mod tests {
         writer.write_all(&ping).await.expect("ping");
 
         let error = connection
-            .read_header_block(Bytes::from_static(b"\x00"), false)
+            .read_header_block(1, Bytes::from_static(b"\x00"), false)
             .await
             .expect_err("RFC 9113 §6.10 forbids interleaving a PING inside a header block");
         assert!(
             error.to_string().contains("expected CONTINUATION"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn server_stream_allocation_starts_at_two_and_never_returns_zero() {
+        let mut server = H2Connection::new((), Role::Server, LocalSettings::for_ingress());
+        assert_eq!(server.allocate_stream_id(), Some(2));
+        assert_eq!(server.allocate_stream_id(), Some(4));
+        assert_eq!(server.allocate_stream_id(), Some(6));
+    }
+
+    #[tokio::test]
+    async fn a_continuation_with_mismatched_stream_id_is_rejected() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let mut connection = H2Connection::new(reader, Role::Server, LocalSettings::for_ingress());
+
+        let wrong_stream = Frame::Continuation {
+            stream_id: 3,
+            end_headers: true,
+            header_block: Bytes::from_static(b"\x82"),
+        }
+        .encode();
+        writer.write_all(&wrong_stream).await.expect("write");
+
+        let error = connection
+            .read_header_block(1, Bytes::from_static(b"\x84"), false)
+            .await
+            .expect_err("mismatched CONTINUATION stream_id must be rejected");
+        assert!(
+            error.to_string().contains("stream 3"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_non_final_continuation_flood_is_rejected() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let mut connection = H2Connection::new(reader, Role::Server, LocalSettings::for_ingress());
+
+        let empty_cont = Frame::Continuation {
+            stream_id: 1,
+            end_headers: false,
+            header_block: Bytes::new(),
+        }
+        .encode();
+        writer.write_all(&empty_cont).await.expect("write");
+
+        let error = connection
+            .read_header_block(1, Bytes::from_static(b"\x82"), false)
+            .await
+            .expect_err("empty non-final CONTINUATION must be rejected");
+        assert!(
+            error.to_string().contains("empty non-final CONTINUATION"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn continuation_frame_count_is_capped() {
+        let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+        let mut connection = H2Connection::new(reader, Role::Server, LocalSettings::for_ingress());
+
+        for _ in 0..=MAX_CONTINUATION_FRAMES {
+            let cont = Frame::Continuation {
+                stream_id: 1,
+                end_headers: false,
+                header_block: Bytes::from_static(b"\x82"),
+            }
+            .encode();
+            writer.write_all(&cont).await.expect("write");
+        }
+
+        let error = connection
+            .read_header_block(1, Bytes::from_static(b"\x82"), false)
+            .await
+            .expect_err("exceeding MAX_CONTINUATION_FRAMES must fail");
+        assert!(
+            error.to_string().contains("CONTINUATION frames"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_frame_is_ignored_in_housekeeping_and_rejected_inside_continuation() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let mut connection = H2Connection::new(reader, Role::Server, LocalSettings::for_ingress());
+
+        // Outside a header block, unknown extension frames are ignored (RFC 9113 §4.1).
+        connection
+            .handle_housekeeping(Frame::Unknown {
+                frame_type: 0x0a,
+                flags: 0,
+                stream_id: 0,
+                payload_len: 4,
+            })
+            .await
+            .expect("unknown extension frame must be ignored outside CONTINUATION");
+
+        // Inside a CONTINUATION block, unknown frames MUST be rejected (RFC 9113 §6.10).
+        let raw_unknown = FrameHeader::new(2, 0x0c, 0, 0).encode();
+        writer.write_all(&raw_unknown).await.expect("hdr");
+        writer.write_all(b"hi").await.expect("payload");
+
+        let error = connection
+            .read_header_block(1, Bytes::from_static(b"\x82"), false)
+            .await
+            .expect_err("unknown frame inside CONTINUATION must fail");
+        assert!(
+            error.to_string().contains("expected CONTINUATION"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn peer_header_table_size_is_capped_and_coalesced_to_at_most_two_updates() {
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let mut conn = H2Connection::new(client_io, Role::Client, LocalSettings::for_client());
+
+        // Malicious u32::MAX must be capped to MAX_ENCODER_TABLE_SIZE.
+        conn.apply_peer_settings(&[(SETTING_HEADER_TABLE_SIZE, u32::MAX)])
+            .expect("apply u32::MAX");
+        assert_eq!(conn.encoder.table().max_size(), MAX_ENCODER_TABLE_SIZE);
+
+        // Encode once to flush the pending update and populate the dynamic table.
+        let _ = conn.encode_header_block([("x-seed", "value")]);
+
+        // Multiple table size changes before the next HEADERS must coalesce to at most
+        // two RFC 7541 §4.2 updates: min (0), then final (512).
+        conn.apply_peer_settings(&[(SETTING_HEADER_TABLE_SIZE, 1024)])
+            .expect("1024");
+        conn.apply_peer_settings(&[(SETTING_HEADER_TABLE_SIZE, 0)])
+            .expect("0");
+        conn.apply_peer_settings(&[(SETTING_HEADER_TABLE_SIZE, 2048)])
+            .expect("2048");
+        conn.apply_peer_settings(&[(SETTING_HEADER_TABLE_SIZE, 512)])
+            .expect("512");
+
+        let block = conn.encode_header_block([(":method", "GET")]);
+        let mut decoder = HpackDecoder::with_max_table_size(MAX_ENCODER_TABLE_SIZE);
+        let decoded = decoder
+            .decode(&block)
+            .expect("coalesced updates must never exceed RFC 7541's 2-update limit");
+        assert_eq!(decoded, vec![(":method".to_owned(), "GET".to_owned())]);
+        assert_eq!(decoder.table().max_size(), 512);
     }
 }

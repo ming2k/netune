@@ -18,8 +18,6 @@
 //! dropped; runtime B takes that pooled connection and must transparently dial
 //! a fresh one.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::time::Duration;
 
 use netune::{Client, ClientConfig, Pool, RequestHead, Target, TcpConnector};

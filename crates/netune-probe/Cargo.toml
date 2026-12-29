@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "L2 Ethernet/IPv4/TCP packet parse and build (forge) with an opt-in AF_PACKET capture and transmit path"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
 readme.workspace = true
 keywords = ["packet", "ethernet", "tcp", "network", "probe"]
@@ -24,8 +24,6 @@ inject = []
 
 [dependencies]
 libc = { workspace = true }
-
-[dev-dependencies]
 
 [lints]
 workspace = true

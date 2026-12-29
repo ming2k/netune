@@ -10,8 +10,6 @@
 //! anchored on their own origins, so a stack operator can tell a slow handler from a
 //! slow link because both ends are ours ([INV-TRACE-01], [INV-SERVER-02]).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::time::Duration;
 

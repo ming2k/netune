@@ -213,3 +213,44 @@ fn a_recorder_produced_trace_derives_without_panicking() {
     let span = derived.payload_span_us.value().expect("span measured");
     assert!(span < 1_000, "a burst lands in one flush: {span} µs");
 }
+
+#[test]
+fn frame_to_payload_us_refuses_without_body_start_or_head_anchor() {
+    // Missing BodyStart anchor: batching cannot be ruled out, so refuse.
+    let mut no_body_start = EventLog::with_capacity(32);
+    no_body_start.push_at(0, EventKind::Dispatch, 0, 0);
+    no_body_start.push_at(10 * MS, EventKind::HeadComplete, 0, 0);
+    no_body_start.push_at(
+        20 * MS,
+        EventKind::ProtocolFrame,
+        FrameClass::Open.code().into(),
+        0,
+    );
+    no_body_start.push_at(50 * MS, EventKind::Payload, 1, 0);
+
+    let derived = derive(&trace(no_body_start));
+    assert_eq!(derived.frame_to_payload_us.value(), None);
+    assert_eq!(
+        derived.frame_to_payload_us.validity(),
+        crate::Validity::NotEstimable(Reason::PhaseAbsent)
+    );
+
+    // Missing HeadComplete anchor: batching also cannot be ruled out.
+    let mut no_head = EventLog::with_capacity(32);
+    no_head.push_at(0, EventKind::Dispatch, 0, 0);
+    no_head.push_at(10 * MS, EventKind::BodyStart, 0, 0);
+    no_head.push_at(
+        20 * MS,
+        EventKind::ProtocolFrame,
+        FrameClass::Open.code().into(),
+        0,
+    );
+    no_head.push_at(50 * MS, EventKind::Payload, 1, 0);
+
+    let derived = derive(&trace(no_head));
+    assert_eq!(derived.frame_to_payload_us.value(), None);
+    assert_eq!(
+        derived.frame_to_payload_us.validity(),
+        crate::Validity::NotEstimable(Reason::PhaseAbsent)
+    );
+}

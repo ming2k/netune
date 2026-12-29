@@ -197,8 +197,13 @@ impl DynamicTable {
     /// Resolve a field-section relative index against `base` to an absolute
     /// index. The caller validates the Required Insert Count bound.
     pub fn absolute_relative(&self, base: u64, relative: u64) -> Result<u64, QpackError> {
+        let step = relative
+            .checked_add(1)
+            .ok_or(QpackError::InvalidDynamicIndex(
+                usize::try_from(relative).unwrap_or(usize::MAX),
+            ))?;
         let absolute = base
-            .checked_sub(relative + 1)
+            .checked_sub(step)
             .ok_or(QpackError::InvalidDynamicIndex(
                 usize::try_from(relative).unwrap_or(usize::MAX),
             ))?;

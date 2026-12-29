@@ -1,19 +1,15 @@
 use base64::Engine as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use crate::error::WsError;
 
 /// The standard RFC 6455 WebSocket GUID string.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0x4a9234857b29a10c);
-
 /// Compute the SHA-1 digest of bytes according to RFC 3174.
 ///
 /// Self-contained implementation without external C/OpenSSL or heavy crypto crates,
 /// strictly adhering to `[INV-TRANSPORT-00]`.
-pub fn sha1(bytes: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(bytes: &[u8]) -> [u8; 20] {
     const H0: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
 
     let mut message = bytes.to_vec();
@@ -84,27 +80,9 @@ pub fn compute_accept_key(sec_key: &str) -> String {
 }
 
 /// Generate a fresh 16-byte random nonce for the client handshake.
-pub fn generate_nonce() -> [u8; 16] {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let count = NONCE_COUNTER.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
-    let mut state = (now as u64) ^ count ^ 0x94d049bb133111eb;
-
-    let mut rand64 = || {
-        state = state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    };
-
-    let r1 = rand64();
-    let r2 = rand64();
+pub(crate) fn generate_nonce() -> [u8; 16] {
     let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&r1.to_ne_bytes());
-    out[8..16].copy_from_slice(&r2.to_ne_bytes());
+    crate::rng::fill_bytes(&mut out);
     out
 }
 
@@ -151,6 +129,19 @@ mod tests {
         let accept = compute_accept_key(key);
         assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         assert!(verify_handshake(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_ok());
+    }
+
+    #[test]
+    fn test_generate_key_produces_unique_base64_nonces() {
+        let mut keys = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let key = generate_key();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&key)
+                .expect("valid base64");
+            assert_eq!(decoded.len(), 16);
+            assert!(keys.insert(key), "duplicate handshake key generated");
+        }
     }
 
     mod hex {

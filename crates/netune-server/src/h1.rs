@@ -37,8 +37,8 @@ use tokio::io::AsyncWrite;
 use crate::body::BodySource;
 use crate::config::ServerConfig;
 use crate::diagnostic::{code_for, record_error};
-use crate::dispatch::Prepared;
-use crate::handler::{Handler, Response, ResponseBody};
+use crate::dispatch::{DispatchOutcome, Prepared};
+use crate::handler::{Handler, Response, ResponseBody, ResponseChunk};
 
 /// Serve requests on one accepted connection until it closes or becomes unusable.
 pub(crate) async fn serve_http1<T>(
@@ -133,7 +133,7 @@ pub(crate) async fn serve_http1<T>(
         mark(
             &recorder,
             EventKind::RequestHeadComplete,
-            head.target.len() as u32,
+            u32::try_from(head.target.len()).unwrap_or(u32::MAX),
         );
 
         let method = head.method.clone();
@@ -176,11 +176,14 @@ pub(crate) async fn serve_http1<T>(
             // The peer is waiting for permission before sending its body. Answering is what turns a
             // 1 s stall into no stall at all; a listener that stays silent makes every large upload
             // pay a timeout.
-            let mut io = reader_io(&mut reader);
             if !matches!(
                 tokio::time::timeout(
                     config.write_timeout,
-                    write_interim(&mut io, http::StatusCode::CONTINUE, &http::HeaderMap::new())
+                    write_interim(
+                        reader.transport_mut(),
+                        http::StatusCode::CONTINUE,
+                        &http::HeaderMap::new()
+                    )
                 )
                 .await,
                 Ok(Ok(_))
@@ -199,8 +202,12 @@ pub(crate) async fn serve_http1<T>(
         let mut source = Http1BodySource {
             reader: &mut reader,
         };
-        let (mut response, mut budget) = prepared.run(handler.as_ref(), &mut source).await;
-        close_after |= *drain.borrow();
+        let DispatchOutcome {
+            mut response,
+            mut budget,
+            close_connection,
+        } = prepared.run(handler.as_ref(), &mut source).await;
+        close_after |= close_connection || *drain.borrow();
         // Only a reusable connection needs a discard. Consume one chunk at
         // a time and never grant a second upload deadline after the handler.
         if has_body && !close_after {
@@ -302,8 +309,8 @@ async fn write_exchange(
     }
     crate::date::stamp(&mut head.headers);
 
-    let mut io = reader_io(reader);
-    let mut deadline = crate::write_deadline::WriteDeadline::new(&mut io, write_timeout);
+    let mut deadline =
+        crate::write_deadline::WriteDeadline::new(reader.transport_mut(), write_timeout);
     // The writer borrows the transport rather than owning it, so the reader keeps its receive buffer
     // across the exchange. That is what makes the next pipelined request's bytes survive.
     let Ok(mut writer) = ResponseWriter::start(&mut deadline, method, &head).await else {
@@ -315,8 +322,19 @@ async fn write_exchange(
         EventKind::ResponseHeadSent,
         u32::from(head.status.as_u16()),
     );
-    let Some(written) = write_body(&mut writer, body, recorder, write_timeout).await else {
-        return false;
+    let written = match write_body(&mut writer, body, recorder, write_timeout).await {
+        Ok(written) => written,
+        Err(reason) => {
+            if let Some(reason) = reason {
+                record_error(
+                    recorder,
+                    DiagnosticCode::SERVER_IO,
+                    DiagnosticPhase::Http1,
+                    reason,
+                );
+            }
+            return false;
+        }
     };
     if writer.finish().await.is_err() {
         return false;
@@ -331,25 +349,39 @@ async fn write_body<W: AsyncWrite + Unpin>(
     body: ResponseBody,
     recorder: &TraceCollector,
     write_timeout: Duration,
-) -> Option<u32> {
+) -> Result<u32, Option<String>> {
     match body {
-        ResponseBody::Empty => Some(0),
+        ResponseBody::Empty => Ok(0),
         ResponseBody::Bytes(bytes) => {
-            writer.write(&bytes).await.ok()?;
-            Some(u32::try_from(bytes.len()).unwrap_or(u32::MAX))
+            writer.write(&bytes).await.map_err(|_| None)?;
+            Ok(u32::try_from(bytes.len()).unwrap_or(u32::MAX))
         }
         ResponseBody::Stream(mut stream) => {
             let mut written = 0u32;
-            while let Some(chunk) = crate::handler::next_response_chunk(&mut *stream, write_timeout)
-                .await
-                .ok()?
-            {
-                writer.write(&chunk).await.ok()?;
-                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                written = written.saturating_add(len);
-                mark(recorder, EventKind::ResponseChunkSent, len);
+            loop {
+                match crate::handler::next_response_chunk(&mut *stream, write_timeout).await {
+                    ResponseChunk::Data(chunk) => {
+                        writer.write(&chunk).await.map_err(|_| None)?;
+                        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                        written = written.saturating_add(len);
+                        mark(recorder, EventKind::ResponseChunkSent, len);
+                    }
+                    ResponseChunk::End => break,
+                    ResponseChunk::Error(error) => {
+                        return Err(Some(format!("response body stream failed: {error}")));
+                    }
+                    ResponseChunk::Panic(message) => {
+                        record_error(
+                            recorder,
+                            DiagnosticCode::SERVER_HANDLER_PANIC,
+                            DiagnosticPhase::Server,
+                            message,
+                        );
+                        return Err(None);
+                    }
+                }
             }
-            Some(written)
+            Ok(written)
         }
     }
 }
@@ -363,10 +395,14 @@ async fn write_failure(
     recorder: &TraceCollector,
 ) -> bool {
     let Response { mut head, .. } = response;
+    head.headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("close"),
+    );
     crate::date::stamp(&mut head.headers);
+    let status = u32::from(head.status.as_u16());
     let result = tokio::time::timeout(write_timeout, async {
-        let mut io = reader_io(reader);
-        ResponseWriter::start(&mut io, method, &head)
+        ResponseWriter::start(reader.transport_mut(), method, &head)
             .await?
             .finish()
             .await
@@ -374,6 +410,8 @@ async fn write_failure(
     })
     .await;
     if matches!(result, Ok(Ok(_))) {
+        mark(recorder, EventKind::ResponseHeadSent, status);
+        mark(recorder, EventKind::ResponseEnd, 0);
         return true;
     }
     record_error(
@@ -396,46 +434,6 @@ impl BodySource for Http1BodySource<'_> {
     }
     fn next_chunk(&mut self) -> crate::body::ChunkFuture<'_> {
         Box::pin(self.reader.read_body_chunk())
-    }
-}
-
-/// Borrow the reader's transport for a write.
-///
-/// The codec's reader owns the stream, so writing a response on the same connection means going
-/// through it. `&mut R` is an `AsyncWrite` whenever `R` is, which is what makes this a borrow rather
-/// than a move — and what keeps the receive buffer (the next pipelined request) intact.
-fn reader_io(reader: &mut Reader) -> ReaderWriter<'_> {
-    ReaderWriter(reader)
-}
-
-/// An `AsyncWrite` view of a reader, so a response can be written on the socket the request arrived
-/// on without taking the reader apart.
-pub(crate) struct ReaderWriter<'a>(&'a mut Reader);
-
-impl AsyncWrite for ReaderWriter<'_> {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        std::pin::Pin::new(this.0.transport_mut()).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        std::pin::Pin::new(this.0.transport_mut()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        std::pin::Pin::new(this.0.transport_mut()).poll_shutdown(cx)
     }
 }
 

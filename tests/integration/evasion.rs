@@ -15,8 +15,6 @@
 //! arrival instants survive a loaded machine (they can only be delayed, never merged into
 //! one instant).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

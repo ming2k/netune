@@ -208,6 +208,31 @@ fn split_transport(
     )
 }
 
+struct DirectCleanup {
+    reader: Option<Http1Reader<Box<dyn Transport>>>,
+    stream: Option<Box<dyn Transport>>,
+    sampler: Option<Sampler>,
+    recorder: TraceCollector,
+}
+
+impl Drop for DirectCleanup {
+    fn drop(&mut self) {
+        drop(self.sampler.take());
+        let mut stream = self.stream.take().or_else(|| {
+            self.reader.take().map(|reader| {
+                let (stream, _) = reader.into_inner();
+                stream
+            })
+        });
+        if let Some(transport) = stream.as_mut()
+            && let Some(artifact) = transport.swap_tap(SocketTap::Off).map(Tap::finish)
+            && let TapArtifact::Log(log) = artifact
+        {
+            self.recorder.merge(log);
+        }
+    }
+}
+
 struct ExchangeCleanup {
     handle: Option<SplitHandle>,
     sampler: Option<Sampler>,
@@ -269,11 +294,17 @@ pub(super) fn stamp_transport_headers(
         }
     } else if !head.headers.contains_key(http::header::CONTENT_LENGTH)
         && let Some(len) = body.known_len()
+        && (len > 0
+            || matches!(
+                head.method,
+                http::Method::POST | http::Method::PUT | http::Method::PATCH
+            ))
         && let Ok(value) = http::HeaderValue::from_str(&len.to_string())
     {
         // Materialize Content-Length before the profile so the profile controls
         // its casing and position too; `write_request` only auto-adds one when
-        // the head is not raw.
+        // the head is not raw. Bodyless GET/HEAD/DELETE omit Content-Length: 0
+        // (matching Go `net/http` and the HTTP/2/3 paths).
         head.headers.insert(http::header::CONTENT_LENGTH, value);
     }
     // The Go `net/http` transport offers gzip when the caller did not name an
@@ -329,59 +360,115 @@ pub(super) async fn exchange(
         }
     }
 
-    // Sample the socket for as long as this exchange is in flight. The sampler
-    // gets its own duplicate handle; `socket` travels with the body so the
-    // pool can be handed a live handle when the connection is released.
-    let sampler = socket.as_ref().and_then(|socket| {
-        crate::tcp_info::duplicate(socket)
-            .map(|clone| start_sampler(clone, recorder.clone(), SAMPLE_INTERVAL))
-    });
-
-    // From here `cleanup` owns the connection until `Body` is returned: any
-    // early error or cancellation synchronously extracts and merges the socket
-    // tap into `recorder` before returning to the caller.
-    let (read, write, handle) = split_transport(stream, recorder.clone());
-    let mut reader = Http1Reader::with_limits_and_buffer(read, attempt.config.limits, buffered);
+    // Sample the socket only when tracing is enabled. The sampler gets its own
+    // duplicate handle; `socket` travels with the body so the pool can be
+    // handed a live handle when the connection is released.
+    let sampler = if recorder.is_enabled() {
+        socket.as_ref().and_then(|socket| {
+            crate::tcp_info::duplicate(socket)
+                .map(|clone| start_sampler(clone, recorder.clone(), SAMPLE_INTERVAL))
+        })
+    } else {
+        None
+    };
 
     recorder.mark(EventKind::RequestWriteStart, 0, 0);
     let stream_source = request.body.take_stream()?;
-    let buffered_body = request.body.as_bytes().map(Bytes::copy_from_slice);
-    let body_len = request.body.known_len().unwrap_or(0);
-    let head_for_write = head.clone();
-    let recorder_for_write = recorder.clone();
-    let mut upload = Upload::spawn(async move {
-        let mut write = write;
-        let written = if let Some(mut source) = stream_source {
+
+    if let Some(mut source) = stream_source {
+        // Streaming uploads need concurrent read + write so an early server
+        // rejection (401/413) surfaces while the request body is still sending.
+        let (read, write, handle) = split_transport(stream, recorder.clone());
+        let mut reader = Http1Reader::with_limits_and_buffer(read, attempt.config.limits, buffered);
+
+        let head_for_write = head.clone();
+        let recorder_for_write = recorder.clone();
+        let mut upload = Upload::spawn(async move {
             let mut writer = RequestWriter::start(write, &head_for_write).await?;
             while let Some(chunk) = source.next_chunk().await? {
                 writer.write(&chunk).await?;
             }
-            let written = writer.written() as u32;
-            write = writer.finish().await?;
-            written
-        } else {
-            write_request(&mut write, &head_for_write, buffered_body.as_deref()).await?;
-            u32::try_from(body_len).unwrap_or(u32::MAX)
+            let written = u32::try_from(writer.written()).unwrap_or(u32::MAX);
+            let write = writer.finish().await?;
+            recorder_for_write.mark(EventKind::RequestWriteEnd, written, 0);
+            Ok(write)
+        });
+        let mut cleanup = ExchangeCleanup {
+            handle: Some(handle),
+            sampler,
+            recorder: recorder.clone(),
         };
-        recorder_for_write.mark(EventKind::RequestWriteEnd, written, 0);
-        Ok(write)
-    });
-    let mut cleanup = ExchangeCleanup {
-        handle: Some(handle),
+
+        let response_head = upload
+            .head(
+                attempt.config.response_head_timeout,
+                reader.read_response_head(&head.method),
+            )
+            .await??;
+        let body = Body {
+            transport: Some(H1Transport::Split {
+                reader,
+                upload,
+                handle: cleanup.handle.take(),
+            }),
+            recorder: recorder.clone(),
+            pool: pool.clone(),
+            key,
+            local_port,
+            socket,
+            sampler: cleanup.sampler.take(),
+            reusable: is_reusable(&response_head),
+            _in_flight: in_flight.take(),
+        };
+
+        return Ok(Exchange {
+            head: response_head,
+            body: Box::new(body),
+            connection: info,
+        });
+    }
+
+    // Fast path for buffered / empty requests: write directly on the owned
+    // transport with zero `Arc<Mutex<_>>` splitting, zero body copy, zero
+    // spawned upload task, and deterministic keep-alive pooling on release.
+    let body_bytes = request.body.as_bytes();
+    let body_len = body_bytes.map_or(0, <[u8]>::len);
+    let mut cleanup = DirectCleanup {
+        reader: None,
+        stream: Some(stream),
         sampler,
         recorder: recorder.clone(),
     };
-
-    let response_head = upload
-        .head(
+    if let Some(transport) = cleanup.stream.as_mut() {
+        write_request(transport, &head, body_bytes).await?;
+    }
+    recorder.mark(
+        EventKind::RequestWriteEnd,
+        u32::try_from(body_len).unwrap_or(u32::MAX),
+        0,
+    );
+    let Some(stream) = cleanup.stream.take() else {
+        return Err(NetError::Protocol(
+            "HTTP/1.1 stream missing after write".into(),
+        ));
+    };
+    cleanup.reader = Some(Http1Reader::with_limits_and_buffer(
+        stream,
+        attempt.config.limits,
+        buffered,
+    ));
+    let response_head = {
+        let Some(reader) = cleanup.reader.as_mut() else {
+            return Err(NetError::Protocol("HTTP/1.1 reader missing".into()));
+        };
+        super::upload::bounded(
             attempt.config.response_head_timeout,
             reader.read_response_head(&head.method),
         )
-        .await??;
+        .await??
+    };
     let body = Body {
-        reader: Some(reader),
-        handle: cleanup.handle.take(),
-        upload,
+        transport: cleanup.reader.take().map(H1Transport::Direct),
         recorder: recorder.clone(),
         pool: pool.clone(),
         key,
@@ -399,11 +486,18 @@ pub(super) async fn exchange(
     })
 }
 
+enum H1Transport {
+    Direct(Http1Reader<Box<dyn Transport>>),
+    Split {
+        reader: Http1Reader<SplitRead>,
+        upload: Upload<SplitWrite>,
+        handle: Option<SplitHandle>,
+    },
+}
+
 /// The unread body of an HTTP/1.1 response, and the connection under it.
 struct Body {
-    reader: Option<Http1Reader<SplitRead>>,
-    upload: Upload<SplitWrite>,
-    handle: Option<SplitHandle>,
+    transport: Option<H1Transport>,
     recorder: TraceCollector,
     pool: Pool,
     key: PoolKey,
@@ -417,55 +511,66 @@ struct Body {
 }
 
 impl Body {
-    fn reader(&mut self) -> Result<&mut Http1Reader<SplitRead>, NetError> {
-        self.reader
-            .as_mut()
-            .ok_or_else(|| NetError::Protocol("the HTTP/1.1 connection was released".into()))
-    }
-
     /// Detach the connection and synchronously extract what its tap recorded.
     fn detach(&mut self, try_keep: bool) -> (Option<Box<dyn Transport>>, BytesMut, TapArtifact) {
-        let buffered = match self.reader.take() {
-            Some(reader) => {
-                let (read, buffered) = reader.into_inner();
-                drop(read);
-                buffered
-            }
-            None => BytesMut::new(),
-        };
-        self.upload.release();
         // Stop sampling before the connection goes idle.
         drop(self.sampler.take());
-        let Some(handle) = self.handle.take() else {
-            return (None, buffered, TapArtifact::None);
-        };
-        let (stream, artifact) = handle.release(try_keep);
-        (stream, buffered, artifact)
+        match self.transport.take() {
+            Some(H1Transport::Direct(reader)) => {
+                let (mut stream, buffered) = reader.into_inner();
+                let artifact = stream
+                    .swap_tap(SocketTap::Off)
+                    .map_or(TapArtifact::None, Tap::finish);
+                let kept = if try_keep { Some(stream) } else { None };
+                (kept, buffered, artifact)
+            }
+            Some(H1Transport::Split {
+                reader,
+                mut upload,
+                handle,
+            }) => {
+                let can_keep = try_keep && upload.check().is_ok() && upload.succeeded();
+                let (read, buffered) = reader.into_inner();
+                drop(read);
+                upload.release();
+                let Some(handle) = handle else {
+                    return (None, buffered, TapArtifact::None);
+                };
+                let (stream, artifact) = handle.release(can_keep);
+                (stream, buffered, artifact)
+            }
+            None => (None, BytesMut::new(), TapArtifact::None),
+        }
     }
 }
 
 impl BodySource for Body {
     fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, NetError>> {
         Box::pin(async move {
-            self.upload.check()?;
-            let next = self
-                .reader()?
-                .read_body_chunk()
-                .await
-                .map_err(NetError::from)?;
-            if next.is_none() {
-                self.upload.check()?;
+            match self.transport.as_mut() {
+                Some(H1Transport::Direct(reader)) => {
+                    reader.read_body_chunk().await.map_err(NetError::from)
+                }
+                Some(H1Transport::Split { reader, upload, .. }) => {
+                    upload.check()?;
+                    let next = reader.read_body_chunk().await.map_err(NetError::from)?;
+                    if next.is_none() {
+                        upload.check()?;
+                    }
+                    Ok(next)
+                }
+                None => Err(NetError::Protocol(
+                    "the HTTP/1.1 connection was released".into(),
+                )),
             }
-            Ok(next)
         })
     }
 
     fn release(mut self: Box<Self>, complete: bool) -> Released {
-        let can_pool =
-            complete && self.reusable && self.upload.check().is_ok() && self.upload.succeeded();
+        let can_pool = complete && self.reusable;
         let (stream, buffered, artifact) = self.detach(can_pool);
         if can_pool && let Some(stream) = stream {
-            self.pool.put_http1(
+            self.pool.put(
                 &self.key,
                 stream,
                 buffered,

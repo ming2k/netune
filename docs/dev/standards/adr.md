@@ -1,16 +1,8 @@
-# Architectural Decision Records (ADR) Standards
+# Architecture decision records
 
-This document establishes the qualification criteria, lifecycle, frontmatter schema, and template for Architectural Decision Records in `netune`.
+## 1. Scope
 
----
-
-## 1. Qualification (The 3-Question Test)
-
-To keep the log high-signal, author an ADR only if a proposal meets **at least two** criteria:
-
-1. **High reversal cost** — undoing it would require multi-week refactoring or a breaking migration.
-2. **Cross-boundary blast radius** — it changes crate boundaries, public APIs, wire behaviour, data layouts, or a security/latency guarantee.
-3. **Generates binding red-lines** — it establishes structural constraints that later work must obey.
+Apply the [project decision criteria](../../governance.md#decisions). This standard defines the local record format and lifecycle.
 
 ### Anti-patterns to reject
 

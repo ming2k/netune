@@ -21,13 +21,11 @@
 //! - **Parse and build** ([`packet`]) are pure functions, always present:
 //!   the forge is constructible and testable offline with no capability at
 //!   all. An RST can be *described* in a test; only a socket can send it.
-//! - **Transmit** ([`capture::Capture::send_frame`]) exists only under the
+//! - **Transmit** (`capture::Capture::send_frame`) exists only under the
 //!   `inject` feature and needs `CAP_NET_RAW` at runtime. The default build
-//!   — the one that ships, the one CI builds — is receive-only, and a test
-//!   in `packet::tests` asserts a trait bound that only the default build
-//!   can satisfy... more directly: the default build's binary contains no
-//!   send path, and `cargo check --no-default-features` style gates keep it
-//!   that way.
+//!   — the one that ships, the one CI builds — is receive-only and contains
+//!   no send path; CI enforces this structurally with
+//!   `cargo check --no-default-features`.
 //!
 //! Nothing about the daemon changes: it links neither half by default, and
 //! even with `inject`, the operator runs the binary explicitly, with the
@@ -61,11 +59,11 @@ pub struct Segment {
 impl Segment {
     /// Whether this segment carried application data.
     pub const fn carries_data(&self) -> bool {
-        self.payload_len > 0
+        packet::TcpSegment::is_data_payload(self.payload_len)
     }
 
     /// Whether this segment is a bare acknowledgement.
     pub const fn is_bare_ack(&self) -> bool {
-        self.payload_len == 0 && self.flags & packet::FLAG_ACK != 0
+        packet::TcpSegment::is_bare_ack_fields(self.payload_len, self.flags)
     }
 }

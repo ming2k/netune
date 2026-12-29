@@ -42,7 +42,7 @@ Every postmortem recorded under `docs/dev/postmortems/` must follow this structu
    is incomplete, say which part is missing rather than reconstructing it.
 4. **Detection Gaps**: Why did unit tests, differential oracle parity, `FaultIo`
    chaos injection, loopback e2e, or CI fail to detect this before release? Name the
-   verification layer that should have caught it (see [Testing Standards](../testing.md)).
+   verification layer that should have caught it (see [Testing Standards](../guides/testing.md)).
 5. **Trigger & Underlying Root Cause**: Detailed technical analysis of the
    state-machine failure, framing desynchronization, missing timeout, or boundary leak.
 6. **Action Items & Defense-in-Depth**:
@@ -78,6 +78,6 @@ A Sev 1 or Sev 2 incident without a postmortem blocks the next release.
 
 If the fix establishes a durable boundary or modifies an existing architectural
 contract, it must be ratified as an ADR and registered in
-[`docs/dev/invariants.md`](../invariants.md). The postmortem cites the governing
+[`docs/dev/standards/invariants.md`](invariants.md). The postmortem cites the governing
 ADR; the ADR remains the single source of truth for the invariant's normative
 definition.

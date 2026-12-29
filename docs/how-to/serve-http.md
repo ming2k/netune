@@ -340,11 +340,11 @@ different responses.
   whose right answer depends on your client population, so this crate takes a `rustls::ServerConfig` and
   uses it as given.
 - **One protocol per connection, and only the ones you offer.** `Protocols` defaults to what the build
-  can serve; asking for `HTTP2` in a build without the `http2` feature fails at bind time, and a
-  listener refuses any protocol it does not offer in either direction rather than downgrading.
+  can serve; asking for `HTTP2` in a build without the `http2` feature fails at bind time, a
+  listener refuses any protocol it does not offer in either direction rather than downgrading, and
+  there is no `h2c` upgrade.
 - **No WebSocket upgrade.** The codec's server role is complete, but wiring it to a listener is its own
   decision with its own liveness questions.
-- **One protocol per connection.** No `h2c` upgrade, ever.
 - **Full-duplex streaming** needs the application to buffer or spawn: the transport is the only writer of
   a connection, which is what lets it enforce framing and flow control at all.
 

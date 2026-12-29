@@ -12,11 +12,12 @@
 use thiserror::Error;
 
 use aws_lc_rs::aead::{self, Aad, NONCE_LEN, Nonce};
+use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
 use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::hmac;
 
 use crate::ffi::cbc_transform;
-use crate::zeroize::wipe;
+use crate::zeroize::{ZeroizingVec, wipe};
 
 /// `change_cipher_spec` (the only protected-record exception allowed on the
 /// wire; the handshake layer decides what to do with it).
@@ -40,8 +41,10 @@ pub const LEGACY_VERSION_TLS12: u16 = 0x0301;
 pub const RECORD_HEADER_LEN: usize = 5;
 /// The plaintext fragment ceiling: 2^14 bytes (RFC 8446 §5.1, RFC 5246 §6.2.1).
 pub const MAX_PLAINTEXT_LEN: usize = 0x4000;
-/// The record length ceiling: 2^14 + 256 (RFC 8446 §5.2).
+/// The TLS 1.3 record ciphertext length ceiling: 2^14 + 256 (RFC 8446 §5.2).
 pub const MAX_CIPHERTEXT_LEN: usize = 0x4000 + 256;
+/// The TLS 1.2 CBC record ciphertext length ceiling: 2^14 + 2048 (RFC 5246 §6.2.3.2).
+pub const MAX_CIPHERTEXT_LEN_TLS12: usize = MAX_PLAINTEXT_LEN + 2048;
 
 /// Why a record cannot be framed or protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -198,15 +201,13 @@ pub enum RecordCipher12 {
     /// the handshake's key material in tests. The key block's fixed IV is
     /// otherwise unused in TLS 1.1+ CBC; this gives it the job.
     AesCbcSha1 {
-        /// The HMAC-SHA1 key.
+        /// The HMAC-SHA1 key (20 bytes).
         mac_key: Vec<u8>,
         /// The AES write key (16 or 32 bytes).
         write_key: Vec<u8>,
         /// The key block's otherwise-unused 16-byte fixed IV, used as the
         /// HMAC key that derives the per-record explicit IVs.
         fixed_iv: [u8; 16],
-        /// AES-128 or AES-256.
-        algorithm: &'static aws_lc_rs::cipher::Algorithm,
     },
 }
 
@@ -227,7 +228,6 @@ impl Drop for RecordCipher12 {
                 mac_key,
                 write_key,
                 fixed_iv,
-                ..
             } => {
                 wipe(mac_key);
                 wipe(write_key);
@@ -237,15 +237,35 @@ impl Drop for RecordCipher12 {
     }
 }
 
-/// The TLS 1.2 explicit IV for one CBC record.
-fn cbc_record_iv(fixed_iv: &[u8; 16], sequence: u64) -> Result<[u8; 16], Unspecified> {
-    let mac = hmac::sign(
-        &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, fixed_iv),
-        &sequence.to_be_bytes(),
-    );
+/// The TLS 1.2 explicit IV for one CBC record, derived from a pre-built HMAC key.
+fn cbc_record_iv(iv_key: &hmac::Key, sequence: u64) -> [u8; 16] {
+    let mac = hmac::sign(iv_key, &sequence.to_be_bytes());
     let mut iv = [0u8; 16];
     iv.copy_from_slice(&mac.as_ref()[..16]);
-    Ok(iv)
+    iv
+}
+
+/// Constant-time `a <= b` returning `0xff` when true and `0x00` when false.
+/// Callers must pass values `< 2^31`.
+#[inline(never)]
+fn ct_le_u32(a: u32, b: u32) -> u8 {
+    let diff = b.wrapping_sub(a);
+    let le = ((diff >> 31) ^ 1) as u8;
+    core::hint::black_box(le.wrapping_neg())
+}
+
+/// Constant-time `a == b` returning `0xff` when true and `0x00` when false.
+#[inline(never)]
+fn ct_eq_u32(a: u32, b: u32) -> u8 {
+    let x = a ^ b;
+    let is_zero = (((x | x.wrapping_neg()) >> 31) ^ 1) as u8;
+    core::hint::black_box(is_zero.wrapping_neg())
+}
+
+/// Constant-time `a == b` returning `0xff` when true and `0x00` when false.
+#[inline(never)]
+fn ct_eq_u8(a: u8, b: u8) -> u8 {
+    ct_eq_u32(u32::from(a), u32::from(b))
 }
 
 /// The two record ciphers one TLS 1.2 key block yields: client first,
@@ -276,19 +296,19 @@ pub fn record_ciphers_from_key_block(
     let mac_key_s = take(params.mac_len).to_vec();
     let key_c = take(params.key_len).to_vec();
     let key_s = take(params.key_len).to_vec();
-    let iv_c: [u8; 16] = {
+    let mut iv_c: [u8; 16] = {
         let mut iv = [0u8; 16];
         iv[..params.fixed_iv_len].copy_from_slice(take(params.fixed_iv_len));
         iv
     };
-    let iv_s: [u8; 16] = {
+    let mut iv_s: [u8; 16] = {
         let mut iv = [0u8; 16];
         iv[..params.fixed_iv_len].copy_from_slice(take(params.fixed_iv_len));
         iv
     };
     // One explicit-nonce seed, shared by both directions (it only feeds the
     // carried bytes, which each direction transmits itself).
-    let explicit_seed: [u8; 8] = if params.explicit_len == 8 {
+    let mut explicit_seed: [u8; 8] = if params.explicit_len == 8 {
         let mut seed = [0u8; 8];
         seed.copy_from_slice(take(params.explicit_len));
         seed
@@ -320,11 +340,6 @@ pub fn record_ciphers_from_key_block(
             mac_key: mac_key_c,
             write_key: key_c,
             fixed_iv: iv_c,
-            algorithm: if params.key_len == 16 {
-                &aws_lc_rs::cipher::AES_128
-            } else {
-                &aws_lc_rs::cipher::AES_256
-            },
         },
     };
     let server = match params.kind {
@@ -352,27 +367,152 @@ pub fn record_ciphers_from_key_block(
             mac_key: mac_key_s,
             write_key: key_s,
             fixed_iv: iv_s,
-            algorithm: if params.key_len == 16 {
-                &aws_lc_rs::cipher::AES_128
-            } else {
-                &aws_lc_rs::cipher::AES_256
-            },
         },
     };
+    wipe(&mut iv_c);
+    wipe(&mut iv_s);
+    wipe(&mut explicit_seed);
     Ok((client, server))
+}
+
+/// Validated, pre-expanded TLS 1.2 cipher state cached across records so keys
+/// are validated once at construction and never rebuilt per record.
+#[derive(Debug)]
+enum PreparedCipher12 {
+    AesGcm {
+        key: aead::LessSafeKey,
+        salt: [u8; 4],
+        explicit_seed: [u8; 8],
+        tag_len: usize,
+    },
+    ChaCha20 {
+        key: aead::LessSafeKey,
+        iv: [u8; 12],
+        tag_len: usize,
+    },
+    AesCbcSha1 {
+        mac_key: Box<hmac::Key>,
+        iv_key: Box<hmac::Key>,
+        write_key: Vec<u8>,
+        bits: u16,
+    },
+}
+
+impl Drop for PreparedCipher12 {
+    fn drop(&mut self) {
+        match self {
+            Self::AesGcm {
+                salt,
+                explicit_seed,
+                ..
+            } => {
+                wipe(salt);
+                wipe(explicit_seed);
+            }
+            Self::ChaCha20 { iv, .. } => {
+                wipe(iv);
+            }
+            Self::AesCbcSha1 { write_key, .. } => {
+                wipe(write_key);
+            }
+        }
+    }
+}
+
+impl PreparedCipher12 {
+    fn new(mut cipher: RecordCipher12) -> Result<Self, RecordError> {
+        match &mut cipher {
+            RecordCipher12::AesGcm {
+                key,
+                salt,
+                explicit_seed,
+                algorithm,
+            } => {
+                if key.len() != algorithm.key_len() {
+                    return Err(RecordError::InvalidKeyLength {
+                        expected: algorithm.key_len(),
+                        got: key.len(),
+                    });
+                }
+                let unbound = aead::UnboundKey::new(algorithm, key)?;
+                Ok(Self::AesGcm {
+                    key: aead::LessSafeKey::new(unbound),
+                    salt: *salt,
+                    explicit_seed: *explicit_seed,
+                    tag_len: algorithm.tag_len(),
+                })
+            }
+            RecordCipher12::ChaCha20 { key, iv } => {
+                let expected = aead::CHACHA20_POLY1305.key_len();
+                if key.len() != expected {
+                    return Err(RecordError::InvalidKeyLength {
+                        expected,
+                        got: key.len(),
+                    });
+                }
+                let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key)?;
+                Ok(Self::ChaCha20 {
+                    key: aead::LessSafeKey::new(unbound),
+                    iv: *iv,
+                    tag_len: aead::CHACHA20_POLY1305.tag_len(),
+                })
+            }
+            RecordCipher12::AesCbcSha1 {
+                mac_key,
+                write_key,
+                fixed_iv,
+            } => {
+                let bits = match write_key.len() {
+                    16 => 128,
+                    32 => 256,
+                    got => {
+                        return Err(RecordError::InvalidKeyLength {
+                            expected: if got > 16 { 32 } else { 16 },
+                            got,
+                        });
+                    }
+                };
+                let expected_mac_len = hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY
+                    .digest_algorithm()
+                    .output_len;
+                if mac_key.len() != expected_mac_len {
+                    return Err(RecordError::InvalidKeyLength {
+                        expected: expected_mac_len,
+                        got: mac_key.len(),
+                    });
+                }
+                let mac_key =
+                    Box::new(hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, mac_key));
+                let iv_key = Box::new(hmac::Key::new(
+                    hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                    fixed_iv,
+                ));
+                Ok(Self::AesCbcSha1 {
+                    mac_key,
+                    iv_key,
+                    write_key: std::mem::take(write_key),
+                    bits,
+                })
+            }
+        }
+    }
+
+    const fn is_cbc(&self) -> bool {
+        matches!(self, Self::AesCbcSha1 { .. })
+    }
 }
 
 /// Applies TLS 1.2 record protection in one direction
 /// (RFC 5246 §6.2.3, RFC 5288, RFC 7905).
 #[derive(Debug)]
 pub struct RecordProtector12 {
-    cipher: RecordCipher12,
+    cipher: PreparedCipher12,
 }
 
 /// Removes TLS 1.2 record protection in one direction.
 #[derive(Debug)]
 pub struct RecordUnprotector12 {
-    cipher: RecordCipher12,
+    cipher: PreparedCipher12,
 }
 
 impl RecordUnprotector12 {
@@ -382,15 +522,15 @@ impl RecordUnprotector12 {
     /// [`RecordError::InvalidKeyLength`] when a key does not fit its
     /// algorithm, or [`RecordError::Crypto`] when the primitive refuses.
     pub fn new(cipher: RecordCipher12) -> Result<Self, RecordError> {
-        if let RecordCipher12::AesGcm { key, algorithm, .. } = &cipher
-            && key.len() != algorithm.key_len()
-        {
-            return Err(RecordError::InvalidKeyLength {
-                expected: algorithm.key_len(),
-                got: key.len(),
-            });
-        }
-        Ok(Self { cipher })
+        Ok(Self {
+            cipher: PreparedCipher12::new(cipher)?,
+        })
+    }
+
+    /// Whether this unprotector uses TLS 1.2 AES-CBC (which permits records up
+    /// to [`MAX_CIPHERTEXT_LEN_TLS12`] per RFC 5246 §6.2.3.2).
+    pub(crate) const fn is_cbc(&self) -> bool {
+        self.cipher.is_cbc()
     }
 
     /// Open one record and return its content type and plaintext.
@@ -408,31 +548,43 @@ impl RecordUnprotector12 {
     /// failures, and [`RecordError::Crypto`] when the primitive refuses do.
     pub fn open(&self, sequence: u64, record: &[u8]) -> Result<(u8, Vec<u8>), RecordError> {
         let header = RecordHeader::parse(record)?;
-        if usize::from(header.payload_len) > MAX_CIPHERTEXT_LEN {
+        let max_ciphertext = if self.cipher.is_cbc() {
+            MAX_CIPHERTEXT_LEN_TLS12
+        } else {
+            MAX_CIPHERTEXT_LEN
+        };
+        if usize::from(header.payload_len) > max_ciphertext {
             return Err(RecordError::RecordTooLarge {
                 len: usize::from(header.payload_len),
-                max: MAX_CIPHERTEXT_LEN,
+                max: max_ciphertext,
             });
         }
         match &self.cipher {
-            RecordCipher12::AesGcm {
+            PreparedCipher12::AesGcm {
                 key,
                 salt,
                 explicit_seed: _,
-                algorithm,
+                tag_len,
             } => {
                 if header.legacy_version != LEGACY_VERSION_TLS13
-                    || header.payload_len < 8 + algorithm.tag_len() as u16
+                    || usize::from(header.payload_len) < 8 + *tag_len
                 {
                     return Err(RecordError::LengthMismatch {
                         got: record.len(),
-                        declared: RECORD_HEADER_LEN + 8 + algorithm.tag_len(),
+                        declared: RECORD_HEADER_LEN + 8 + *tag_len,
                     });
                 }
                 if record.len() != RECORD_HEADER_LEN + usize::from(header.payload_len) {
                     return Err(RecordError::LengthMismatch {
                         got: record.len(),
                         declared: RECORD_HEADER_LEN + usize::from(header.payload_len),
+                    });
+                }
+                let plain_len = usize::from(header.payload_len) - 8 - *tag_len;
+                if plain_len > MAX_PLAINTEXT_LEN {
+                    return Err(RecordError::RecordTooLarge {
+                        len: plain_len,
+                        max: MAX_PLAINTEXT_LEN,
                     });
                 }
                 let explicit = &record[RECORD_HEADER_LEN..RECORD_HEADER_LEN + 8];
@@ -442,30 +594,32 @@ impl RecordUnprotector12 {
                 nonce[4..].copy_from_slice(explicit);
                 // The AAD's length field is the plaintext length: payload
                 // minus the explicit nonce and the tag (RFC 5246 §6.2.3.3).
-                let plain_len = usize::from(header.payload_len) - 8 - algorithm.tag_len();
-                let mut aad_header = header.encode();
-                aad_header[3] = (plain_len >> 8) as u8;
-                aad_header[4] = plain_len as u8;
-                let mut aad = Vec::with_capacity(13);
-                aad.extend_from_slice(&sequence.to_be_bytes());
-                aad.extend_from_slice(&aad_header);
-                let mut payload = record[RECORD_HEADER_LEN + 8..].to_vec();
-                let unbound = aead::UnboundKey::new(algorithm, key)?;
-                aead::LessSafeKey::new(unbound)
+                let mut aad = [0u8; 13];
+                aad[..8].copy_from_slice(&sequence.to_be_bytes());
+                aad[8..13].copy_from_slice(&header.encode());
+                aad[11] = (plain_len >> 8) as u8;
+                aad[12] = plain_len as u8;
+                let mut payload = ZeroizingVec::new(record[RECORD_HEADER_LEN + 8..].to_vec());
+                let opened_len = key
                     .open_in_place(
                         Nonce::try_assume_unique_for_key(&nonce)?,
                         Aad::from(aad.as_slice()),
                         &mut payload,
                     )
-                    .map_err(|_| RecordError::DecryptionFailed)?;
-                payload.truncate(plain_len);
-                Ok((header.content_type, payload))
+                    .map_err(|_| RecordError::DecryptionFailed)?
+                    .len();
+                let mut out = payload.into_inner();
+                wipe(&mut out[opened_len..]);
+                out.truncate(opened_len);
+                Ok((header.content_type, out))
             }
-            RecordCipher12::ChaCha20 { key, iv } => {
-                if header.payload_len < aead::CHACHA20_POLY1305.tag_len() as u16 {
+            PreparedCipher12::ChaCha20 { key, iv, tag_len } => {
+                if header.legacy_version != LEGACY_VERSION_TLS13
+                    || usize::from(header.payload_len) < *tag_len
+                {
                     return Err(RecordError::LengthMismatch {
                         got: record.len(),
-                        declared: RECORD_HEADER_LEN + aead::CHACHA20_POLY1305.tag_len(),
+                        declared: RECORD_HEADER_LEN + *tag_len,
                     });
                 }
                 if record.len() != RECORD_HEADER_LEN + usize::from(header.payload_len) {
@@ -474,35 +628,46 @@ impl RecordUnprotector12 {
                         declared: RECORD_HEADER_LEN + usize::from(header.payload_len),
                     });
                 }
+                let plain_len = usize::from(header.payload_len) - *tag_len;
+                if plain_len > MAX_PLAINTEXT_LEN {
+                    return Err(RecordError::RecordTooLarge {
+                        len: plain_len,
+                        max: MAX_PLAINTEXT_LEN,
+                    });
+                }
                 let mut nonce = *iv;
                 for (index, byte) in sequence.to_be_bytes().iter().enumerate() {
                     nonce[4 + index] ^= byte;
                 }
-                let mut aad = Vec::with_capacity(13);
-                aad.extend_from_slice(&sequence.to_be_bytes());
-                aad.extend_from_slice(&record[..RECORD_HEADER_LEN]);
-                let mut payload = record[RECORD_HEADER_LEN..].to_vec();
-                let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key)?;
-                aead::LessSafeKey::new(unbound)
+                // RFC 7905 §2 / RFC 5246 §6.2.3.3: AAD carries the PLAINTEXT
+                // length, not the wire ciphertext length.
+                let mut aad = [0u8; 13];
+                aad[..8].copy_from_slice(&sequence.to_be_bytes());
+                aad[8..13].copy_from_slice(&header.encode());
+                aad[11] = (plain_len >> 8) as u8;
+                aad[12] = plain_len as u8;
+                let mut payload = ZeroizingVec::new(record[RECORD_HEADER_LEN..].to_vec());
+                let opened_len = key
                     .open_in_place(
                         Nonce::try_assume_unique_for_key(&nonce)?,
                         Aad::from(aad.as_slice()),
                         &mut payload,
                     )
-                    .map_err(|_| RecordError::DecryptionFailed)?;
-                Ok((header.content_type, payload))
+                    .map_err(|_| RecordError::DecryptionFailed)?
+                    .len();
+                let mut out = payload.into_inner();
+                wipe(&mut out[opened_len..]);
+                out.truncate(opened_len);
+                Ok((header.content_type, out))
             }
-            RecordCipher12::AesCbcSha1 {
-                mac_key, write_key, ..
+            PreparedCipher12::AesCbcSha1 {
+                mac_key,
+                write_key,
+                bits,
+                ..
             } => {
-                let mac_len = hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY
-                    .digest_algorithm()
-                    .output_len;
-                let bits = match write_key.len() {
-                    16 => 128,
-                    32 => 256,
-                    _ => unreachable!("the key length was checked at construction"),
-                };
+                const MAC_LEN: usize = 20;
+                const ZERO_BLOCKS: [u8; 5 * 64] = [0u8; 5 * 64];
                 if record.len() < RECORD_HEADER_LEN + 16 + 16 {
                     return Err(RecordError::LengthMismatch {
                         got: record.len(),
@@ -521,45 +686,84 @@ impl RecordUnprotector12 {
                     return Err(RecordError::TruncatedHeader { got: record.len() });
                 };
                 let ciphertext = &record[RECORD_HEADER_LEN + 16..];
-                if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+                // Public length check: CBC requires non-empty 16-byte blocks
+                // and at least MAC_LEN + 1 bytes (32 bytes block-aligned).
+                if ciphertext.len() < MAC_LEN + 1 || !ciphertext.len().is_multiple_of(16) {
                     return Err(RecordError::DecryptionFailed);
                 }
-                let decrypted = cbc_transform(bits, write_key, record_iv, ciphertext, false)
-                    .map_err(|_| RecordError::DecryptionFailed)?;
+                let decrypted = ZeroizingVec::new(
+                    cbc_transform(*bits, write_key, record_iv, ciphertext, false)
+                        .map_err(|_| RecordError::DecryptionFailed)?,
+                );
+                let dec_len = decrypted.len();
+                let pad_byte = decrypted[dec_len - 1];
+                let pad_len = usize::from(pad_byte);
+                let max_pad = (dec_len - MAC_LEN - 1).min(255);
+                let pad_in_bounds = ct_le_u32(pad_len as u32, max_pad as u32);
 
-                // Strip the padding: the last byte is the pad length, and
-                // every pad byte must equal it. A malformed shape is the
-                // same uniform error as a MAC failure.
-                let pad_len = decrypted[decrypted.len() - 1];
-                if usize::from(pad_len) + mac_len + 1 > decrypted.len()
-                    || decrypted[decrypted.len() - 1 - usize::from(pad_len)..decrypted.len() - 1]
-                        .iter()
-                        .any(|byte| *byte != pad_len)
-                {
-                    return Err(RecordError::DecryptionFailed);
+                // Constant-time verification of all candidate padding bytes
+                // over a fixed-count tail scan independent of `pad_len`.
+                let check_len = dec_len.min(256);
+                let mut bad_pad = 0u8;
+                for i in 0..check_len {
+                    let in_pad = ct_le_u32(i as u32, pad_len as u32);
+                    bad_pad |= (decrypted[dec_len - 1 - i] ^ pad_byte) & in_pad;
                 }
-                let fragment_len = decrypted.len() - 1 - usize::from(pad_len) - mac_len;
-                let fragment = &decrypted[..fragment_len];
-                let mac = &decrypted[fragment_len..fragment_len + mac_len];
+                let good_pad = pad_in_bounds & ct_eq_u8(bad_pad, 0);
 
-                // MAC over sequence || header (fragment length) || fragment.
+                // Select a valid candidate length in constant time (falling
+                // back to pad=0 when out of bounds) and always compute HMAC.
+                let bounds_mask = (pad_in_bounds as i8) as isize as usize;
+                let effective_pad = pad_len & bounds_mask;
+                let max_frag = dec_len - 1 - MAC_LEN;
+                let min_frag = max_frag - max_pad;
+                let fragment_len = max_frag - effective_pad;
+
+                // Extract the received MAC across all possible offsets without
+                // secret-dependent indexing.
+                let mut received_mac = [0u8; MAC_LEN];
+                for pos in min_frag..=max_frag {
+                    let is_match = ct_eq_u32(pos as u32, fragment_len as u32);
+                    for (dst, &src) in received_mac.iter_mut().zip(&decrypted[pos..pos + MAC_LEN]) {
+                        *dst |= src & is_match;
+                    }
+                }
+
+                // Compute HMAC-SHA1 over sequence || header(fragment_len) || fragment.
                 let mut expected_header = header.encode();
                 expected_header[3] = (fragment_len >> 8) as u8;
                 expected_header[4] = fragment_len as u8;
-                let mut input = Vec::with_capacity(13 + fragment.len());
-                input.extend_from_slice(&sequence.to_be_bytes());
-                input.extend_from_slice(&expected_header);
-                input.extend_from_slice(fragment);
-                let expected = hmac::sign(
-                    &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, mac_key),
-                    &input,
-                );
-                if aws_lc_rs::constant_time::verify_slices_are_equal(expected.as_ref(), mac)
-                    .is_err()
-                {
+                let mut mac_ctx = hmac::Context::with_key(mac_key);
+                mac_ctx.update(&sequence.to_be_bytes());
+                mac_ctx.update(&expected_header);
+                mac_ctx.update(&decrypted[..fragment_len]);
+                let expected = mac_ctx.sign();
+
+                // Equalize SHA-1 compression block count across all candidate
+                // padding lengths to close the Lucky13 block-boundary oracle.
+                let actual_blocks = (13 + fragment_len + 136) / 64;
+                let max_blocks = (13 + max_frag + 136) / 64;
+                let extra_bytes =
+                    (max_blocks.saturating_sub(actual_blocks) * 64).min(ZERO_BLOCKS.len());
+                let mut dummy = digest::Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+                dummy.update(&ZERO_BLOCKS[..extra_bytes]);
+                let _ = core::hint::black_box(dummy.finish());
+
+                let mut mac_diff = 0u8;
+                for (&a, &b) in expected.as_ref().iter().zip(received_mac.iter()) {
+                    mac_diff |= a ^ b;
+                }
+                let good_mac = ct_eq_u8(mac_diff, 0);
+                if core::hint::black_box(good_pad & good_mac) == 0 {
                     return Err(RecordError::DecryptionFailed);
                 }
-                Ok((header.content_type, fragment.to_vec()))
+                if fragment_len > MAX_PLAINTEXT_LEN {
+                    return Err(RecordError::RecordTooLarge {
+                        len: fragment_len,
+                        max: MAX_PLAINTEXT_LEN,
+                    });
+                }
+                Ok((header.content_type, decrypted[..fragment_len].to_vec()))
             }
         }
     }
@@ -572,15 +776,9 @@ impl RecordProtector12 {
     /// [`RecordError::InvalidKeyLength`] when a key does not fit its
     /// algorithm, or [`RecordError::Crypto`] when the primitive refuses.
     pub fn new(cipher: RecordCipher12) -> Result<Self, RecordError> {
-        if let RecordCipher12::AesGcm { key, algorithm, .. } = &cipher
-            && key.len() != algorithm.key_len()
-        {
-            return Err(RecordError::InvalidKeyLength {
-                expected: algorithm.key_len(),
-                got: key.len(),
-            });
-        }
-        Ok(Self { cipher })
+        Ok(Self {
+            cipher: PreparedCipher12::new(cipher)?,
+        })
     }
 
     /// Seal one application-data record: header, explicit nonce where the
@@ -602,14 +800,12 @@ impl RecordProtector12 {
             });
         }
         match &self.cipher {
-            RecordCipher12::AesGcm {
+            PreparedCipher12::AesGcm {
                 key,
                 salt,
                 explicit_seed,
-                algorithm,
+                tag_len,
             } => {
-                let unbound = aead::UnboundKey::new(algorithm, key)?;
-                let key = aead::LessSafeKey::new(unbound);
                 // The carried explicit nonce is the key block's seed XOR the
                 // sequence number (the RFC allows any per-record value; the
                 // carried bytes are what the receiver uses).
@@ -617,7 +813,7 @@ impl RecordProtector12 {
                 for (index, byte) in explicit_seed.iter().enumerate() {
                     explicit[index] ^= byte;
                 }
-                let ciphertext_len = plaintext.len() + key.algorithm().tag_len();
+                let ciphertext_len = plaintext.len() + *tag_len;
                 let header = RecordHeader {
                     content_type,
                     legacy_version: LEGACY_VERSION_TLS13,
@@ -631,13 +827,13 @@ impl RecordProtector12 {
                 // AAD: sequence number || record header, where the header's
                 // length is the PLAINTEXT fragment length (RFC 5246
                 // §6.2.3.3) — not the wire length.
-                let mut aad_header = header;
-                aad_header[3] = (plaintext.len() >> 8) as u8;
-                aad_header[4] = plaintext.len() as u8;
-                let mut aad = Vec::with_capacity(13);
-                aad.extend_from_slice(&sequence.to_be_bytes());
-                aad.extend_from_slice(&aad_header);
-                let mut inner = plaintext.to_vec();
+                let mut aad = [0u8; 13];
+                aad[..8].copy_from_slice(&sequence.to_be_bytes());
+                aad[8..13].copy_from_slice(&header);
+                aad[11] = (plaintext.len() >> 8) as u8;
+                aad[12] = plaintext.len() as u8;
+                let mut inner = Vec::with_capacity(ciphertext_len);
+                inner.extend_from_slice(plaintext);
                 key.seal_in_place_append_tag(
                     Nonce::try_assume_unique_for_key(&nonce)?,
                     Aad::from(aad.as_slice()),
@@ -649,10 +845,8 @@ impl RecordProtector12 {
                 record.extend_from_slice(&inner);
                 Ok(record)
             }
-            RecordCipher12::ChaCha20 { key, iv } => {
-                let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key)?;
-                let key = aead::LessSafeKey::new(unbound);
-                let ciphertext_len = plaintext.len() + key.algorithm().tag_len();
+            PreparedCipher12::ChaCha20 { key, iv, tag_len } => {
+                let ciphertext_len = plaintext.len() + *tag_len;
                 let header = RecordHeader {
                     content_type,
                     legacy_version: LEGACY_VERSION_TLS13,
@@ -665,10 +859,15 @@ impl RecordProtector12 {
                 for (index, byte) in sequence.to_be_bytes().iter().enumerate() {
                     nonce[4 + index] ^= byte;
                 }
-                let mut aad = Vec::with_capacity(13);
-                aad.extend_from_slice(&sequence.to_be_bytes());
-                aad.extend_from_slice(&header);
-                let mut inner = plaintext.to_vec();
+                // RFC 7905 §2 / RFC 5246 §6.2.3.3: AAD carries the PLAINTEXT
+                // length, not the wire ciphertext length.
+                let mut aad = [0u8; 13];
+                aad[..8].copy_from_slice(&sequence.to_be_bytes());
+                aad[8..13].copy_from_slice(&header);
+                aad[11] = (plaintext.len() >> 8) as u8;
+                aad[12] = plaintext.len() as u8;
+                let mut inner = Vec::with_capacity(ciphertext_len);
+                inner.extend_from_slice(plaintext);
                 key.seal_in_place_append_tag(
                     Nonce::try_assume_unique_for_key(&nonce)?,
                     Aad::from(aad.as_slice()),
@@ -679,17 +878,12 @@ impl RecordProtector12 {
                 record.extend_from_slice(&inner);
                 Ok(record)
             }
-            RecordCipher12::AesCbcSha1 {
+            PreparedCipher12::AesCbcSha1 {
                 mac_key,
+                iv_key,
                 write_key,
-                fixed_iv,
-                ..
+                bits,
             } => {
-                let bits = match write_key.len() {
-                    16 => 128,
-                    32 => 256,
-                    _ => unreachable!("the key length was checked at construction"),
-                };
                 // MAC over sequence || header (fragment length) || fragment.
                 let header = RecordHeader {
                     content_type,
@@ -697,28 +891,26 @@ impl RecordProtector12 {
                     payload_len: plaintext.len() as u16,
                 }
                 .encode();
-                let mac = hmac::sign(
-                    &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, mac_key),
-                    &{
-                        let mut input = Vec::with_capacity(13 + plaintext.len());
-                        input.extend_from_slice(&sequence.to_be_bytes());
-                        input.extend_from_slice(&header);
-                        input.extend_from_slice(plaintext);
-                        input
-                    },
-                );
+                let mut mac_ctx = hmac::Context::with_key(mac_key);
+                mac_ctx.update(&sequence.to_be_bytes());
+                mac_ctx.update(&header);
+                mac_ctx.update(plaintext);
+                let mac = mac_ctx.sign();
                 // padding: k pad bytes of value k plus the pad-length byte,
                 // sized so the encrypted unit is block-aligned; a zero k is
                 // legal (RFC 5246 §6.2.3.2) and keeps the shape minimal.
                 let block = 16;
                 let pad_len =
                     (block - ((plaintext.len() + mac.as_ref().len() + 1) % block)) % block;
-                let mut padded = plaintext.to_vec();
+                let mut padded = ZeroizingVec::new(Vec::with_capacity(
+                    plaintext.len() + mac.as_ref().len() + pad_len + 1,
+                ));
+                padded.extend_from_slice(plaintext);
                 padded.extend_from_slice(mac.as_ref());
                 padded.extend(std::iter::repeat_n(pad_len as u8, pad_len));
                 padded.push(pad_len as u8);
-                let record_iv = cbc_record_iv(fixed_iv, sequence)?;
-                let encrypted = cbc_transform(bits, write_key, record_iv, &padded, true)?;
+                let record_iv = cbc_record_iv(iv_key, sequence);
+                let encrypted = cbc_transform(*bits, write_key, record_iv, &padded, true)?;
                 let mut record = Vec::with_capacity(RECORD_HEADER_LEN + 16 + encrypted.len());
                 record.extend_from_slice(&header);
                 record[3] = ((16 + encrypted.len()) >> 8) as u8;
@@ -741,11 +933,23 @@ pub struct RecordUnprotector13 {
     static_iv: [u8; NONCE_LEN],
 }
 
+impl Drop for RecordUnprotector13 {
+    fn drop(&mut self) {
+        wipe(&mut self.static_iv);
+    }
+}
+
 /// Applies TLS 1.3 AEAD record protection in one direction (RFC 8446 §5.2).
 #[derive(Debug)]
 pub struct RecordProtector13 {
     key: aead::LessSafeKey,
     static_iv: [u8; NONCE_LEN],
+}
+
+impl Drop for RecordProtector13 {
+    fn drop(&mut self) {
+        wipe(&mut self.static_iv);
+    }
 }
 
 impl RecordProtector13 {
@@ -785,6 +989,12 @@ impl RecordProtector13 {
         content_type: u8,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, RecordError> {
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(RecordError::RecordTooLarge {
+                len: plaintext.len(),
+                max: MAX_PLAINTEXT_LEN,
+            });
+        }
         // Inner plaintext (RFC 8446 §5.4): content || content_type || zero
         // padding; no padding is ever needed here because the content type
         // byte is always present.
@@ -878,20 +1088,19 @@ impl RecordUnprotector13 {
         }
 
         let aad = Aad::from(&record[..RECORD_HEADER_LEN]);
-        let mut payload = record[RECORD_HEADER_LEN..].to_vec();
+        let mut payload = ZeroizingVec::new(record[RECORD_HEADER_LEN..].to_vec());
         // `open_in_place` decrypts in place and returns the plaintext slice;
         // the tag area behind it is unspecified, so the Vec must be
         // truncated to what the slice covers before anything reads the end.
-        let opened = self
+        let opened_len = self
             .key
             .open_in_place(record_nonce(&self.static_iv, sequence)?, aad, &mut payload)
-            .map_err(|_| RecordError::DecryptionFailed)?;
-        let opened_len = opened.len();
-        payload.truncate(opened_len);
+            .map_err(|_| RecordError::DecryptionFailed)?
+            .len();
 
         // Strip zero padding from the end; the last non-zero byte is the
         // inner content type.
-        let mut inner_len = payload.len();
+        let mut inner_len = opened_len;
         while inner_len > 0 && payload[inner_len - 1] == 0 {
             inner_len -= 1;
         }
@@ -899,7 +1108,18 @@ impl RecordUnprotector13 {
             return Err(RecordError::InnerPlaintextEmpty);
         }
         let content_type = payload[inner_len - 1];
-        Ok((content_type, payload[..inner_len - 1].to_vec()))
+        let plaintext_len = inner_len - 1;
+        // RFC 8446 §5.2: the decrypted plaintext fragment MUST NOT exceed 2^14 bytes.
+        if plaintext_len > MAX_PLAINTEXT_LEN {
+            return Err(RecordError::RecordTooLarge {
+                len: plaintext_len,
+                max: MAX_PLAINTEXT_LEN,
+            });
+        }
+        let mut out = payload.into_inner();
+        wipe(&mut out[plaintext_len..]);
+        out.truncate(plaintext_len);
+        Ok((content_type, out))
     }
 }
 

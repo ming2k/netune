@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -52,8 +52,7 @@ pub use netune_tls::verifier::Verifier as OwnedVerifier;
 /// assertion about what the peer will see, and a typo must not quietly
 /// downgrade it.
 ///
-/// Targets without a selection present [`Preset::NetuneDefault`]; plaintext
-/// targets pass through untouched (there is no hello to shape).
+/// Plaintext targets pass through untouched (there is no hello to shape).
 pub struct TlsRouterConnector<C: Connector> {
     inner: C,
     /// Custom profiles registered ahead of the built-in presets; a custom
@@ -70,7 +69,9 @@ pub struct TlsRouterConnector<C: Connector> {
     rustls_alpn: Vec<Vec<u8>>,
     /// Cached platform-verifier `rustls::ClientConfig` built once on demand so
     /// root store loading and TLS session resumption persist across connections.
-    cached_platform_config: OnceLock<Result<Arc<rustls::ClientConfig>, String>>,
+    /// Uses `Mutex<Option<...>>` so a transient init error is never permanently
+    /// latched.
+    cached_platform_config: Mutex<Option<Arc<rustls::ClientConfig>>>,
     /// The owned engine was selected explicitly (for example by a pinned
     /// verifier or a profile), so the default rustls path is not used.
     force_owned: bool,
@@ -90,7 +91,7 @@ impl<C: Connector> TlsRouterConnector<C> {
             verifier: netune_tls::Verifier::WebpkiRoots,
             rustls_config: None,
             rustls_alpn: vec![b"http/1.1".to_vec()],
-            cached_platform_config: OnceLock::new(),
+            cached_platform_config: Mutex::new(None),
             force_owned: false,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             session_cache: netune_tls::session::SessionCache::new(),
@@ -114,7 +115,7 @@ impl<C: Connector> TlsRouterConnector<C> {
     #[must_use]
     pub fn with_rustls_alpn(mut self, alpn: Vec<Vec<u8>>) -> Self {
         self.rustls_alpn = alpn;
-        self.cached_platform_config = OnceLock::new();
+        self.cached_platform_config = Mutex::new(None);
         self
     }
 
@@ -199,6 +200,7 @@ impl<C: Connector> TlsRouterConnector<C> {
     /// egress connection records (`[INV-TLS-08]`).
     async fn owned_handshake(
         &self,
+        profile_name: &str,
         profile: &TlsProfile,
         established: Established,
         target: &Target,
@@ -209,11 +211,10 @@ impl<C: Connector> TlsRouterConnector<C> {
             return Ok(established);
         };
 
-        recorder.mark(EventKind::TlsStart, 0, 0);
         let (mut hello, shares) = profile.connect_params(&server_name)?;
         let session_key = netune_tls::session::SessionKey {
             server_name: server_name.clone(),
-            profile_name: profile.name.to_owned(),
+            profile_name: profile_name.to_owned(),
             alpn: profile.blueprint.alpn.clone(),
         };
         let offered_psk = if profile.blueprint.psk_key_exchange_modes.is_some()
@@ -243,6 +244,7 @@ impl<C: Connector> TlsRouterConnector<C> {
         } else {
             None
         };
+        recorder.mark(EventKind::TlsStart, u32::from(offered_psk.is_some()), 0);
 
         let connector = netune_tls::OwnedTlsConnector;
         let session_store = if profile.blueprint.psk_key_exchange_modes.is_some() {
@@ -281,11 +283,7 @@ impl<C: Connector> TlsRouterConnector<C> {
             NetError::Connect(ConnectError::tls(server_name.clone(), message).with_source(error))
         })?;
 
-        let alpn = match stream.alpn() {
-            Some(b"http/1.1") => Alpn::Http11,
-            Some(b"h2") => Alpn::H2,
-            _ => Alpn::Unknown,
-        };
+        let alpn = Alpn::from_name(stream.alpn());
         let alpn_protocol = stream.alpn().map(<[u8]>::to_vec);
         // Which version's protectors the connection carries is the recorded
         // version fact: 13 for a TLS 1.3 connection, 12 for a TLS 1.2 one.
@@ -293,7 +291,7 @@ impl<C: Connector> TlsRouterConnector<C> {
             netune_tls::ProtectorsKind::Tls13 => 13u32,
             netune_tls::ProtectorsKind::Tls12 => 12u32,
         };
-        recorder.mark(EventKind::TlsEnd, 0, 0);
+        recorder.mark(EventKind::TlsEnd, u32::from(stream.resumed()), 0);
         recorder.mark(EventKind::TlsInfo, u32::from(alpn.code()), version_code);
 
         Ok(Established {
@@ -307,6 +305,28 @@ impl<C: Connector> TlsRouterConnector<C> {
 }
 
 impl<C: Connector> TlsRouterConnector<C> {
+    fn platform_rustls_config(&self) -> Result<Arc<rustls::ClientConfig>, NetError> {
+        let mut guard = self
+            .cached_platform_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(config) = guard.as_ref() {
+            return Ok(Arc::clone(config));
+        }
+        let mut config = rustls::ClientConfig::with_platform_verifier().map_err(|error| {
+            NetError::Connect(ConnectError::config(
+                DiagnosticPhase::Tls,
+                format!("rustls platform verifier: {error}"),
+            ))
+        })?;
+        if config.alpn_protocols.is_empty() {
+            config.alpn_protocols = self.rustls_alpn.clone();
+        }
+        let config = Arc::new(config);
+        *guard = Some(Arc::clone(&config));
+        Ok(config)
+    }
+
     /// The audited production path: rustls with the platform verifier.
     ///
     /// The owned engine remains available for fingerprint identities, but it
@@ -324,22 +344,7 @@ impl<C: Connector> TlsRouterConnector<C> {
 
         let config = match &self.rustls_config {
             Some(config) => Arc::clone(config),
-            None => self
-                .cached_platform_config
-                .get_or_init(|| {
-                    rustls::ClientConfig::with_platform_verifier()
-                        .map(|mut config| {
-                            if config.alpn_protocols.is_empty() {
-                                config.alpn_protocols = self.rustls_alpn.clone();
-                            }
-                            Arc::new(config)
-                        })
-                        .map_err(|error| format!("rustls platform verifier: {error}"))
-                })
-                .clone()
-                .map_err(|message| {
-                    NetError::Connect(ConnectError::config(DiagnosticPhase::Tls, message))
-                })?,
+            None => self.platform_rustls_config()?,
         };
         let connector = tokio_rustls::TlsConnector::from(config);
         let domain = ServerName::try_from(server_name.clone()).map_err(|error| {
@@ -369,18 +374,18 @@ impl<C: Connector> TlsRouterConnector<C> {
         })?;
 
         let (_, session) = stream.get_ref();
-        let alpn = match session.alpn_protocol() {
-            Some(b"http/1.1") => Alpn::Http11,
-            Some(b"h2") => Alpn::H2,
-            _ => Alpn::Unknown,
-        };
+        let alpn = Alpn::from_name(session.alpn_protocol());
         let alpn_protocol = session.alpn_protocol().map(<[u8]>::to_vec);
         let version_code = match session.protocol_version() {
             Some(rustls::ProtocolVersion::TLSv1_3) => 13,
             Some(rustls::ProtocolVersion::TLSv1_2) => 12,
             _ => 0,
         };
-        recorder.mark(EventKind::TlsEnd, 0, 0);
+        let resumed = matches!(
+            session.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed)
+        );
+        recorder.mark(EventKind::TlsEnd, u32::from(resumed), 0);
         recorder.mark(EventKind::TlsInfo, u32::from(alpn.code()), version_code);
 
         Ok(Established {
@@ -482,13 +487,20 @@ impl<C: Connector> Connector for TlsRouterConnector<C> {
             )));
         }
         let use_owned = engine == Some("netune-tls") || has_profile || self.force_owned;
-        let established = self.inner.connect(target, recorder).await?;
-        if use_owned {
+        // Resolve the profile BEFORE opening a TCP connection so an unknown
+        // profile name fails loudly without spending DNS/TCP I/O.
+        let resolved_owned = if use_owned {
             let name = target.tls_profile().unwrap_or(Preset::NetuneDefault.name());
             let profile = self
                 .resolve(name)
                 .ok_or_else(|| unknown_profile_error(name))?;
-            self.owned_handshake(&profile, established, target, recorder)
+            Some((name, profile))
+        } else {
+            None
+        };
+        let established = self.inner.connect(target, recorder).await?;
+        if let Some((profile_name, profile)) = resolved_owned {
+            self.owned_handshake(profile_name, &profile, established, target, recorder)
                 .await
         } else {
             self.rustls_handshake(established, target, recorder).await

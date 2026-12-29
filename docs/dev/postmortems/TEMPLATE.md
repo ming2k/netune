@@ -52,4 +52,4 @@ Each item names an owner and a verifiable completion criterion.
 - [ ] The reproducing test fails before the fix and passes after it.
 - [ ] The terminal diagnostic code is registered and documented.
 - [ ] The trace bundle is attached or linked.
-- [ ] Any durable boundary change is ratified in an ADR and indexed in `docs/dev/invariants.md`.
+- [ ] Any durable boundary change is ratified in an ADR and indexed in `docs/dev/standards/invariants.md`.

@@ -8,11 +8,11 @@ use netune_http2::server::{
     H2Handler, H2Request, H2Response, H2ResponseBody, ResponseFuture as H2ResponseFuture,
     ServerSession, ServerSessionConfig, SessionEnd, SessionObserver, StreamEvent,
 };
-use netune_trace::{DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind};
+use netune_trace::{DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind, TraceCollector};
 use tokio::sync::mpsc;
 
 use crate::body::BodySource;
-use crate::handler::{BodyStream, Handler, Response, ResponseBody};
+use crate::handler::{BodyStream, Handler, Response, ResponseBody, ResponseChunk};
 use crate::multiplexed::{StreamRequest, response_headers};
 
 /// Serve one HTTP/2 connection on behalf of `handler`.
@@ -92,7 +92,12 @@ impl HandlerAdapter {
                 request.stream_id,
             )
             .await;
-        translate_response(response, self.config.write_timeout)
+        translate_response(
+            response,
+            self.config.write_timeout,
+            self.recorder.trace.clone(),
+            request.stream_id,
+        )
     }
 }
 
@@ -111,7 +116,12 @@ impl BodySource for H2BodySource {
 }
 
 /// Turn an orchestrator [`Response`] into one the HTTP/2 session writes.
-fn translate_response(response: Response, timeout: std::time::Duration) -> H2Response {
+fn translate_response(
+    response: Response,
+    timeout: std::time::Duration,
+    recorder: TraceCollector,
+    stream_id: u32,
+) -> H2Response {
     let Response { head, body } = response;
     let headers = response_headers(head.headers);
     let body = match body {
@@ -120,7 +130,7 @@ fn translate_response(response: Response, timeout: std::time::Duration) -> H2Res
         ResponseBody::Bytes(bytes) => H2ResponseBody::Bytes(bytes),
         ResponseBody::Stream(stream) => {
             let (tx, rx) = mpsc::channel(4);
-            tokio::spawn(pump(stream, tx, timeout));
+            tokio::spawn(pump(stream, tx, timeout, recorder, stream_id));
             H2ResponseBody::CheckedStream(rx)
         }
     };
@@ -132,6 +142,8 @@ async fn pump(
     mut stream: Box<dyn BodyStream>,
     tx: mpsc::Sender<Option<Bytes>>,
     timeout: std::time::Duration,
+    recorder: TraceCollector,
+    stream_id: u32,
 ) {
     loop {
         let Ok(slot) = tx.reserve().await else { return };
@@ -141,12 +153,22 @@ async fn pump(
             result = crate::handler::next_response_chunk(&mut *stream, timeout) => result,
         };
         match next {
-            Ok(Some(chunk)) => slot.send(Some(chunk)),
-            Ok(None) => {
+            ResponseChunk::Data(chunk) => slot.send(Some(chunk)),
+            ResponseChunk::End => {
                 slot.send(None);
                 return;
             }
-            _ => return,
+            ResponseChunk::Error(_) => return,
+            ResponseChunk::Panic(message) => {
+                crate::diagnostic::record_error_stream(
+                    &recorder,
+                    stream_id,
+                    DiagnosticCode::SERVER_HANDLER_PANIC,
+                    DiagnosticPhase::Server,
+                    message,
+                );
+                return;
+            }
         }
     }
 }
@@ -208,7 +230,14 @@ mod tests {
     async fn producer_timeout_closes_without_a_success_marker() {
         let (_input, stream) = mpsc::channel(1);
         let (tx, mut output) = mpsc::channel(1);
-        pump(Box::new(stream), tx, Duration::from_secs(1)).await;
+        pump(
+            Box::new(stream),
+            tx,
+            Duration::from_secs(1),
+            TraceCollector::disabled(),
+            1,
+        )
+        .await;
         assert_eq!(output.recv().await, None);
     }
 
@@ -216,12 +245,43 @@ mod tests {
     async fn stream_reset_drops_a_blocked_producer_immediately() {
         let (input, stream) = mpsc::channel(1);
         let (tx, output) = mpsc::channel(1);
-        let task = tokio::spawn(pump(Box::new(stream), tx, Duration::from_secs(60)));
+        let task = tokio::spawn(pump(
+            Box::new(stream),
+            tx,
+            Duration::from_secs(60),
+            TraceCollector::disabled(),
+            1,
+        ));
         tokio::task::yield_now().await;
         drop(output);
         tokio::time::timeout(Duration::from_secs(1), input.closed())
             .await
             .expect("cancelled");
         task.await.expect("pump");
+    }
+
+    #[tokio::test]
+    async fn panicking_response_stream_is_contained_and_recorded() {
+        struct Boom;
+        impl BodyStream for Boom {
+            fn next_chunk(&mut self) -> crate::handler::ChunkFuture<'_> {
+                Box::pin(async { panic!("stream panic") })
+            }
+        }
+        let recorder = TraceCollector::start_ingress(16);
+        let (tx, mut output) = mpsc::channel(1);
+        pump(
+            Box::new(Boom),
+            tx,
+            Duration::from_secs(1),
+            recorder.clone(),
+            3,
+        )
+        .await;
+        assert_eq!(output.recv().await, None);
+        let diag = recorder.diagnostics();
+        let last = diag.last_error().expect("panic diagnostic");
+        assert_eq!(last.code, DiagnosticCode::SERVER_HANDLER_PANIC);
+        assert!(last.message.contains("stream panic"));
     }
 }

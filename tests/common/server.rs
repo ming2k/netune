@@ -157,8 +157,6 @@ pub async fn read_until(
     }
 }
 
-pub use test_support::ScriptedIo;
-
 /// Wait until the response for a `Content-Length` body has fully arrived.
 pub fn response_complete(bytes: &[u8]) -> bool {
     let Some(head_end) = find(bytes, b"\r\n\r\n") else {

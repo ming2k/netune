@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::event::{Event, EventKind, TimeSource};
 use crate::log::EventLog;
-use crate::record::TraceSink;
+use crate::record::{Flow, TraceSink};
 use crate::trace::{Fidelity, TraceMeta};
 
 /// A strategy for observing bytes crossing one transport stream.
@@ -110,26 +110,34 @@ impl Tap for Counters {
 /// crate, so a caller cannot manufacture `Read`/`Write` events and inject them
 /// through [`crate::TraceCollector::merge`]. Only a [`Tap`] produces a `TapLog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TapLog(EventLog);
+pub struct TapLog {
+    log: EventLog,
+    sink_dropped: u32,
+}
 
 impl TapLog {
     /// Number of retained events in this tap log.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.log.len()
     }
 
     /// Whether no events were recorded.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.log.is_empty()
     }
 
     /// Number of events evicted due to ring capacity.
     pub fn dropped(&self) -> u32 {
-        self.0.dropped()
+        self.log.dropped()
     }
 
-    pub(crate) fn into_event_log(self) -> EventLog {
-        self.0
+    /// Number of byte-path events declined by the attached [`TraceSink`].
+    pub fn sink_dropped(&self) -> u32 {
+        self.sink_dropped
+    }
+
+    pub(crate) fn into_parts(self) -> (EventLog, u32) {
+        (self.log, self.sink_dropped)
     }
 }
 
@@ -137,7 +145,7 @@ impl std::ops::Deref for TapLog {
     type Target = EventLog;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.log
     }
 }
 
@@ -153,6 +161,7 @@ pub struct Ring {
     log: EventLog,
     meta: TraceMeta,
     sink: Option<Arc<dyn TraceSink>>,
+    sink_dropped: u32,
 }
 
 impl Ring {
@@ -177,6 +186,7 @@ impl Ring {
             log: EventLog::with_capacity(capacity),
             meta,
             sink,
+            sink_dropped: 0,
         }
     }
 
@@ -185,13 +195,20 @@ impl Ring {
         self.origin
     }
 
+    /// Number of byte-path events declined by the attached [`TraceSink`].
+    pub fn sink_dropped(&self) -> u32 {
+        self.sink_dropped
+    }
+
     fn now_ns(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn emit(&self, event: Event) {
-        if let Some(sink) = &self.sink {
-            let _ = sink.event(&self.meta, event);
+    fn emit(&mut self, event: Event) {
+        if let Some(sink) = &self.sink
+            && sink.event(&self.meta, event) == Flow::Drop
+        {
+            self.sink_dropped = self.sink_dropped.saturating_add(1);
         }
     }
 }
@@ -231,7 +248,10 @@ impl Tap for Ring {
     }
 
     fn finish(self) -> Self::Output {
-        TapLog(self.log)
+        TapLog {
+            log: self.log,
+            sink_dropped: self.sink_dropped,
+        }
     }
 }
 
@@ -385,5 +405,23 @@ mod tests {
         assert_eq!(events[1].kind, EventKind::Write);
         assert_eq!(events[1].a, 4);
         assert!(events[1].at_ns >= events[0].at_ns);
+    }
+
+    #[test]
+    fn ring_counts_sink_drops() {
+        #[derive(Debug)]
+        struct DropAll;
+        impl TraceSink for DropAll {
+            fn event(&self, _meta: &TraceMeta, _event: Event) -> Flow {
+                Flow::Drop
+            }
+        }
+
+        let mut ring = Ring::new(Instant::now(), 8, Some(Arc::new(DropAll)));
+        ring.read(12, TimeSource::Syscall);
+        ring.wrote(8);
+        assert_eq!(ring.sink_dropped(), 2);
+        let tap_log = ring.finish();
+        assert_eq!(tap_log.sink_dropped(), 2);
     }
 }

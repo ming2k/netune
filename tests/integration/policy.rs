@@ -5,8 +5,6 @@
 //! carry credentials to another origin. The assertions are about *behaviour* and
 //! about what the trace recorded, because both are the contract.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 

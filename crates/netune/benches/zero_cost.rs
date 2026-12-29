@@ -5,29 +5,40 @@
 //! empty loop except for the `black_box` barrier. `Counters` is the L0 floor:
 //! arithmetic only, no clock and no allocation.
 //!
-//! The wall-clock measurements in `tests/overhead.rs` remain diagnostic; this
+//! The wall-clock measurements in `tests/integration/overhead.rs` remain diagnostic; this
 //! bench is the deterministic gate.
 
 use std::hint::black_box;
 
-use gungraun::{library_benchmark, library_benchmark_group, main};
+use gungraun::{
+    Callgrind, EventKind, LibraryBenchmarkConfig, library_benchmark, library_benchmark_group, main,
+};
 use netune_trace::{Counters, NoTap, Tap, TimeSource};
 
-#[library_benchmark]
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Callgrind::default().hard_limits([(EventKind::Ir, 250)]))
+)]
 fn no_tap_read() {
     let mut tap = NoTap;
     tap.read(1448, TimeSource::Syscall);
     black_box(&tap);
 }
 
-#[library_benchmark]
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Callgrind::default().hard_limits([(EventKind::Ir, 500)]))
+)]
 fn counters_read() {
     let mut tap = Counters::default();
     tap.read(1448, TimeSource::Syscall);
     black_box(&tap);
 }
 
-#[library_benchmark]
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Callgrind::default().hard_limits([(EventKind::Ir, 500)]))
+)]
 fn counters_wrote() {
     let mut tap = Counters::default();
     tap.wrote(1448);

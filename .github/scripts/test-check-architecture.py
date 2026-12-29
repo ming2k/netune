@@ -138,7 +138,6 @@ BASE_FILES: dict[str, str] = {
         name="netune-quic",
         dependencies="""
             netune-egress = { path = "../netune-egress", version = "1.2.3" }
-            netune-io = { path = "../netune-io", version = "1.2.3" }
             netune-trace = { path = "../netune-trace", version = "1.2.3" }
         """,
     ),
@@ -229,6 +228,21 @@ def test_direct_error_event_is_reported() -> None:
             }
         ),
         message="a crate emits EventKind::Error directly",
+    )
+
+
+def test_error_event_in_comment_is_allowed() -> None:
+    expect_clean(
+        "ARCH-011",
+        merged(
+            **{
+                "crates/netune/src/diag.rs": (
+                    "/// Never emit EventKind::Error directly; use record_error.\n"
+                    "pub fn clean() {}\n"
+                )
+            }
+        ),
+        message="prose comment mentioning EventKind::Error",
     )
 
 
@@ -584,7 +598,6 @@ def test_rustls_in_the_owned_tls_engine_is_reported() -> None:
                 "crates/netune-tls/Cargo.toml": manifest(
                     name="netune-tls",
                     dependencies="""
-                        netune-trace = { path = "../netune-trace", version = "1.2.3" }
                         rustls = "0.23"
                     """,
                 )
@@ -601,9 +614,6 @@ def test_rustls_as_a_dev_oracle_in_the_tls_engine_is_allowed() -> None:
             **{
                 "crates/netune-tls/Cargo.toml": manifest(
                     name="netune-tls",
-                    dependencies="""
-                        netune-trace = { path = "../netune-trace", version = "1.2.3" }
-                    """,
                     dev_dependencies="""
                         rustls = "0.23"
                     """,
@@ -611,6 +621,49 @@ def test_rustls_as_a_dev_oracle_in_the_tls_engine_is_allowed() -> None:
             }
         ),
         message="rustls as the dev-only differential oracle of netune-tls",
+    )
+
+
+def test_renamed_target_forbidden_runtime_is_reported() -> None:
+    expect(
+        "ARCH-006",
+        merged(
+            **{
+                "crates/netune/Cargo.toml": (
+                    "[package]\nname = \"netune\"\nversion.workspace = true\n\n"
+                    "[target.'cfg(unix)'.dependencies]\n"
+                    "http_client = { package = \"reqwest\", version = \"0.12\" }\n"
+                )
+            }
+        ),
+        message="renamed forbidden HTTP client hidden in target-specific dependencies",
+    )
+
+
+def test_root_src_lib_is_reported() -> None:
+    expect(
+        "ARCH-012",
+        merged(**{"src/lib.rs": "pub fn stray() {}\n"}),
+        message="stray root src/lib.rs turns root harness into a product crate",
+    )
+
+
+def test_root_dev_dependency_pin_drift_is_reported() -> None:
+    expect(
+        "ARCH-009",
+        merged(
+            **{
+                "Cargo.toml": BASE_FILES["Cargo.toml"].replace(
+                    'version = "1.2.3"', 'version = "0.0.1"', 1
+                ).replace(
+                    'version = "0.0.1"', 'version = "1.2.3"', 1
+                ).replace(
+                    'test-support = { path = "crates/test-support", version = "1.2.3" }',
+                    'test-support = { path = "crates/test-support", version = "0.0.1" }',
+                )
+            }
+        ),
+        message="root dev-dependency pinned off the workspace version",
     )
 
 
@@ -651,7 +704,6 @@ def test_rustls_on_the_ratified_ingress_and_quic_paths_is_allowed() -> None:
                     name="netune-quic",
                     dependencies="""
                         netune-egress = { path = "../netune-egress", version = "1.2.3" }
-                        netune-io = { path = "../netune-io", version = "1.2.3" }
                         netune-trace = { path = "../netune-trace", version = "1.2.3" }
                         rustls = "0.23"
                     """,

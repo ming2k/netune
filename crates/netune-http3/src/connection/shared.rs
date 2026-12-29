@@ -8,16 +8,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::{Bytes, BytesMut};
-use netune_quic::owned::Connection;
+use netune_quic::{Connection, RecvStream, SendStream};
 use tokio::sync::{mpsc, watch};
-
-use netune_quic::owned::{RecvStream, SendStream};
 
 use crate::error::H3Error;
 use crate::profile::H3SettingsProfile;
-use crate::proto::code::error_code;
+use crate::proto::code::{error_code, setting_id};
 use crate::proto::settings::Settings;
 use crate::qpack::{Decoder, DecoderInstruction, Encoder, HeaderField, QpackError};
+
+use super::Role;
+
+const MAX_PENDING_DATAGRAM_STREAMS: usize = 128;
 
 /// An error that closes the whole H3 connection.
 #[derive(Debug, Clone)]
@@ -35,6 +37,7 @@ pub enum ControlCommand {
 /// State shared by every stream on one connection.
 pub struct Shared {
     pub connection: Connection,
+    role: Role,
     encoder: Mutex<Encoder>,
     decoder: Mutex<Decoder>,
     qpack_encoder_tx: mpsc::UnboundedSender<Bytes>,
@@ -90,9 +93,9 @@ pub enum H3ExtensionStream {
 }
 
 impl Shared {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         connection: Connection,
+        role: Role,
         settings: &H3SettingsProfile,
         qpack_encoder_tx: mpsc::UnboundedSender<Bytes>,
         qpack_decoder_tx: mpsc::UnboundedSender<Bytes>,
@@ -114,6 +117,7 @@ impl Shared {
         let (settings_tx, _) = watch::channel(false);
         Ok(Self {
             connection,
+            role,
             encoder: Mutex::new(Encoder::new()),
             decoder: Mutex::new(decoder),
             qpack_encoder_tx,
@@ -184,12 +188,42 @@ impl Shared {
         !self.seen_decoder.swap(true, Ordering::SeqCst)
     }
 
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
     pub fn goaway(&self) -> Option<u64> {
         *self.goaway_tx.borrow()
     }
 
-    pub fn set_goaway(&self, stream_id: u64) {
+    pub fn set_goaway(&self, stream_id: u64) -> Result<(), H3Error> {
+        // RFC 9114 §5.2: on a client receiving a server GOAWAY, the ID must be
+        // a valid client-initiated bidirectional stream ID (divisible by 4);
+        // in both directions a subsequent GOAWAY MUST NOT increase the ID.
+        if self.role == Role::Client && !stream_id.is_multiple_of(4) {
+            self.set_error(
+                error_code::H3_ID_ERROR,
+                "server GOAWAY ID is not a client-initiated bidirectional stream ID",
+            );
+            return Err(H3Error::Connection {
+                code: error_code::H3_ID_ERROR,
+                message: "invalid GOAWAY stream ID".to_string(),
+            });
+        }
+        if let Some(previous) = *self.goaway_tx.borrow()
+            && stream_id > previous
+        {
+            self.set_error(
+                error_code::H3_ID_ERROR,
+                "subsequent GOAWAY increased the stream/push ID",
+            );
+            return Err(H3Error::Connection {
+                code: error_code::H3_ID_ERROR,
+                message: "non-monotonic GOAWAY ID".to_string(),
+            });
+        }
         let _ = self.goaway_tx.send_replace(Some(stream_id));
+        Ok(())
     }
 
     pub async fn send_goaway(&self, stream_id: u64) -> Result<(), H3Error> {
@@ -222,6 +256,7 @@ impl Shared {
         block: &[u8],
     ) -> Result<Vec<HeaderField>, H3Error> {
         let mut generation = self.insert_tx.subscribe();
+        let mut error_rx = self.error_tx.subscribe();
         let mut guard: Option<BlockedGuard<'_>> = None;
         loop {
             self.check_error()?;
@@ -261,9 +296,20 @@ impl Shared {
                         }
                         guard = Some(BlockedGuard(&self.blocked));
                     }
-                    if generation.changed().await.is_err() {
-                        self.check_error()?;
-                        return Err(H3Error::H3("QPACK insertion generator closed".to_string()));
+                    tokio::select! {
+                        changed = generation.changed() => {
+                            if changed.is_err() {
+                                self.check_error()?;
+                                return Err(H3Error::H3("QPACK insertion generator closed".to_string()));
+                            }
+                        }
+                        _ = error_rx.changed() => {
+                            self.check_error()?;
+                        }
+                        _ = self.connection.closed() => {
+                            self.check_error()?;
+                            return Err(H3Error::H3("connection closed while waiting for QPACK insertions".to_string()));
+                        }
                     }
                 }
                 Err(error) => {
@@ -331,10 +377,15 @@ impl Shared {
 
     pub async fn wait_settings(&self) {
         let mut settings = self.settings_tx.subscribe();
-        if *settings.borrow() {
+        let mut error_rx = self.error_tx.subscribe();
+        if *settings.borrow() || error_rx.borrow().is_some() || self.connection.is_closed() {
             return;
         }
-        let _ = settings.changed().await;
+        tokio::select! {
+            _ = settings.changed() => {}
+            _ = error_rx.changed() => {}
+            _ = self.connection.closed() => {}
+        }
     }
 
     pub fn register_datagrams(&self, stream_id: u64) -> mpsc::UnboundedReceiver<Bytes> {
@@ -387,6 +438,9 @@ impl Shared {
             .pending_datagrams
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if !pending.contains_key(&stream_id) && pending.len() >= MAX_PENDING_DATAGRAM_STREAMS {
+            return;
+        }
         let queue = pending.entry(stream_id).or_default();
         if queue.len() < 32 {
             queue.push_back(data);
@@ -474,8 +528,11 @@ impl Shared {
                 .unwrap_or_else(|e| e.into_inner());
             extra.clear();
             extra.extend(settings.grease.iter().copied());
-            extra.insert(0x08, u64::from(settings.enable_connect_protocol));
-            extra.insert(0x33, u64::from(settings.h3_datagram));
+            extra.insert(
+                setting_id::ENABLE_CONNECT_PROTOCOL,
+                u64::from(settings.enable_connect_protocol),
+            );
+            extra.insert(setting_id::H3_DATAGRAM, u64::from(settings.h3_datagram));
         }
         self.peer_h3_datagram
             .store(settings.h3_datagram, Ordering::SeqCst);

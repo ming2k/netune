@@ -35,43 +35,51 @@ pub(crate) fn resolve_location(
     current_path: &str,
     location: &str,
 ) -> Result<(Target, String), NetError> {
-    if let Some(rest) = location.strip_prefix("https://") {
-        let (authority, path) = split_authority(rest, 443);
-        let name = crate::connect::authority_host(&authority).to_string();
-        let mut target = Target::tls(authority, name);
-        // A redirect changes the destination, not the identity the caller
-        // selected. Only the authority and the verified server name follow the
-        // new location.
-        target.identity.tls_profile = current.identity.tls_profile.clone();
-        target.identity.tls_engine = current.identity.tls_engine.clone();
-        target.identity.evasion = current.identity.evasion;
-        target.identity.h2_profile = current.identity.h2_profile.clone();
-        target.identity.h3_profile = current.identity.h3_profile.clone();
-        target.identity.h3_settings_profile = current.identity.h3_settings_profile.clone();
-        target.protocol = current.protocol;
-        target.h1_profile = current.h1_profile.clone();
-        target.h2_request_profile = current.h2_request_profile.clone();
-        target.h3_request_profile = current.h3_request_profile.clone();
-        return Ok((target, path));
-    }
-    if let Some(rest) = location.strip_prefix("http://") {
-        if current.protocol == HttpProtocol::Http3 {
-            return Err(NetError::Connect(crate::error::ConnectError::config(
-                netune_trace::DiagnosticPhase::Dispatch,
-                "cannot follow a redirect to plaintext http:// while HTTP/3 is required",
-            )));
+    // Strip any URI fragment (`#...`), which is client-local and never sent on the wire.
+    let location = location.split('#').next().unwrap_or(location);
+
+    if let Some((scheme, rest)) = split_scheme(location) {
+        if scheme.eq_ignore_ascii_case("https") {
+            let (authority, path) = split_authority(rest, 443)?;
+            let name = crate::connect::authority_host(&authority).to_string();
+            let mut target = Target::tls(authority, name);
+            // A redirect changes the destination, not the identity the caller
+            // selected. Only the authority and the verified server name follow the
+            // new location.
+            target.identity.tls_profile = current.identity.tls_profile.clone();
+            target.identity.tls_engine = current.identity.tls_engine.clone();
+            target.identity.evasion = current.identity.evasion;
+            target.identity.h2_profile = current.identity.h2_profile.clone();
+            target.identity.h3_profile = current.identity.h3_profile.clone();
+            target.identity.h3_settings_profile = current.identity.h3_settings_profile.clone();
+            target.protocol = current.protocol;
+            target.h1_profile = current.h1_profile.clone();
+            target.h2_request_profile = current.h2_request_profile.clone();
+            target.h3_request_profile = current.h3_request_profile.clone();
+            return Ok((target, path));
         }
-        let (authority, path) = split_authority(rest, 80);
-        let mut target = Target::plain(authority);
-        target.identity.evasion = current.identity.evasion;
-        target.identity.h2_profile = current.identity.h2_profile.clone();
-        target.protocol = current.protocol;
-        target.h1_profile = current.h1_profile.clone();
-        target.h2_request_profile = current.h2_request_profile.clone();
-        return Ok((target, path));
+        if scheme.eq_ignore_ascii_case("http") {
+            if current.protocol == HttpProtocol::Http3 {
+                return Err(NetError::Connect(crate::error::ConnectError::config(
+                    netune_trace::DiagnosticPhase::Dispatch,
+                    "cannot follow a redirect to plaintext http:// while HTTP/3 is required",
+                )));
+            }
+            let (authority, path) = split_authority(rest, 80)?;
+            let mut target = Target::plain(authority);
+            target.identity.evasion = current.identity.evasion;
+            target.identity.h2_profile = current.identity.h2_profile.clone();
+            target.protocol = current.protocol;
+            target.h1_profile = current.h1_profile.clone();
+            target.h2_request_profile = current.h2_request_profile.clone();
+            return Ok((target, path));
+        }
+        return Err(NetError::Protocol(format!(
+            "cannot follow redirect to unsupported scheme: {scheme}"
+        )));
     }
     if let Some(rest) = location.strip_prefix("//") {
-        let (authority, path) = split_authority(rest, default_port(current));
+        let (authority, path) = split_authority(rest, default_port(current))?;
         let mut target = current.clone();
         target.authority = authority;
         if target.identity.tls_server_name.is_some() {
@@ -83,11 +91,55 @@ pub(crate) fn resolve_location(
     if location.starts_with('/') {
         return Ok((current.clone(), location.to_string()));
     }
-    // Relative reference: replace the last path segment.
-    let base = current_path
+    if location.starts_with('?') {
+        let base_path = current_path.split('?').next().unwrap_or("/");
+        let base_path = if base_path.is_empty() { "/" } else { base_path };
+        return Ok((current.clone(), format!("{base_path}{location}")));
+    }
+    if location.is_empty() {
+        let current_without_fragment = current_path.split('#').next().unwrap_or("/");
+        let path = if current_without_fragment.is_empty() {
+            "/"
+        } else {
+            current_without_fragment
+        };
+        return Ok((current.clone(), path.to_string()));
+    }
+    // Relative reference: replace the last path segment (ignoring any query on `current_path`).
+    let path_only = current_path.split('?').next().unwrap_or(current_path);
+    let base = path_only
         .rsplit_once('/')
         .map_or("", |(directory, _)| directory);
     Ok((current.clone(), format!("{base}/{location}")))
+}
+
+/// Detect an RFC 3986 URI scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+/// For `http://` / `https://`, returns `(scheme, rest_after_slashes)`; for any
+/// other valid scheme (such as `javascript:`, `data:`, `ftp:`), returns
+/// `(scheme, rest)` so callers reject non-HTTP redirects instead of treating
+/// them as relative paths.
+fn split_scheme(location: &str) -> Option<(&str, &str)> {
+    let colon = location.find(':')?;
+    let scheme = &location[..colon];
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    let after_colon = &location[colon + 1..];
+    if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && let Some(rest) = after_colon.strip_prefix("//")
+    {
+        return Some((scheme, rest));
+    }
+    // Any other scheme (or `http:foo` without `//`) is rejected as unsupported.
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return Some((location, after_colon));
+    }
+    Some((scheme, after_colon))
 }
 
 fn default_port(target: &Target) -> u16 {
@@ -98,14 +150,25 @@ fn default_port(target: &Target) -> u16 {
     }
 }
 
-/// Split `host[:port][/path]` into `(host:port, path)`.
-fn split_authority(rest: &str, default_port: u16) -> (String, String) {
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
+/// Split `host[:port][/path][?query]` into `(host:port, path)`.
+fn split_authority(rest: &str, default_port: u16) -> Result<(String, String), NetError> {
+    let split_at = rest.find(['/', '?']);
+    let (authority, path) = match split_at {
+        Some(index) => {
+            let tail = &rest[index..];
+            if tail.starts_with('?') {
+                (&rest[..index], format!("/{tail}"))
+            } else {
+                (&rest[..index], tail.to_string())
+            }
+        }
+        None => (rest, "/".to_string()),
     };
+    if authority.is_empty() {
+        return Err(NetError::Protocol("redirect Location has no host".into()));
+    }
     let authority = crate::connect::normalize_authority(authority, default_port);
-    (authority, path.to_string())
+    Ok((authority, path))
 }
 
 #[cfg(test)]
@@ -158,5 +221,27 @@ mod tests {
         assert_eq!(path, "/v2");
         assert_eq!(rel.authority, "[2001:db8::9]:443");
         assert_eq!(rel.tls_server_name(), Some("2001:db8::9"));
+    }
+
+    #[test]
+    fn redirect_handles_case_insensitive_scheme_fragments_queries_and_rejects_non_http() {
+        let original = Target::tls("a.example:443", "a.example");
+
+        let (next, path) = resolve_location(&original, "/a/b?old=1", "HTTPS://b.example?q=1#frag")
+            .expect("case-insensitive scheme + query without slash + fragment");
+        assert_eq!(next.authority, "b.example:443");
+        assert_eq!(path, "/?q=1");
+
+        let (same, path) =
+            resolve_location(&original, "/items?page=1", "?page=2#top").expect("query-only");
+        assert_eq!(same.authority, "a.example:443");
+        assert_eq!(path, "/items?page=2");
+
+        let (_, path) =
+            resolve_location(&original, "/v1/old?x=1/2", "new#sec").expect("relative path");
+        assert_eq!(path, "/v1/new");
+
+        assert!(resolve_location(&original, "/", "javascript:alert(1)").is_err());
+        assert!(resolve_location(&original, "/", "ftp://files.example/a").is_err());
     }
 }

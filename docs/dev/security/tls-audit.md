@@ -71,15 +71,16 @@ branch and supplied as a separate diff for re-review.
 | :--- | :--- | :--- |
 | Wire framing | `wire`, `hello` | RFC 8448 / capture corpus, round-trip tests, fuzz |
 | Key schedule | `key_schedule`, `key_exchange` | RFC 8448 §3 vectors, hybrid group tests |
-| Record layer | `record`, `tls12` | RFC 8448, RFC 5246/7905, openssl CBC goldens, fuzz |
-| Handshake | `handshake` | RFC 8448, live rustls differential, HRR, PSK, KeyUpdate |
+| Record layer | `record`, `tls12` | RFC 8448, RFC 5246/7905, constant-time CBC padding/MAC checks, openssl CBC goldens, fuzz |
+| FFI & zeroization | `ffi`, `zeroize` | RAII `EvpCipherCtx` drop guards, volatile zeroization, MD5/CBC FFI tests, weekly ASan |
+| Handshake | `handshake` | RFC 8448, live rustls differential, HRR, PSK, KeyUpdate, Drop zeroization |
 | Certificate | `cert`, `verifier` | webpki chain validation, malformed DER tests |
-| Async driver | `driver` | partial-I/O, fragmentation, short-read, live loopback |
+| Async driver | `driver` | partial-I/O, fragmentation, short-read, live loopback, Drop zeroization |
 | Session cache | `session` | ticket bounds, single-use, identity isolation |
 
 Additional evidence to keep current:
 
-- `crates/netune-tls/tests/fuzz.rs` PR and soak targets;
+- `crates/netune-tls/tests/fuzz.rs` PR and soak targets, plus `crates/netune-tls/fuzz/` Nightly libFuzzer and weekly ASan runs (`.github/workflows/fuzz.yml`);
 - `cargo nextest run -p netune-tls --all-features`;
 - `cargo test --doc -p netune-tls --all-features`;
 - `cargo clippy -p netune-tls --all-targets --all-features -- -D warnings`;
@@ -90,28 +91,37 @@ Additional evidence to keep current:
 ## 4. Unsafe and FFI inventory
 
 The audit package must include every `unsafe` block and every `aws-lc-sys`
-call. At the time of writing, the owned engine's unsafe surface is confined to:
+call. The owned engine's unsafe surface is isolated in two internal modules:
 
-- TLS 1.2 CBC EVP context setup and in-place encryption/decryption;
-- the `aws-lc-sys` raw cipher/EVP entry points used because the safe facade
-  does not expose caller-supplied IVs and the MD5+SHA1 legacy PRF.
+- `crates/netune-tls/src/ffi.rs`: RAII `EvpCipherCtx` wrapper for TLS 1.2 CBC
+  encryption/decryption with caller-supplied IVs, plus one-shot `md5` for the
+  TLS 1.2 MD5+SHA-1 legacy PRF;
+- `crates/netune-tls/src/zeroize.rs`: `volatile_zeroize` using
+  `std::ptr::write_volatile` + compiler memory fence so dead-store elimination
+  cannot elide secret erasure.
 
 Requirements:
 
 - every block has a `// SAFETY:` argument naming its input invariants;
 - no pointer escapes the block;
-- the context is freed on every path, including error paths;
-- key buffers are zeroized after use and on drop;
+- `EvpCipherCtx` frees the EVP context in `Drop` on every path, including error
+  and unwind paths;
+- key buffers are scrubbed through `volatile_zeroize` after use and on drop;
 - `#![deny(unsafe_op_in_unsafe_fn)]` is enabled;
-- `cargo miri` is not expected to execute FFI; use ASan/MSan fuzz builds for
-  the unsafe path instead.
+- `cargo miri` is not expected to execute FFI; weekly ASan runs
+  (`.github/workflows/fuzz.yml` `asan-tls`) cover the unsafe FFI paths.
 
 ## 5. Secret lifecycle
 
-- `Secret` (`key_schedule`) zeroizes its PRK bytes on drop.
-- `TrafficKeys` zeroizes the key and static IV on drop.
+- `Secret` (`key_schedule`) zeroizes its PRK bytes on drop via `volatile_zeroize`.
+- `TrafficKeys` and `RecordProtector13` zeroize keys, static IVs, and traffic
+  secrets on drop.
 - `RecordCipher12` zeroizes its MAC/key/IV material on drop.
+- `ClientHandshake` and `OwnedTlsStream` zeroize handshake secrets, pending
+  key material, and decrypted plaintext buffers on drop.
 - `ResumptionTicket` zeroizes its PSK on drop.
+- TLS 1.2 CBC decryption verifies padding and HMAC in constant time (no early
+  padding-oracle branches).
 - The audit must verify that no `Clone` or `mem::take` path leaves an
   unzeroized copy behind, and that panic/unwind paths still run destructors.
 

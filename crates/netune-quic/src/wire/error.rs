@@ -37,3 +37,12 @@ pub enum WireError {
     #[error("field {0} exceeds {1} bytes")]
     FieldTooLarge(&'static str, usize),
 }
+
+impl From<super::varint::VarIntError> for WireError {
+    fn from(error: super::varint::VarIntError) -> Self {
+        match error {
+            super::varint::VarIntError::UnexpectedEnd => Self::UnexpectedEnd,
+            super::varint::VarIntError::TooLarge => Self::IntegerOverflow,
+        }
+    }
+}

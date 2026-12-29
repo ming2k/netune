@@ -4,26 +4,30 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Owned HTTP/3 client/server transport (RFC 9114) and QPACK codec (RFC 9204): streaming uploads, typed SETTINGS, dynamic tables"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
-readme = false
+readme.workspace = true
+keywords = ["http3", "quic", "qpack", "http", "async"]
+categories = ["network-programming", "web-programming::http-client", "web-programming::http-server"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 bytes = { workspace = true }
 http = { workspace = true }
-netune-quic = { path = "../netune-quic", version = "0.2.1" }
-netune-trace = { path = "../netune-trace", version = "0.2.1" }
+netune-quic = { path = "../netune-quic", version = "0.3.0" }
+netune-trace = { path = "../netune-trace", version = "0.3.0" }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "time", "sync", "rt", "macros"] }
+tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 
 [dev-dependencies]
 # Differential oracle only: h3 is never linked into the shipping crate.
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
-rcgen = { workspace = true }
 rustls = { workspace = true }
 quinn = { workspace = true }
-test-support = { path = "../test-support", version = "0.2.1" }
+test-support = { path = "../test-support", version = "0.3.0" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

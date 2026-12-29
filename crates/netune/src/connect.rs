@@ -382,15 +382,23 @@ impl Target {
     /// Keeps the HTTP stack's URL parsing in one place: callers migrating from
     /// a raw client should not each hand-roll scheme/authority/path handling.
     pub fn from_url(url: &str) -> Result<(Self, String), NetError> {
+        let url = url.split('#').next().unwrap_or(url);
         let (scheme, rest) = url.split_once("://").ok_or_else(|| {
             NetError::Connect(ConnectError::config(
                 DiagnosticPhase::Dispatch,
                 format!("url has no scheme: {url}"),
             ))
         })?;
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(index) => {
+                let tail = &rest[index..];
+                if tail.starts_with('?') {
+                    (&rest[..index], format!("/{tail}"))
+                } else {
+                    (&rest[..index], tail.to_string())
+                }
+            }
+            None => (rest, "/".to_string()),
         };
         if authority.is_empty() {
             return Err(NetError::Connect(ConnectError::config(
@@ -398,13 +406,14 @@ impl Target {
                 format!("url has no host: {url}"),
             )));
         }
-        let default_port = if matches!(scheme, "https" | "wss") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let default_port = if matches!(scheme_lower.as_str(), "https" | "wss") {
             443
         } else {
             80
         };
         let authority = normalize_authority(authority, default_port);
-        let target = match scheme {
+        let target = match scheme_lower.as_str() {
             "https" | "wss" => {
                 let host = authority_host(&authority).to_string();
                 Self::tls(authority, host)
@@ -417,7 +426,7 @@ impl Target {
                 )));
             }
         };
-        Ok((target, path.to_string()))
+        Ok((target, path))
     }
 }
 
@@ -577,8 +586,8 @@ pub trait Connector: Send + Sync {
 pub use netune_egress::{ConfinementRefused, EgressConfinement, is_public_ip};
 
 /// Resolves, then connects over TCP with optional egress confinement and socket tuning.
-#[derive(Debug, Clone)]
-pub struct TcpConnector<R: DnsResolver = SystemResolver> {
+#[derive(Debug)]
+pub struct TcpConnector<R: DnsResolver + ?Sized = SystemResolver> {
     /// Egress address confinement policy enforced prior to socket connect.
     pub confinement: EgressConfinement,
     /// DNS resolver used for authority hostnames.
@@ -599,6 +608,17 @@ pub struct TcpConnector<R: DnsResolver = SystemResolver> {
     /// Default 10 s: long enough for a slow resolver plus a transcontinental
     /// RTT, far shorter than any legitimate watchdog above.
     pub connect_timeout: Option<Duration>,
+}
+
+impl<R: DnsResolver + ?Sized> Clone for TcpConnector<R> {
+    fn clone(&self) -> Self {
+        Self {
+            confinement: self.confinement,
+            resolver: Arc::clone(&self.resolver),
+            socket_config: self.socket_config.clone(),
+            connect_timeout: self.connect_timeout,
+        }
+    }
 }
 
 impl Default for TcpConnector<SystemResolver> {
@@ -629,7 +649,7 @@ impl TcpConnector<SystemResolver> {
     }
 }
 
-impl<R: DnsResolver> TcpConnector<R> {
+impl<R: DnsResolver + ?Sized> TcpConnector<R> {
     /// Create a connector using a custom [`DnsResolver`].
     pub fn with_resolver(resolver: Arc<R>) -> Self {
         Self {
@@ -887,7 +907,7 @@ where
     }
 }
 
-impl<R: DnsResolver> Connector for TcpConnector<R> {
+impl<R: DnsResolver + ?Sized> Connector for TcpConnector<R> {
     fn socket_shape(&self) -> Option<String> {
         Some(self.socket_config.canonical())
     }
@@ -935,7 +955,11 @@ impl<R: DnsResolver> Connector for TcpConnector<R> {
                 return Err(error);
             }
         };
-        recorder.mark(EventKind::DnsEnd, addresses.len() as u32, 0);
+        recorder.mark(
+            EventKind::DnsEnd,
+            u32::try_from(addresses.len()).unwrap_or(u32::MAX),
+            0,
+        );
         if addresses.is_empty() {
             let error = NetError::Resolve(ResolveError::empty(&target.authority));
             recorder.record_error(
@@ -946,22 +970,16 @@ impl<R: DnsResolver> Connector for TcpConnector<R> {
             return Err(error);
         }
 
-        if self.confinement == EgressConfinement::StrictPublic {
-            for addr in &addresses {
-                if !is_public_ip(addr.ip()) {
-                    let message = format!(
-                        "refusing to connect to non-public address {} for '{}'",
-                        addr.ip(),
-                        target.authority
-                    );
-                    recorder.record_error(
-                        DiagnosticRecord::new(DiagnosticCode::EGRESS_SECURITY)
-                            .with_phase(DiagnosticPhase::Tcp)
-                            .with_message(message.clone())
-                            .with_public_field("address", addr.ip().to_string()),
-                    );
-                    return Err(NetError::Security(message));
-                }
+        for addr in &addresses {
+            if let Err(refused) = self.confinement.check(addr.ip()) {
+                let message = format!("{refused} for '{}'", target.authority);
+                recorder.record_error(
+                    DiagnosticRecord::new(DiagnosticCode::EGRESS_SECURITY)
+                        .with_phase(DiagnosticPhase::Tcp)
+                        .with_message(message.clone())
+                        .with_public_field("address", addr.ip().to_string()),
+                );
+                return Err(NetError::Security(message));
             }
         }
 
@@ -993,7 +1011,12 @@ impl<R: DnsResolver> Connector for TcpConnector<R> {
                 return Err(error);
             }
         };
-        if let Err(error) = self.socket_config.apply(&stream) {
+        let applied = if self.socket_config.needs_manual_socket() {
+            self.socket_config.apply_post_connect(&stream)
+        } else {
+            self.socket_config.apply(&stream)
+        };
+        if let Err(error) = applied {
             let message = error.to_string();
             recorder.record_error(
                 DiagnosticRecord::new(DiagnosticCode::EGRESS_CONFIG)
@@ -1009,32 +1032,19 @@ impl<R: DnsResolver> Connector for TcpConnector<R> {
         let local_port = stream.local_addr().ok().map(|address| address.port());
         recorder.mark(EventKind::TcpEnd, 0, 0);
 
-        // A duplicated descriptor for the same socket: the HTTP path owns the
-        // stream, the sampler owns this one, and neither blocks the other.
-        let socket = crate::tcp_info::duplicate(&stream);
+        // Duplicate the descriptor only when tracing is enabled: avoids an extra
+        // fd and `fcntl(F_DUPFD_CLOEXEC)` on untraced/counter-only connections.
+        let socket = if recorder.is_enabled() {
+            crate::tcp_info::duplicate(&stream)
+        } else {
+            None
+        };
 
         // The tap wraps the socket itself, beneath wire shaping and any TLS or
         // proxy layer a wrapping connector adds, so what it records is what
         // crossed the socket.
         let stream = TappedSocket::dial(stream, recorder);
-        let stream_transport: Box<dyn Transport> = match target.evasion() {
-            EvasionPolicy::None => Box::new(stream),
-            EvasionPolicy::SniSplit {
-                chunk_size,
-                segment_limit,
-                gap_us,
-            } => {
-                let mut segmented = crate::evasion::SegmentingIo::new(
-                    stream,
-                    usize::from(chunk_size),
-                    usize::from(segment_limit),
-                );
-                if gap_us > 0 {
-                    segmented = segmented.with_gap(Duration::from_micros(u64::from(gap_us)));
-                }
-                Box::new(segmented)
-            }
-        };
+        let stream_transport = crate::evasion::SegmentingIo::apply_policy(stream, target.evasion());
 
         Ok(Established {
             stream: stream_transport,

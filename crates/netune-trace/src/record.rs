@@ -1,15 +1,17 @@
-//! The recorder: the one place a clock is read.
+//! The trace collector and internal recorder: the cold-path clock boundary.
 //!
-//! `netune` owns the socket; this type owns the conversion from "now" to an
-//! offset from the trace origin. Everything else in the crate is pure data and
-//! pure functions, so a trace can be replayed, diffed and recomputed without a
+//! `netune` and `netune-server` own the sockets; the internal [`Recorder`]
+//! behind [`TraceCollector`] owns the conversion from "now" to an offset from
+//! the trace origin. Everything else in this crate is pure data and pure
+//! functions, so a trace can be replayed, diffed and recomputed without a
 //! running clock.
 //!
-//! The recorder is deliberately synchronous, allocation-free after construction
-//! and lock-free: a transport read path calls [`Recorder::read`] inline. The
-//! `AsyncRead`/`AsyncWrite` wrapper that calls it lives in `netune` (P1); the
-//! logic worth testing — batching-agnostic recording, overflow accounting, the
-//! origin conversion — is here.
+//! [`TraceCollector`] is the public handle for cold-path control, protocol and
+//! diagnostic events, synchronizing an internal [`Recorder`] behind a mutex and
+//! short-circuiting without locking when disabled. Hot-path byte events do not
+//! touch [`TraceCollector`]: they go through a per-stream [`crate::Tap`]
+//! (`NoTap`, `Counters`, or [`crate::Ring`]) and are merged on the cold path via
+//! [`TraceCollector::merge`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -33,9 +35,10 @@ use crate::trace::{Fidelity, TraceMeta, TraceSnapshot};
 ///
 /// # What a sink must and must not do
 ///
-/// * **Must not block.** `Recorder::push` is on the transport read/write path, and the
-///   recorder is already behind a mutex. A sink that waits for a slow consumer turns a
-///   network read into a queue wait.
+/// * **Must not block.** `TraceSink::event` is invoked synchronously while
+///   [`TraceCollector`] holds its mutex for control/protocol events, and inline
+///   on the transport byte path from [`crate::Ring`]. A sink that waits for a
+///   slow consumer turns a network read into a queue wait.
 /// * **Must not panic.** A panicking sink would take down a flow from inside its own
 ///   instrumentation.
 /// * **May drop.** A sink that cannot keep up is expected to drop; the ring buffer remains the
@@ -364,11 +367,12 @@ impl Recorder {
     /// Cold path only. A disabled recorder ignores the merge: its caller selected
     /// `Off` or `Counters`, and the tap artifact is reported through its own
     /// channel rather than through an event ring.
-    pub fn merge(&mut self, log: EventLog) {
+    pub fn merge(&mut self, log: EventLog, sink_dropped: u32) {
         if !self.enabled {
             return;
         }
         self.log.merge(log);
+        self.sink_dropped = self.sink_dropped.saturating_add(sink_dropped);
     }
 
     /// Nanoseconds since origin.
@@ -425,7 +429,7 @@ impl Recorder {
     /// zero.
     ///
     /// This is a zero-payload shorthand. A caller that also knows *how long* the
-    /// socket sat idle should use [`Recorder::mark`] with
+    /// socket sat idle should use [`TraceCollector::mark`] with
     /// [`EventKind::ConnectReused`] directly and pass the age in `a`; calling
     /// both would push two reuse events, and a reader taking the first
     /// (`EventLog::first_of`) would find the one without the age.
@@ -563,6 +567,9 @@ impl TraceCollector {
 
     /// Return the configured live [`TraceSink`], if any.
     pub fn sink(&self) -> Option<Arc<dyn TraceSink>> {
+        if !self.enabled {
+            return None;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -631,7 +638,42 @@ impl TraceCollector {
             .clone()
     }
 
-    /// A snapshot of the envelope, event log and diagnostic table.
+    /// Finish the attempt and notify any attached [`TraceSink`] once.
+    ///
+    /// Idempotent: calling `finish` more than once (or calling
+    /// [`TraceCollector::snapshot`] afterwards) delivers
+    /// [`TraceSink::trace_finished`] at most once.
+    pub fn finish(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .finish();
+    }
+
+    /// Take a live snapshot of the envelope, event log and diagnostic table
+    /// without finalizing any attached [`TraceSink`].
+    ///
+    /// Use this when inspecting an in-flight or multiplexed collector (such as
+    /// a per-exchange HTTP/3 trace on a shared connection) where later events
+    /// will still arrive on the same sink.
+    pub fn peek_snapshot(&self, fidelity: Fidelity) -> TraceSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        TraceSnapshot::new(
+            inner.meta().clone(),
+            fidelity,
+            inner.log().clone(),
+            inner.diagnostics().clone(),
+        )
+    }
+
+    /// Finalize the attempt (notifying any attached [`TraceSink`] once) and
+    /// return a snapshot of the envelope, event log and diagnostic table.
+    ///
+    /// Call [`TraceCollector::peek_snapshot`] instead when inspecting a live
+    /// trace without firing [`TraceSink::trace_finished`].
     pub fn snapshot(&self, fidelity: Fidelity) -> TraceSnapshot {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         inner.finish();
@@ -703,6 +745,9 @@ impl TraceCollector {
 
     /// Record a parsed/emitted application frame event.
     pub fn frame(&self, class: FrameClass, units: u32) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -711,6 +756,9 @@ impl TraceCollector {
 
     /// Record [`EventKind::ConnectReused`].
     pub fn reused_connection(&self) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -719,6 +767,9 @@ impl TraceCollector {
 
     /// Record a `TCP_INFO` RTT and retransmit reading.
     pub fn tcp_info(&self, rtt_us: u32, retransmits: u32) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -727,6 +778,9 @@ impl TraceCollector {
 
     /// Record completion of an inbound request head (`bytes` read).
     pub fn request_head(&self, bytes: usize) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -735,6 +789,9 @@ impl TraceCollector {
 
     /// Record completion of an inbound request body (`bytes` read).
     pub fn request_body_end(&self, bytes: usize) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -743,6 +800,9 @@ impl TraceCollector {
 
     /// Record handler completion with HTTP `status`.
     pub fn handler_end(&self, status: u16) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -751,6 +811,9 @@ impl TraceCollector {
 
     /// Record completion of an outbound response (`bytes` written).
     pub fn response_end(&self, bytes: usize) {
+        if !self.enabled {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -765,10 +828,11 @@ impl TraceCollector {
         if !self.enabled {
             return;
         }
+        let (event_log, sink_dropped) = log.into_parts();
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .merge(log.into_event_log());
+            .merge(event_log, sink_dropped);
     }
 
     /// A snapshot of the log. The collector remains usable.
@@ -978,5 +1042,96 @@ mod tests {
         let collector = TraceCollector::start(8).with_sink(Arc::new(DroppingSink));
         collector.mark(EventKind::HeadComplete, 0, 0);
         assert!(collector.summary().sink_dropped >= 2);
+    }
+
+    #[test]
+    fn disabled_collector_fast_paths_do_not_lock_the_mutex() {
+        let collector = TraceCollector::disabled();
+        // Hold the inner mutex across every disabled fast-path call: if any
+        // method attempted to lock the mutex, it would deadlock immediately.
+        let _guard = collector
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        collector.mark(EventKind::HeadComplete, 0, 0);
+        collector.mark_stream(1, EventKind::HeadComplete, 0, 0);
+        collector.frame(FrameClass::Text, 4);
+        collector.reused_connection();
+        collector.tcp_info(120, 0);
+        collector.request_head(64);
+        collector.request_body_end(128);
+        collector.handler_end(200);
+        collector.response_end(256);
+        assert!(collector.sink().is_none());
+        collector.finish();
+        drop(_guard);
+        assert!(collector.log().is_empty());
+    }
+
+    #[test]
+    fn peek_snapshot_does_not_finalize_live_sink_until_finish_or_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct CountingSink {
+            finished: AtomicUsize,
+            last_events: std::sync::Mutex<Option<usize>>,
+        }
+
+        impl TraceSink for CountingSink {
+            fn event(&self, _meta: &TraceMeta, _event: Event) -> Flow {
+                Flow::Continue
+            }
+
+            fn trace_finished(&self, _meta: &TraceMeta, summary: &TraceSummary) {
+                self.finished.fetch_add(1, Ordering::SeqCst);
+                *self.last_events.lock().unwrap() = Some(summary.events);
+            }
+        }
+
+        let sink = Arc::new(CountingSink::default());
+        let collector = TraceCollector::start(8).with_sink(Arc::clone(&sink) as Arc<dyn TraceSink>);
+        collector.mark(EventKind::TcpStart, 0, 0);
+
+        let mid = collector.peek_snapshot(Fidelity::l0());
+        assert_eq!(mid.log.len(), 2);
+        assert_eq!(sink.finished.load(Ordering::SeqCst), 0);
+
+        collector.mark(EventKind::TcpEnd, 0, 0);
+        collector.finish();
+        assert_eq!(sink.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(*sink.last_events.lock().unwrap(), Some(3));
+
+        // Subsequent finish/snapshot calls remain idempotent.
+        collector.finish();
+        let _ = collector.snapshot(Fidelity::l0());
+        assert_eq!(sink.finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ring_sink_drops_are_merged_into_collector_summary() {
+        use crate::{Ring, Tap};
+
+        #[derive(Debug)]
+        struct DroppingSink;
+        impl TraceSink for DroppingSink {
+            fn event(&self, _meta: &TraceMeta, _event: Event) -> Flow {
+                Flow::Drop
+            }
+        }
+
+        let sink: Arc<dyn TraceSink> = Arc::new(DroppingSink);
+        let collector = TraceCollector::start(8).with_sink(Arc::clone(&sink));
+        // Replay of Dispatch dropped once.
+        assert_eq!(collector.summary().sink_dropped, 1);
+
+        let mut ring = Ring::new_with_meta(collector.origin(), 8, collector.meta(), Some(sink));
+        ring.read(16, TimeSource::Syscall);
+        ring.wrote(32);
+        let tap_log = ring.finish();
+        assert_eq!(tap_log.sink_dropped(), 2);
+
+        collector.merge(tap_log);
+        assert_eq!(collector.summary().sink_dropped, 3);
     }
 }

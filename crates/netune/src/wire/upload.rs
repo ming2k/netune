@@ -77,7 +77,12 @@ impl<T: Send + 'static> Upload<T> {
         limit: Option<Duration>,
         future: F,
     ) -> Result<F::Output, NetError> {
-        let mut head = std::pin::pin!(bounded(limit, future));
+        let mut future = std::pin::pin!(future);
+        // While a streaming upload is still sending request body chunks, allow
+        // an early server response head without prematurely firing
+        // `response_head_timeout` (the outer `request_timeout` deadline bounds
+        // the upload itself). Once the upload finishes, apply `limit` to the
+        // wait for the response head.
         if let Some((_, rx)) = self.running.as_mut() {
             tokio::select! {
                 biased;
@@ -85,10 +90,10 @@ impl<T: Send + 'static> Upload<T> {
                     self.running = None;
                     self.output = Some(result.map_err(|_| Self::aborted())??);
                 }
-                result = &mut head => return result,
+                output = &mut future => return Ok(output),
             }
         }
-        head.await
+        bounded(limit, future).await
     }
 }
 

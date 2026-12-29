@@ -74,7 +74,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --version 0.13.1 --locked
       - name: Run libFuzzer (120s bounded campaign)
         env:
           RUSTFLAGS: ""

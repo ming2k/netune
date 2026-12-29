@@ -13,15 +13,17 @@
 
 ## Verification
 
-- [ ] `cargo check --all-targets --all-features`
-- [ ] `cargo nextest run --workspace` (and the `inject` suite when relevant)
-- [ ] `cargo clippy --all-targets --all-features -- -D warnings`
+- [ ] `cargo check --all-targets --all-features` and `cargo check --all-targets --no-default-features`
+- [ ] `cargo nextest run --workspace --all-features` (and `--no-default-features` / `netune-probe --features inject` when relevant)
+- [ ] `cargo test --doc --workspace --all-features`
+- [ ] `cargo clippy --all-targets --all-features -- -D warnings` and `cargo clippy --all-targets --no-default-features -- -D warnings`
 - [ ] `cargo fmt --check`
-- [ ] `python3 .github/scripts/check-docs.py`
-- [ ] `python3 .github/scripts/check-architecture.py`
+- [ ] `cargo deny check advisories licenses sources bans`
+- [ ] `python3 .github/scripts/check-docs.py` and `python3 .github/scripts/test-check-docs.py`
+- [ ] `python3 .github/scripts/check-architecture.py` and `python3 .github/scripts/test-check-architecture.py`
 
 ## Documentation
 
 - [ ] Public API, diagnostic code, or failure behaviour is documented in the same commit.
-- [ ] A new or changed invariant is ratified in an ADR and indexed in `docs/dev/invariants.md`.
+- [ ] A new or changed invariant is ratified in an ADR and indexed in `docs/dev/standards/invariants.md`.
 - [ ] A new runbook or postmortem is listed in its index.

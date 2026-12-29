@@ -234,3 +234,47 @@ fn queue_is_never_a_wrapped_around_number() {
         "the backwards stamp is clamped to the head's, so the span is zero"
     );
 }
+
+#[test]
+fn request_bytes_is_absent_when_only_head_was_recorded() {
+    let mut log = EventLog::with_capacity(16);
+    log.push_at(0, EventKind::IngressDispatch, 0, 0);
+    log.push_at(MS, EventKind::RequestHeadComplete, 128, 0);
+    log.push_at(2 * MS, EventKind::HandlerStart, 0, 0);
+    log.push_at(3 * MS, EventKind::HandlerEnd, 200, 0);
+    log.push_at(4 * MS, EventKind::ResponseEnd, 0, 0);
+
+    let derived = derive_ingress(&trace(log));
+    assert_eq!(derived.request_bytes.value(), None);
+    assert_eq!(
+        derived.request_bytes.validity().reason(),
+        Some(Reason::PhaseAbsent)
+    );
+}
+
+#[test]
+fn split_exchanges_does_not_duplicate_ingress_dispatch_on_first_serial_exchange() {
+    let mut log = EventLog::with_capacity(32);
+    log.push_at(0, EventKind::IngressDispatch, 0, 0);
+    log.push_at(MS, EventKind::RequestHeadComplete, 10, 0);
+    log.push_at(2 * MS, EventKind::HandlerStart, 0, 0);
+    log.push_at(3 * MS, EventKind::HandlerEnd, 200, 0);
+    log.push_at(4 * MS, EventKind::ResponseEnd, 2, 0);
+    log.push_at(5 * MS, EventKind::RequestHeadComplete, 10, 0);
+    log.push_at(6 * MS, EventKind::HandlerStart, 0, 0);
+    log.push_at(7 * MS, EventKind::HandlerEnd, 201, 0);
+    log.push_at(8 * MS, EventKind::ResponseEnd, 3, 0);
+
+    let sub_logs = split_exchanges(&log);
+    assert_eq!(sub_logs.len(), 2);
+    let first_dispatches = sub_logs[0]
+        .iter()
+        .filter(|event| event.kind == EventKind::IngressDispatch)
+        .count();
+    let second_dispatches = sub_logs[1]
+        .iter()
+        .filter(|event| event.kind == EventKind::IngressDispatch)
+        .count();
+    assert_eq!(first_dispatches, 1);
+    assert_eq!(second_dispatches, 1);
+}

@@ -45,10 +45,13 @@ use crate::connect::{Connector, Established, Transport};
 use crate::error::NetError;
 use crate::exchange::{Attempt, BoxFuture, Exchange, Request, RoundTrip};
 use crate::pool::{
-    DialDecision, DialLeaderGuard, Http1Idle, IdleConnection, Pool, PoolInFlightPermit, PoolKey,
-    Protocol,
+    DialDecision, DialLeaderGuard, IdleConnection, Pool, PoolInFlightPermit, PoolKey,
 };
 use crate::profile::Http2Mode;
+
+/// Upper bound on transparent stale-connection replays per exchange before
+/// falling through to a fresh dial.
+const MAX_STALE_REPLAYS: usize = 2;
 
 /// A [`RoundTrip`] over real connections: a [`Connector`] to open them and a
 /// [`Pool`] to keep them.
@@ -95,25 +98,19 @@ impl<C: Connector> Wire<C> {
     }
 
     /// Take an idle HTTP/1.1 connection, discarding any that died while idle.
-    fn checkout_http1(&self, attempt: Attempt<'_>, key: &PoolKey) -> Option<Http1Idle> {
+    fn checkout_http1(&self, attempt: Attempt<'_>, key: &PoolKey) -> Option<IdleConnection> {
         loop {
-            let candidate = self
-                .pool
-                .take_matching(key, |protocol| protocol == Protocol::Http1)?;
-            match candidate {
-                IdleConnection::Http1(mut idle) => {
-                    if idle.buffered.is_empty() && is_quiet(&mut idle.stream) {
-                        return Some(idle);
-                    }
-                    let age_ms = idle.age.as_millis() as u32;
-                    record_stale(
-                        attempt.recorder,
-                        age_ms,
-                        "pooled socket was closed by the peer while idle; it was discarded before use",
-                        "probe",
-                    );
-                }
+            let mut idle = self.pool.take(key)?;
+            if idle.buffered.is_empty() && is_quiet(&mut idle.stream) {
+                return Some(idle);
             }
+            let age_ms = u32::try_from(idle.age.as_millis()).unwrap_or(u32::MAX);
+            record_stale(
+                attempt.recorder,
+                age_ms,
+                "pooled socket was closed by the peer while idle; it was discarded before use",
+                "probe",
+            );
         }
     }
 
@@ -137,13 +134,17 @@ impl<C: Connector> Wire<C> {
 
         let mode = attempt.plan.http2_mode();
         let mut coalesce_budget = mode != Http2Mode::Off && self.pool.pooling_enabled();
+        let mut stale_replays = 0usize;
 
         loop {
             #[cfg(feature = "http2")]
             if mode != Http2Mode::Off
-                && let Some(h2) = self.pool.checkout_http2(&key)
+                && stale_replays < MAX_STALE_REPLAYS
+                && let Some(h2) = self
+                    .pool
+                    .checkout_http2(&key, attempt.recorder.is_enabled())
             {
-                let age_ms = h2.age.as_millis() as u32;
+                let age_ms = u32::try_from(h2.age.as_millis()).unwrap_or(u32::MAX);
                 attempt.recorder.mark(EventKind::ConnectReused, age_ms, 0);
                 let info = ConnectionInfo::default()
                     .with_reused(true)
@@ -162,6 +163,8 @@ impl<C: Connector> Wire<C> {
                 {
                     Ok(exchange) => return Ok(exchange),
                     Err(error) if may_replay(&error, request) => {
+                        self.pool.evict_http2(&key, h2.seq);
+                        stale_replays += 1;
                         record_stale(
                             attempt.recorder,
                             age_ms,
@@ -175,9 +178,10 @@ impl<C: Connector> Wire<C> {
             }
 
             if mode != Http2Mode::Force
+                && stale_replays < MAX_STALE_REPLAYS
                 && let Some(idle) = self.checkout_http1(attempt, &key)
             {
-                let age_ms = idle.age.as_millis() as u32;
+                let age_ms = u32::try_from(idle.age.as_millis()).unwrap_or(u32::MAX);
                 attempt.recorder.mark(EventKind::ConnectReused, age_ms, 0);
                 let connection = h1::Connection {
                     stream: idle.stream,
@@ -201,6 +205,7 @@ impl<C: Connector> Wire<C> {
                 {
                     Ok(exchange) => return Ok(exchange),
                     Err(error) if may_replay(&error, request) => {
+                        stale_replays += 1;
                         record_stale(
                             attempt.recorder,
                             age_ms,
@@ -213,7 +218,7 @@ impl<C: Connector> Wire<C> {
                 }
             }
 
-            let dial_guard = if coalesce_budget {
+            let dial_guard = if coalesce_budget && stale_replays == 0 {
                 match self.pool.begin_or_join_dial(&key) {
                     DialDecision::Lead(guard) => Some(guard),
                     DialDecision::Wait(waiter) => {
@@ -246,9 +251,12 @@ impl<C: Connector> Wire<C> {
             ));
         }
         let mut coalesce_budget = self.pool.pooling_enabled();
+        let mut stale_replays = 0usize;
         loop {
-            if let Some(h3) = self.pool.checkout_http3(key) {
-                let age_ms = h3.age.as_millis() as u32;
+            if stale_replays < MAX_STALE_REPLAYS
+                && let Some(h3) = self.pool.checkout_http3(key)
+            {
+                let age_ms = u32::try_from(h3.age.as_millis()).unwrap_or(u32::MAX);
                 attempt.recorder.mark(EventKind::ConnectReused, age_ms, 0);
                 let info = ConnectionInfo::default()
                     .with_reused(true)
@@ -258,6 +266,8 @@ impl<C: Connector> Wire<C> {
                 {
                     Ok(exchange) => return Ok(exchange),
                     Err(error) if may_replay(&error, request) => {
+                        self.pool.evict_http3(key, h3.seq);
+                        stale_replays += 1;
                         record_stale(
                             attempt.recorder,
                             age_ms,
@@ -270,7 +280,7 @@ impl<C: Connector> Wire<C> {
                 }
             }
 
-            let dial_guard = if coalesce_budget {
+            let dial_guard = if coalesce_budget && stale_replays == 0 {
                 match self.pool.begin_or_join_dial(key) {
                     DialDecision::Lead(guard) => Some(guard),
                     DialDecision::Wait(waiter) => {
@@ -306,7 +316,7 @@ impl<C: Connector> Wire<C> {
         let established = self.connector.connect(&plan.target, recorder).await?;
         let info = ConnectionInfo::default().with_local_port(established.local_port);
 
-        if speaks_http2(plan.http2_mode(), &established) {
+        if speaks_http2(plan.http2_mode(), &established)? {
             // Without the `http2` feature this fails closed instead of falling
             // back to HTTP/1.1: a caller that mandated HTTP/2 must not be
             // handed a downgraded request.
@@ -323,10 +333,14 @@ impl<C: Connector> Wire<C> {
                 let permit = session.try_reserve_stream().ok_or_else(|| {
                     NetError::Protocol("fresh HTTP/2 session rejected its initial stream".into())
                 })?;
-                let socket = established
-                    .socket
-                    .as_ref()
-                    .and_then(crate::tcp_info::duplicate);
+                let socket = if recorder.is_enabled() {
+                    established
+                        .socket
+                        .as_ref()
+                        .and_then(crate::tcp_info::duplicate)
+                } else {
+                    None
+                };
                 self.pool.register_http2(
                     key,
                     session.clone(),
@@ -363,6 +377,9 @@ impl<C: Connector> Wire<C> {
     }
 
     async fn warm(&self, attempt: Attempt<'_>) -> Result<bool, NetError> {
+        if !self.pool.pooling_enabled() {
+            return Ok(false);
+        }
         let plan = attempt.plan;
         let key = plan.pool_key();
 
@@ -397,7 +414,7 @@ impl<C: Connector> Wire<C> {
         // Warm the connection in the protocol the next request will actually
         // use; pooling a negotiated HTTP/2 socket as if it were HTTP/1.1 would
         // hand it to the wrong writer.
-        if speaks_http2(plan.http2_mode(), &established) {
+        if speaks_http2(plan.http2_mode(), &established)? {
             #[cfg(not(feature = "http2"))]
             return Err(NetError::Protocol(
                 "HTTP/2 was requested but the `http2` feature is not compiled in".into(),
@@ -414,7 +431,7 @@ impl<C: Connector> Wire<C> {
         // The dial tap belongs to this warm-up, not to whichever attempt takes
         // the connection later.
         let _ = stream.swap_tap(netune_trace::SocketTap::Off);
-        self.pool.put_http1(
+        self.pool.put(
             &key,
             stream,
             BytesMut::new(),
@@ -463,16 +480,22 @@ impl<C: Connector + 'static> RoundTrip for Wire<C> {
 
 /// Whether a freshly established connection carries HTTP/2 for this plan:
 /// prior knowledge, or a negotiated `h2` when the plan allows the upgrade.
-fn speaks_http2(mode: Http2Mode, established: &Established) -> bool {
+///
+/// Fails closed if ALPN negotiated `h2` while HTTP/2 is disabled for this plan:
+/// writing HTTP/1.1 bytes onto an `h2`-negotiated TLS stream would corrupt the
+/// protocol framing.
+fn speaks_http2(mode: Http2Mode, established: &Established) -> Result<bool, NetError> {
     match mode {
-        Http2Mode::Force => true,
-        Http2Mode::Negotiate => established.alpn == Some(netune_trace::Alpn::H2),
-        // A peer that negotiated `h2` against a client that never offered to
-        // speak it cannot be served by the HTTP/1.1 writer either; without the
-        // codec compiled in that is a refusal, with it the client's policy
-        // said HTTP/1.1 and the profile's ALPN list is what kept `h2` out.
+        Http2Mode::Force => Ok(true),
+        Http2Mode::Negotiate => Ok(established.alpn == Some(netune_trace::Alpn::H2)),
         Http2Mode::Off => {
-            cfg!(not(feature = "http2")) && established.alpn == Some(netune_trace::Alpn::H2)
+            if established.alpn == Some(netune_trace::Alpn::H2) {
+                Err(NetError::Protocol(
+                    "TLS ALPN negotiated `h2` while HTTP/2 is disabled for this target".into(),
+                ))
+            } else {
+                Ok(false)
+            }
         }
     }
 }
@@ -553,6 +576,46 @@ pub(super) fn request_parts(
         authority.unwrap_or_else(|| fallback_authority.to_string()),
         headers,
     )
+}
+
+/// Materialize the transport-stamped HTTP/2 and HTTP/3 fields into
+/// `extra_headers` and return the names the transport stamped, in stamping
+/// order — the multiplexed counterpart of `h1::stamp_transport_headers`
+/// ([ADR-0046]).
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(super) fn stamp_multiplexed_headers(
+    extra_headers: &mut Vec<(String, String)>,
+    request: &Request,
+    config: &crate::ClientConfig,
+) -> Vec<String> {
+    let mut stamped = Vec::new();
+    if request.head.raw_headers.is_some() {
+        return stamped;
+    }
+    let carries =
+        |headers: &[(String, String)], wanted: &str| headers.iter().any(|(name, _)| name == wanted);
+    if let Some(len) = request.body.known_len()
+        && (len > 0
+            || matches!(
+                request.head.method,
+                http::Method::POST | http::Method::PUT | http::Method::PATCH
+            ))
+    {
+        extra_headers.retain(|(name, _)| name != "content-length");
+        extra_headers.push(("content-length".to_owned(), len.to_string()));
+        stamped.push("content-length".to_owned());
+    }
+    if offers_gzip(
+        config,
+        &request.head.method,
+        carries(extra_headers, "accept-encoding"),
+        carries(extra_headers, "range"),
+    ) {
+        extra_headers.push(("accept-encoding".to_owned(), "gzip".to_owned()));
+        stamped.push("accept-encoding".to_owned());
+    }
+    stamped.extend(request.transport_stamped().iter().cloned());
+    stamped
 }
 
 /// Whether the transport offers `accept-encoding: gzip` on this request — Go

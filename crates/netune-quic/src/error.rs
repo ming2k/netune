@@ -24,6 +24,10 @@ pub enum QuicError {
     #[error("connection failed: {0}")]
     Connect(String),
 
+    /// Egress confinement policy refused the resolved target address (`[INV-EGRESS-01]`).
+    #[error("{0}")]
+    Confinement(#[from] netune_egress::ConfinementRefused),
+
     /// The operation timed out.
     #[error("quic operation timed out")]
     Timeout,
@@ -79,6 +83,11 @@ impl Diagnose for QuicError {
                 DiagnosticCode::EGRESS_QUIC_FAILED,
                 DiagnosticPhase::Quic,
                 RetryVerdict::Retryable,
+            ),
+            Self::Confinement(_) => (
+                DiagnosticCode::EGRESS_SECURITY,
+                DiagnosticPhase::Quic,
+                RetryVerdict::Terminal,
             ),
             Self::Timeout => (
                 DiagnosticCode::EGRESS_TIMEOUT,

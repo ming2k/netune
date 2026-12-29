@@ -2,7 +2,7 @@
 """Documentation integrity gate.
 
 The repository states its documentation rules in `docs/dev/standards/`
-(taxonomy, style, adr, invariants). A rule that nothing checks is a comment,
+(documentation, style, adr, invariants). A rule that nothing checks is a comment,
 so this script is the enforcement mechanism behind those documents:
 
     DOC-001  every relative link resolves
@@ -67,7 +67,8 @@ INDEXED_QUADRANTS = {
     "docs/explanation": "docs/explanation/index.md",
     "docs/dev/standards": "docs/dev/standards/README.md",
     "docs/dev/postmortems": "docs/dev/postmortems/index.md",
-    "docs/dev/runbooks": "docs/dev/runbooks/index.md",
+    "docs/dev/guides": "docs/dev/guides/index.md",
+    "docs/dev/guides/runbooks": "docs/dev/guides/runbooks/index.md",
 }
 
 FENCE_LANGUAGES = {
@@ -125,7 +126,6 @@ ADR_ID = re.compile(r"ADR-(\d{4})")
 ADR_FILE = re.compile(r"^(\d{4})-.+\.md$")
 INV_TAG = re.compile(r"INV-[A-Z0-9]+-\d{2}")
 INV_RANGE = re.compile(r"(INV-([A-Z0-9]+)-)(\d{2})\.\.(\d{2})")
-INV_FAMILY = re.compile(r"INV-([A-Z0-9]+)-\d{2}")
 
 
 def invariant_tags(text: str) -> set[str]:
@@ -248,6 +248,8 @@ class Checker:
         self.markdown: dict[str, Markdown] = {}
         paths = sorted(root.glob("*.md")) + sorted(root.glob("docs/**/*.md"))
         for path in paths:
+            if path.name in TOOL_OWNED_ROOT_FILES:
+                continue
             rel = path.relative_to(root).as_posix()
             self.markdown[rel] = parse_markdown(rel, path.read_text(encoding="utf-8").split("\n"))
         self.workspace_version = self._workspace_version()
@@ -277,6 +279,9 @@ class Checker:
             for line_no, raw in enumerate(doc.lines, start=1):
                 if line_no <= doc.frontmatter_end or line_no in fenced:
                     continue
+                ref_def = REF_DEF.match(raw.strip())
+                if ref_def:
+                    self._check_link(path, line_no, ref_def.group("target"))
                 for pattern in (INLINE_LINK, IMAGE_LINK):
                     for match in pattern.finditer(raw):
                         self._check_link(path, line_no, match.group("target"))
@@ -386,7 +391,7 @@ class Checker:
         for path in self.markdown:
             if "/" in path:
                 continue
-            if path in ROOT_DOC_WHITELIST or path in TOOL_OWNED_ROOT_FILES:
+            if path in ROOT_DOC_WHITELIST:
                 continue
             self.report("DOC-006", path, 1, "Markdown at the repository root is not whitelisted")
 
@@ -394,8 +399,6 @@ class Checker:
 
     def check_fences_and_headings(self) -> None:
         for path, doc in self.markdown.items():
-            if path in TOOL_OWNED_ROOT_FILES:
-                continue
             for line_no, info in doc.fences:
                 if not info:
                     self.report("DOC-007", path, line_no, "fenced block declares no language")
@@ -446,13 +449,6 @@ class Checker:
             for member in members:
                 if member not in linked:
                     self.report("DOC-009", index, 1, f"{member} is not listed in this index")
-            for target in sorted(linked):
-                if (
-                    target not in self.markdown
-                    and not (self.root / target).is_dir()
-                    and not target.startswith(directory)
-                ):
-                    continue
 
     # -- DOC-010/011/012: ADR registry ------------------------------------
 
@@ -529,8 +525,6 @@ class Checker:
     def check_adr_references(self) -> None:
         adrs = self._adr_files()
         for path, doc in self.markdown.items():
-            if path.startswith("docs/adr/") and ADR_FILE.match(Path(path).name):
-                continue
             for line_no, raw in enumerate(doc.lines, start=1):
                 for match in ADR_ID.finditer(raw):
                     number = int(match.group(1))
@@ -552,7 +546,7 @@ class Checker:
             for tag in invariant_tags(self.markdown[path].text()):
                 ratified.setdefault(tag, set()).add(number)
 
-        index = "docs/dev/invariants.md"
+        index = "docs/dev/standards/invariants.md"
         index_doc = self.markdown.get(index)
         indexed: set[str] = set()
         if index_doc is not None:
@@ -672,7 +666,7 @@ class Checker:
 
     def check_runbooks(self) -> None:
         for path, doc in self.markdown.items():
-            if Path(path).parent.as_posix() != "docs/dev/runbooks":
+            if Path(path).parent.as_posix() != "docs/dev/guides/runbooks":
                 continue
             if Path(path).name == "index.md":
                 continue

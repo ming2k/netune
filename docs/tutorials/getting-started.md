@@ -28,8 +28,8 @@ crates are distributed by git tag, not from a registry:
 
 ```toml
 [dependencies]
-netune = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
-netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.2.1" }
+netune = { git = "https://github.com/ming2k/netune", tag = "v0.3.0" }
+netune-trace = { git = "https://github.com/ming2k/netune", tag = "v0.3.0" }
 http = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Response status: {}", response.head.status);
     println!("Response bytes: {}", body.len());
 
-    // 5. Timings are derived from the recorded events, never from a clock read.
+    // 4. Timings are derived from the recorded events, never from a clock read.
     //    A `Reading` carries its verdict, so an unmeasured scope is `None`.
     if let Some(trace) = response.body.trace() {
         let timings = derive(&trace);

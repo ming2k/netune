@@ -44,14 +44,16 @@ impl StreamRequest {
             BodyKind::StreamEnd,
         );
         match Prepared::new(head, config, recorder, stream, self.received_at) {
-            Ok(request) => request.run(handler, source).await.0,
+            Ok(request) => request.run(handler, source).await.response,
             Err(status) => Response::with_status(status, Bytes::new()),
         }
     }
 }
 
 /// Remove both fixed hop-by-hop fields and every field named by Connection.
-/// Stream framing is owned by the codec. TE is a request-only field.
+/// Stream framing is owned by the codec; `content-length` is retained so
+/// representation metadata (including `HEAD` responses) survives intact, while
+/// `te` is a request-only field.
 pub(crate) fn response_headers(mut headers: HeaderMap) -> HeaderMap {
     let nominated: Vec<_> = headers
         .get_all(header::CONNECTION)
@@ -69,7 +71,6 @@ pub(crate) fn response_headers(mut headers: HeaderMap) -> HeaderMap {
         "upgrade",
         "transfer-encoding",
         "te",
-        "content-length",
     ] {
         headers.remove(name);
     }
@@ -104,8 +105,9 @@ mod tests {
             fields.insert(name, HeaderValue::from_static("value"));
         }
         let clean = response_headers(fields);
-        assert_eq!(clean.len(), 2);
+        assert_eq!(clean.len(), 3);
         assert!(clean.contains_key(header::DATE));
+        assert_eq!(clean[header::CONTENT_LENGTH], "value");
         assert_eq!(clean["x-end-to-end"], "value");
     }
 }

@@ -219,3 +219,192 @@ async fn a_delay_stalls_the_reader_until_it_passes() {
     );
     feeder.await.expect("feeder");
 }
+
+#[test]
+fn chained_zero_delays_do_not_overflow_the_stack() {
+    let faults = std::iter::repeat_n((0, Fault::Delay(Duration::ZERO)), 50_000);
+    let mut script = FaultScript::new(faults);
+    assert_eq!(script.admit(Instant::now()), Admit::Read(None));
+}
+
+#[tokio::test]
+async fn chained_zero_delays_stream_cleanly_through_fault_io() {
+    let faults = std::iter::repeat_n((0, Fault::Delay(Duration::ZERO)), 10_000);
+    let (mut stream, feeder) = faulted_stream(b"ok", faults).await;
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).await.expect("read");
+    assert_eq!(got, b"ok");
+    feeder.await.expect("feeder");
+}
+
+#[test]
+fn split_per_read_zero_clamps_to_one_and_saturates_overflows() {
+    let mut script = FaultScript::new([
+        (
+            0,
+            Fault::Split {
+                span: 2,
+                per_read: 0,
+            },
+        ),
+        (
+            2,
+            Fault::Split {
+                span: usize::MAX,
+                per_read: 0,
+            },
+        ),
+    ]);
+    let now = Instant::now();
+    assert_eq!(script.admit(now), Admit::Read(Some(1)));
+    script.delivered(1);
+    assert_eq!(script.admit(now), Admit::Read(Some(1)));
+    script.delivered(1);
+    assert_eq!(script.admit(now), Admit::Read(Some(1)));
+    script.delivered(usize::MAX);
+    assert_eq!(script.admit(now), Admit::Read(None));
+}
+
+#[test]
+fn extreme_delay_duration_does_not_panic_on_overflow() {
+    let mut script = FaultScript::new([(0, Fault::Delay(Duration::MAX))]);
+    let now = Instant::now();
+    match script.admit(now) {
+        Admit::Wait(deadline) => assert!(deadline > now),
+        other => panic!("expected Wait, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn split_per_read_zero_never_emits_fake_eof() {
+    let (mut stream, feeder) = faulted_stream(
+        b"abcd",
+        [(
+            0,
+            Fault::Split {
+                span: 3,
+                per_read: 0,
+            },
+        )],
+    )
+    .await;
+    let mut buf = [0u8; 8];
+    assert_eq!(stream.read(&mut buf).await.expect("first"), 1);
+    assert_eq!(buf[0], b'a');
+    assert_eq!(stream.read(&mut buf).await.expect("second"), 1);
+    assert_eq!(buf[0], b'b');
+    assert_eq!(stream.read(&mut buf).await.expect("third"), 1);
+    assert_eq!(buf[0], b'c');
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.expect("rest");
+    assert_eq!(rest, b"d");
+    feeder.await.expect("feeder");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_polling_during_delay_does_not_spawn_tasks() {
+    let (mut writer, reader) = tokio::io::duplex(64);
+    writer.write_all(b"delayed").await.expect("write");
+    drop(writer);
+
+    let mut stream = FaultIo::new(
+        reader,
+        Arc::new(Mutex::new(FaultScript::new([(
+            0,
+            Fault::Delay(Duration::from_millis(60)),
+        )]))),
+    );
+
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut raw = [0u8; 16];
+    let tasks_before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+
+    for _ in 0..100 {
+        let mut buf = ReadBuf::new(&mut raw);
+        let poll = Pin::new(&mut stream).poll_read(&mut cx, &mut buf);
+        assert!(matches!(poll, Poll::Pending));
+        assert!(stream.sleep.is_some());
+    }
+
+    let tasks_after = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    assert_eq!(
+        tasks_after, tasks_before,
+        "polling during a delay must reuse the owned Sleep without spawning tasks"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut buf = ReadBuf::new(&mut raw);
+    let poll = Pin::new(&mut stream).poll_read(&mut cx, &mut buf);
+    assert!(matches!(poll, Poll::Ready(Ok(()))));
+    assert_eq!(buf.filled(), b"delayed");
+    assert!(stream.sleep.is_none());
+}
+
+#[tokio::test]
+async fn fault_io_forwards_vectored_writes() {
+    struct VectoredSink {
+        vectored_calls: usize,
+        scalar_calls: usize,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for VectoredSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.scalar_calls += 1;
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            self.vectored_calls += 1;
+            let mut total = 0;
+            for slice in bufs {
+                self.written.extend_from_slice(slice);
+                total += slice.len();
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let sink = VectoredSink {
+        vectored_calls: 0,
+        scalar_calls: 0,
+        written: Vec::new(),
+    };
+    let mut io = FaultIo::new(sink, Arc::new(Mutex::new(FaultScript::empty())));
+    assert!(io.is_write_vectored());
+    let n = io
+        .write_vectored(&[IoSlice::new(b"foo"), IoSlice::new(b"bar")])
+        .await
+        .expect("vectored write");
+    assert_eq!(n, 6);
+    let inner = io.into_inner();
+    assert_eq!(inner.vectored_calls, 1);
+    assert_eq!(inner.scalar_calls, 0);
+    assert_eq!(inner.written, b"foobar");
+}

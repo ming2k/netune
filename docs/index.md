@@ -14,6 +14,7 @@ run path.
 | [Explanation](explanation/index.md) | Architecture and conceptual background |
 | [Reference](reference/index.md) | Crate responsibilities, architecture reference, and API contracts |
 | [Architecture Decision Records](adr/index.md) | Durable architectural decisions |
+| [Project Governance](governance.md) | Project charter, decision authority, and documentation lifecycle |
 | [Contributor docs](dev/index.md) | Setup, testing, architecture, invariants, and engineering standards |
 
 ## Orientation
@@ -26,10 +27,10 @@ run path.
 - Serving HTTP/1.1 and HTTP/2 ingress: read [Serve HTTP](how-to/serve-http.md).
 - Establishing WebSocket client sessions: read [WebSocket Client](how-to/websocket-client.md).
 - Simulating transport failures and chaos: read [Fault Injection](how-to/fault-injection.md).
-- Setting up a development environment: read [Setup](dev/setup.md).
-- Running tests and determinism rules: read [Testing Guide](dev/testing.md).
+- Setting up a development environment: read [Setup](dev/guides/setup.md).
+- Running tests and determinism rules: read [Testing Guide](dev/guides/testing.md).
 - Workspace topology and structural red-lines: read [Architecture Governance](dev/architecture.md).
-- System invariants and constraint admissibility: read [Invariants Governance](dev/invariants.md).
-- Pull request verification gates and hygiene: read [Workflows & Gates](dev/workflow.md).
+- System invariants and constraint admissibility: read [Invariants Governance](dev/standards/invariants.md).
+- Pull request verification gates and hygiene: read [Workflows & Gates](dev/guides/workflow.md).
 - Looking for why a choice was made: scan the [ADR Index](adr/index.md).
 - Engineering meta-standards: read [Engineering Standards](dev/standards/README.md).

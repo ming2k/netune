@@ -27,7 +27,7 @@ connection, so every `poll_read`/`poll_write` that moves bytes takes a lock and 
 (`crates/netune-io/src/timed.rs`). `Fidelity` is an envelope label, not an input: the egress
 trace hard-codes `Fidelity::l1()` even when no syscall tap was requested
 (`crates/netune/src/client.rs`). The `overhead.rs` test is a wall-clock assertion, which
-`docs/dev/testing.md` §2 forbids, and its 20 µs budget is far above the measured cost; it
+`docs/dev/guides/testing.md` §2 forbids, and its 20 µs budget is far above the measured cost; it
 therefore cannot distinguish "cheap but unconditional" from "actually free".
 
 **Customization is not fully accounted for.** `pool_key` is

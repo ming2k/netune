@@ -5,7 +5,6 @@
 //! what actually happened (including *not applicable* for phases the pool
 //! skipped).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
 use std::time::Duration;
 
 use bytes::Bytes;

@@ -86,10 +86,10 @@ BASE = {
     "docs/dev/standards/README.md": """
         # Standards
 
-        | [Style](style.md) · [Taxonomy](taxonomy.md) |
+        | [Style](style.md) · [Documentation](documentation.md) · [Invariants](invariants.md) |
         | :--- |
     """,
-    "docs/dev/standards/taxonomy.md": "# Taxonomy\n",
+    "docs/dev/standards/documentation.md": "# Taxonomy\n",
     "docs/dev/standards/style.md": "# Style\n",
     "docs/dev/postmortems/index.md": """
         # Postmortems
@@ -98,13 +98,20 @@ BASE = {
         | :--- |
     """,
     "docs/dev/postmortems/TEMPLATE.md": "# Template\n",
-    "docs/dev/runbooks/index.md": """
+    "docs/dev/guides/index.md": """
+        # Contributor Guides
+
+        | [Setup](setup.md) |
+        | :--- |
+    """,
+    "docs/dev/guides/setup.md": "# Setup\n",
+    "docs/dev/guides/runbooks/index.md": """
         # Runbooks
 
         | [First](first-response.md) |
         | :--- |
     """,
-    "docs/dev/runbooks/first-response.md": """
+    "docs/dev/guides/runbooks/first-response.md": """
         # First Response
 
         ## Target Subsystem & Reference Environment
@@ -136,7 +143,7 @@ BASE = {
 
         Ratifies `[INV-TRACE-01]`.
     """,
-    "docs/dev/invariants.md": """
+    "docs/dev/standards/invariants.md": """
         # Invariants
 
         | `[INV-TRACE-01]` | A thing holds. |
@@ -167,6 +174,21 @@ def test_dead_link_is_reported() -> None:
         "DOC-001",
         merged(**{"README.md": "# Project\n\nSee [gone](docs/missing.md).\n"}),
         message="dead relative link",
+    )
+
+
+def test_dead_reference_definition_target_is_reported() -> None:
+    expect(
+        "DOC-001",
+        merged(
+            **{
+                "README.md": (
+                    "# Project\n\nEvery workspace crate is lockstep-versioned at `1.2.3`.\n\n"
+                    "See [gone][g].\n\n[g]: docs/missing.md\n"
+                )
+            }
+        ),
+        message="dead reference-style link definition target",
     )
 
 
@@ -288,6 +310,20 @@ def test_public_link_into_dev_is_reported() -> None:
     )
 
 
+def test_public_reference_definition_into_dev_is_reported() -> None:
+    expect(
+        "DOC-004",
+        merged(
+            **{
+                "docs/reference/index.md": (
+                    "# Reference\n\n[rule][r]\n\n[r]: ../dev/standards/style.md\n"
+                )
+            }
+        ),
+        message="public quadrant reference definition linking into docs/dev",
+    )
+
+
 def test_internal_link_outward_is_allowed() -> None:
     expect_clean(
         "DOC-004",
@@ -308,7 +344,7 @@ def test_docs_referencing_agents_is_reported() -> None:
         "DOC-005",
         merged(
             **{
-                "docs/dev/standards/taxonomy.md": (
+                "docs/dev/standards/documentation.md": (
                     "# Taxonomy\n\n`AGENTS.md` is an entry point.\n"
                 )
             }
@@ -341,7 +377,7 @@ def test_agents_is_exempt_from_the_whitelist() -> None:
     # it (DOC-005 forbids that) nor rejects it (DOC-006).
     expect_clean(
         "DOC-006",
-        merged(**{"AGENTS.md": "# Agent Directives\n\nRules.\n"}),
+        merged(**{"AGENTS.md": "# Private notes\n\n[unmanaged](untracked.md)\n"}),
         message="tool-owned root file is neither listed nor rejected",
     )
 
@@ -543,6 +579,22 @@ def test_ghost_adr_reference_is_reported() -> None:
     )
 
 
+def test_adr_referencing_ghost_adr_is_reported() -> None:
+    expect(
+        "DOC-012",
+        merged(
+            **{
+                "docs/adr/0001-first.md": (
+                    "---\nid: ADR-0001\ntitle: \"First\"\nstatus: accepted\n"
+                    "date: 2026-01-01\nscope: [trace/model]\nsuperseded_by: null\n---\n\n"
+                    "# 0001. First\n\nRatifies `[INV-TRACE-01]`. See ADR-9999.\n"
+                )
+            }
+        ),
+        message="ADR referencing a non-existent ADR",
+    )
+
+
 # --- DOC-013: invariant governance ---------------------------------------
 
 
@@ -582,7 +634,7 @@ def test_range_notation_is_expanded() -> None:
                     "date: 2026-01-01\nscope: [trace/model]\nsuperseded_by: null\n---\n\n"
                     "# 0001. First\n\nRatifies `[INV-TRACE-01..02]`.\n"
                 ),
-                "docs/dev/invariants.md": (
+                "docs/dev/standards/invariants.md": (
                     "# Invariants\n\n| `[INV-TRACE-01..02]` | Two things hold. |\n"
                 ),
             }
@@ -718,7 +770,7 @@ def test_runbook_without_a_diagnostic_playbook_is_reported() -> None:
         "DOC-016",
         merged(
             **{
-                "docs/dev/runbooks/first-response.md": (
+                "docs/dev/guides/runbooks/first-response.md": (
                     "# First Response\n\n"
                     "## Target Subsystem & Reference Environment\n\n"
                     "## Core Protocol Rules & Invariants\n\n"

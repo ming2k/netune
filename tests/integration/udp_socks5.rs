@@ -11,8 +11,6 @@
 //! relabel a payload would otherwise get a host the caller never addressed
 //! delivered as if it were the session's.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 

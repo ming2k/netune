@@ -1,6 +1,4 @@
 //! Listener-scoped events are visible even when no connection trace exists.
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::time::Duration;
 

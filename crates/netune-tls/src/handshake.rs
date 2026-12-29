@@ -1,4 +1,5 @@
-//! The owned TLS 1.3 client handshake state machine (RFC 8446, ADR-0045 step 3).
+//! The owned TLS 1.2 / 1.3 client handshake state machine (RFC 8446,
+//! RFC 5246, ADR-0045).
 //!
 //! The machine is sans-IO over caller-provided records: [`ClientHandshake::start`]
 //! emits the ClientHello flight, [`ClientHandshake::progress`] consumes
@@ -18,9 +19,8 @@
 //!   handshake, and no accept-all implementation exists in this crate
 //!   (`[INV-TLS-08]`).
 //! - The engine completes only what it offers (`[INV-TLS-06]`): the
-//!   negotiated suite must be one of the three TLS 1.3 AEADs, and a server
-//!   that falls back to TLS 1.2 is refused loudly until ADR-0045 step 4
-//!   lands the CBC capability.
+//!   negotiated suite must be one of the three TLS 1.3 AEADs or the ten
+//!   offered TLS 1.2 ECDHE suites (AES-GCM, ChaCha20-Poly1305, AES-CBC).
 //! - Both reassembly buffers are bounded; a peer that streams without
 //!   bounds is a refusal, not a memory growth.
 
@@ -39,12 +39,20 @@ use crate::key_exchange::{self, AgreementError, ClientKeyShare};
 use crate::key_schedule::{self, Hash, ScheduleError, Secret};
 use crate::record::{
     CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
-    LEGACY_VERSION_TLS12, LEGACY_VERSION_TLS13, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN,
-    RECORD_HEADER_LEN, RecordError, RecordHeader, RecordProtector12, RecordProtector13,
-    RecordUnprotector12, RecordUnprotector13, unprotected_record,
+    LEGACY_VERSION_TLS12, LEGACY_VERSION_TLS13, MAX_CIPHERTEXT_LEN, MAX_CIPHERTEXT_LEN_TLS12,
+    MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN, RecordError, RecordHeader, RecordProtector12,
+    RecordProtector13, RecordUnprotector12, RecordUnprotector13, unprotected_record,
 };
 use crate::tls12::{self, Suite12Params};
-use crate::wire::EXT_COOKIE;
+use crate::wire::{
+    EXT_ALPN, EXT_COMPRESS_CERTIFICATE, EXT_COOKIE, EXT_EC_POINT_FORMATS,
+    EXT_EXTENDED_MASTER_SECRET, EXT_KEY_SHARE, EXT_PADDING, EXT_POST_HANDSHAKE_AUTH,
+    EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES, EXT_RECORD_SIZE_LIMIT, EXT_RENEGOTIATION_INFO,
+    EXT_SERVER_NAME, EXT_SESSION_TICKET, EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT,
+    EXT_SIGNED_CERTIFICATE_TIMESTAMP, EXT_STATUS_REQUEST, EXT_SUPPORTED_VERSIONS,
+    SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512,
+};
+use crate::zeroize::ZeroizingVec;
 
 /// The only handshake message a TLS 1.3 client may see in the clear:
 /// `server_hello`, which is also how a HelloRetryRequest arrives.
@@ -145,10 +153,6 @@ pub enum HandshakeError {
         /// The specific disagreement.
         reason: String,
     },
-    /// The server fell back to TLS 1.2, whose CBC capability lands with
-    /// ADR-0045 step 4.
-    #[error("server negotiated TLS 1.2; the engine cannot complete it yet (ADR-0045 step 4)")]
-    Tls12Negotiated,
     /// The verifier refused the server's chain.
     #[error("the server's certificate was rejected: {reason}")]
     CertificateRejected {
@@ -221,6 +225,8 @@ pub trait ServerCertVerifier {
 pub struct Established {
     /// The ALPN protocol the server selected, if one was negotiated.
     pub alpn: Option<Vec<u8>>,
+    /// Whether this connection resumed a prior TLS session via PSK.
+    pub resumed: bool,
     /// The record protection pair, in the negotiated version's shape.
     pub protectors: Protectors,
     /// TLS 1.3 `resumption_master_secret` (RFC 8446 §7.1) for deriving
@@ -326,7 +332,8 @@ pub struct ClientHandshake<V: ServerCertVerifier> {
     end_entity12: Option<Vec<u8>>,
     server_key_exchange: Option<(u16, Vec<u8>)>,
     tls12_master: Option<Vec<u8>>,
-    tls12_server_finished_hash: Option<Vec<u8>>,
+    tls12_session_ticket_negotiated: bool,
+    tls12_nst_seen: bool,
     tls12_write: Option<RecordProtector12>,
     tls12_write_seq: u64,
     tls12_pending_read: Option<RecordUnprotector12>,
@@ -353,6 +360,7 @@ pub struct ClientHandshake<V: ServerCertVerifier> {
     server_hs_secret: Option<Secret>,
     handshake_secret: Option<Secret>,
     server_sent_ccs: bool,
+    ccs_count: u8,
     hrr_count: u8,
     hrr_suite: Option<u16>,
     hrr_group: Option<u16>,
@@ -422,6 +430,12 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             .unwrap_or_default();
 
         let hello_bytes = hello.serialize()?;
+        if hello_bytes.len() > MAX_PLAINTEXT_LEN {
+            return Err(HandshakeError::Hello(HelloError::RecordTooLarge {
+                len: hello_bytes.len(),
+                max: MAX_PLAINTEXT_LEN,
+            }));
+        }
         Ok(Self {
             verifier,
             hello,
@@ -436,7 +450,8 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             end_entity12: None,
             server_key_exchange: None,
             tls12_master: None,
-            tls12_server_finished_hash: None,
+            tls12_session_ticket_negotiated: false,
+            tls12_nst_seen: false,
             tls12_write: None,
             tls12_write_seq: 0,
             tls12_pending_read: None,
@@ -463,6 +478,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             server_hs_secret: None,
             handshake_secret: None,
             server_sent_ccs: false,
+            ccs_count: 0,
             hrr_count: 0,
             hrr_suite: None,
             hrr_group: None,
@@ -542,6 +558,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 State::Established => {
                     let established = Established {
                         alpn: self.negotiated_alpn.take(),
+                        resumed: self.resumed,
                         protectors: self.protectors.take().ok_or_else(|| {
                             HandshakeError::ProtocolViolation {
                                 reason: "an established connection lost its protectors".into(),
@@ -565,10 +582,20 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             return Ok(None);
         }
         let header = RecordHeader::parse(&self.record_buffer)?;
-        if usize::from(header.payload_len) > MAX_CIPHERTEXT_LEN {
+        let max_len = if matches!(self.state, State::ExpectTls12Flight)
+            && self
+                .tls12_read
+                .as_ref()
+                .is_some_and(RecordUnprotector12::is_cbc)
+        {
+            MAX_CIPHERTEXT_LEN_TLS12
+        } else {
+            MAX_CIPHERTEXT_LEN
+        };
+        if usize::from(header.payload_len) > max_len {
             return Err(HandshakeError::Record(RecordError::RecordTooLarge {
                 len: usize::from(header.payload_len),
-                max: MAX_CIPHERTEXT_LEN,
+                max: max_len,
             }));
         }
         let total = RECORD_HEADER_LEN + usize::from(header.payload_len);
@@ -576,6 +603,19 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             return Ok(None);
         }
         Ok(Some(self.record_buffer.drain(..total).collect()))
+    }
+
+    fn record_ccs(&mut self) -> Result<(), HandshakeError> {
+        self.ccs_count = self.ccs_count.saturating_add(1);
+        let max_ccs = 1 + self.hrr_count;
+        if self.ccs_count > max_ccs {
+            return Err(HandshakeError::ProtocolViolation {
+                reason: format!(
+                    "peer sent more than {max_ccs} ChangeCipherSpec records during handshake (RFC 8446 §5)"
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn consume_pre_hello_record(&mut self, record: Vec<u8>) -> Result<(), HandshakeError> {
@@ -649,6 +689,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                         reason: "malformed change_cipher_spec record".into(),
                     });
                 }
+                self.record_ccs()?;
                 self.server_sent_ccs = true;
                 Ok(())
             }
@@ -674,6 +715,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                         reason: "malformed change_cipher_spec record".into(),
                     });
                 }
+                self.record_ccs()?;
                 Ok(())
             }
             CONTENT_APPLICATION_DATA => {
@@ -778,6 +820,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
         let mut cookie: Option<Vec<u8>> = None;
         let mut renegotiation_info_seen = false;
         let mut extended_master_secret_seen = false;
+        let mut session_ticket_seen = false;
         let mut server_alpn: Option<Vec<u8>> = None;
         let mut server_record_size_limit: Option<usize> = None;
         let mut selected_psk_identity: Option<u16> = None;
@@ -812,7 +855,15 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                         }
                         server_alpn = Some(selected.clone());
                     }
-                    0x0017 => extended_master_secret_seen = true,
+                    0x0017 => {
+                        if !payload.is_empty() {
+                            return Err(HandshakeError::ProtocolViolation {
+                                reason: "ServerHello extended_master_secret payload must be empty (RFC 7627)"
+                                    .into(),
+                            });
+                        }
+                        extended_master_secret_seen = true;
+                    }
                     0x001c => {
                         if payload.len() != 2 {
                             return Err(HandshakeError::ProtocolViolation {
@@ -828,6 +879,16 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                         }
                         server_record_size_limit = Some(usize::from(limit).min(MAX_PLAINTEXT_LEN));
                     }
+                    0x0023 => {
+                        if !payload.is_empty() {
+                            return Err(HandshakeError::ProtocolViolation {
+                                reason:
+                                    "ServerHello session_ticket payload must be empty (RFC 5077)"
+                                        .into(),
+                            });
+                        }
+                        session_ticket_seen = true;
+                    }
                     0x0029 => {
                         if payload.len() == 2 {
                             selected_psk_identity =
@@ -841,7 +902,15 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                     0x002b => selected_version = Some(selected_version_of(payload)?),
                     EXT_COOKIE => cookie = Some(parse_cookie_extension(payload)?),
                     0x0033 => server_share = Some(single_key_share(payload)?),
-                    0xff01 => renegotiation_info_seen = true,
+                    0xff01 => {
+                        if payload != [0x00] {
+                            return Err(HandshakeError::ProtocolViolation {
+                                reason: "ServerHello renegotiation_info payload must be [0x00] on initial handshake (RFC 5746 §3.6)"
+                                    .into(),
+                            });
+                        }
+                        renegotiation_info_seen = true;
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -885,16 +954,18 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                     reason: "a TLS 1.2 ServerHello carries TLS 1.3 extensions".into(),
                 });
             }
-            return self.process_server_hello12(
+            return self.process_server_hello12(ServerHello12 {
                 message,
                 legacy_version,
-                *random,
+                random: *random,
                 suite,
+                compression,
                 renegotiation_info_seen,
                 extended_master_secret_seen,
+                session_ticket_seen,
                 server_alpn,
                 server_record_size_limit,
-            );
+            });
         }
         if selected_version != Some(TLS13_VERSION) {
             return Err(HandshakeError::NegotiationFailed {
@@ -902,6 +973,11 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                     "the server selected version {:?}, which was not offered",
                     selected_version
                 ),
+            });
+        }
+        if !hello_offers_version(&self.hello, TLS13_VERSION) {
+            return Err(HandshakeError::NegotiationFailed {
+                reason: "the server selected TLS 1.3, which was not offered".into(),
             });
         }
         if let Some(&bad) = ext_kinds
@@ -960,7 +1036,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             .ok_or_else(|| HandshakeError::NegotiationFailed {
                 reason: format!("the server selected group {group:#06x}, which was not offered"),
             })?;
-        let shared_secret = share.agree(&peer_share)?;
+        let shared_secret = ZeroizingVec::new(share.agree(&peer_share)?);
         self.server_random = Some(*random);
         self.transcript.extend_from_slice(message);
         self.hash = hash;
@@ -1189,6 +1265,12 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
             }
         }
         let hello_bytes = hello.serialize()?;
+        if hello_bytes.len() > MAX_PLAINTEXT_LEN {
+            return Err(HandshakeError::Hello(HelloError::RecordTooLarge {
+                len: hello_bytes.len(),
+                max: MAX_PLAINTEXT_LEN,
+            }));
+        }
         self.transcript.extend_from_slice(&hello_bytes);
         self.pending_output.extend_from_slice(&unprotected_record(
             CONTENT_HANDSHAKE,
@@ -1203,8 +1285,57 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
         let mut negotiated = None;
         let mut negotiated_record_size_limit = None;
         let offered = self.offered_alpn.clone();
+        let offered_kinds: Vec<u16> = self
+            .hello
+            .extensions
+            .iter()
+            .map(Extension::kind)
+            .filter(|&kind| !crate::wire::is_grease(kind))
+            .collect();
         for_each_extension(&message[4..], |kind, payload| {
-            if kind == 0x0010 {
+            // RFC 8446 §4.2: the server MUST NOT send extensions that were not
+            // offered in ClientHello.
+            if !offered_kinds.contains(&kind) {
+                return Err(HandshakeError::ProtocolViolation {
+                    reason: format!(
+                        "EncryptedExtensions carries unoffered extension {kind:#06x} (RFC 8446 §4.2)"
+                    ),
+                });
+            }
+            // RFC 8446 §4.2: extensions forbidden in EncryptedExtensions even
+            // when offered in ClientHello.
+            if matches!(
+                kind,
+                EXT_STATUS_REQUEST
+                    | EXT_EC_POINT_FORMATS
+                    | EXT_SIGNATURE_ALGORITHMS
+                    | EXT_SIGNED_CERTIFICATE_TIMESTAMP
+                    | EXT_PADDING
+                    | EXT_EXTENDED_MASTER_SECRET
+                    | EXT_COMPRESS_CERTIFICATE
+                    | EXT_SESSION_TICKET
+                    | EXT_PRE_SHARED_KEY
+                    | EXT_SUPPORTED_VERSIONS
+                    | EXT_COOKIE
+                    | EXT_PSK_KEY_EXCHANGE_MODES
+                    | EXT_POST_HANDSHAKE_AUTH
+                    | EXT_SIGNATURE_ALGORITHMS_CERT
+                    | EXT_KEY_SHARE
+                    | EXT_RENEGOTIATION_INFO
+            ) {
+                return Err(HandshakeError::ProtocolViolation {
+                    reason: format!(
+                        "EncryptedExtensions carries forbidden extension {kind:#06x} (RFC 8446 §4.2)"
+                    ),
+                });
+            }
+            if kind == EXT_SERVER_NAME && !payload.is_empty() {
+                return Err(HandshakeError::ProtocolViolation {
+                    reason: "EncryptedExtensions server_name payload must be empty (RFC 6066 §3)"
+                        .into(),
+                });
+            }
+            if kind == EXT_ALPN {
                 let protocols = alpn_protocols(payload)?;
                 if protocols.len() != 1 {
                     return Err(HandshakeError::ProtocolViolation {
@@ -1225,7 +1356,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                     });
                 }
                 negotiated = Some(selected.clone());
-            } else if kind == crate::wire::EXT_RECORD_SIZE_LIMIT {
+            } else if kind == EXT_RECORD_SIZE_LIMIT {
                 if payload.len() != 2 {
                     return Err(HandshakeError::ProtocolViolation {
                         reason: "malformed EncryptedExtensions record_size_limit".into(),
@@ -1264,6 +1395,19 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
     /// message into the transcript.
     fn process_compressed_certificate(&mut self, message: &[u8]) -> Result<(), HandshakeError> {
         let (algorithm, rest) = take_u16(&message[4..])?;
+        if !self.hello.extensions.iter().any(|ext| {
+            matches!(
+                &ext.body,
+                ExtensionBody::CompressCertificate { algorithms }
+                    if algorithms.contains(&algorithm)
+            )
+        }) {
+            return Err(HandshakeError::NegotiationFailed {
+                reason: format!(
+                    "the server used certificate compression {algorithm:#06x}, which was not offered"
+                ),
+            });
+        }
         let (uncompressed_len, rest) = take_u24(rest)?;
         if uncompressed_len > MAX_FLIGHT_BYTES {
             return Err(HandshakeError::FlightBufferExceeded {
@@ -1379,6 +1523,25 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 reason: "the CertificateVerify signature length does not match its bytes".into(),
             });
         }
+        // RFC 8446 §4.4.3: RSASSA-PKCS1-v1_5 algorithms are forbidden in TLS 1.3
+        // CertificateVerify regardless of whether they appeared in signature_algorithms.
+        if matches!(
+            scheme,
+            SIG_RSA_PKCS1_SHA256 | SIG_RSA_PKCS1_SHA384 | SIG_RSA_PKCS1_SHA512
+        ) {
+            return Err(HandshakeError::ProtocolViolation {
+                reason: format!(
+                    "RSASSA-PKCS1-v1_5 signature scheme {scheme:#06x} is forbidden in TLS 1.3 CertificateVerify (RFC 8446 §4.4.3)"
+                ),
+            });
+        }
+        if !hello_offers_signature_scheme(&self.hello, scheme) {
+            return Err(HandshakeError::NegotiationFailed {
+                reason: format!(
+                    "the server signed CertificateVerify with scheme {scheme:#06x}, which was not offered"
+                ),
+            });
+        }
 
         // The signature covers the transcript up to but excluding this
         // message (RFC 8446 §4.4.3).
@@ -1429,7 +1592,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 .ok_or_else(|| HandshakeError::ProtocolViolation {
                     reason: "a Finished arrived before handshake keys exist".into(),
                 })?;
-        let finished_key = server_hs.finished_key()?;
+        let finished_key = ZeroizingVec::new(server_hs.finished_key()?);
         let expected = hmac::sign(
             &hmac::Key::new(self.hash.hmac_algorithm(), &finished_key),
             &transcript_hash,
@@ -1466,7 +1629,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 .ok_or_else(|| HandshakeError::ProtocolViolation {
                     reason: "the client Finished lost its traffic secret".into(),
                 })?;
-        let finished_key = client_hs.finished_key()?;
+        let finished_key = ZeroizingVec::new(client_hs.finished_key()?);
         let verify_data = hmac::sign(
             &hmac::Key::new(hash.hmac_algorithm(), &finished_key),
             &transcript_hash,
@@ -1524,23 +1687,46 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
     /// A server that drops either is refusing a protection the hello asked
     /// for, and that is a refusal, not a soft downgrade
     /// (RFC 5746 §3.4, triple-handshake protection).
-    #[allow(clippy::too_many_arguments)]
-    fn process_server_hello12(
-        &mut self,
-        message: &[u8],
-        legacy_version: u16,
-        random: [u8; 32],
-        suite: u16,
-        renegotiation_info_seen: bool,
-        extended_master_secret_seen: bool,
-        server_alpn: Option<Vec<u8>>,
-        server_record_size_limit: Option<usize>,
-    ) -> Result<(), HandshakeError> {
+    fn process_server_hello12(&mut self, sh: ServerHello12<'_>) -> Result<(), HandshakeError> {
+        let ServerHello12 {
+            message,
+            legacy_version,
+            random,
+            suite,
+            compression,
+            renegotiation_info_seen,
+            extended_master_secret_seen,
+            session_ticket_seen,
+            server_alpn,
+            server_record_size_limit,
+        } = sh;
+        // RFC 8446 §4.1.3 downgrade protection: a client that offered TLS 1.3
+        // MUST reject a TLS 1.2 (or lower) ServerHello carrying either sentinel
+        // in the last 8 bytes of ServerHello.random.
+        if hello_offers_version(&self.hello, TLS13_VERSION)
+            && (&random[24..32] == b"DOWNGRD\x01" || &random[24..32] == b"DOWNGRD\x00")
+        {
+            return Err(HandshakeError::ProtocolViolation {
+                reason:
+                    "TLS 1.3 downgrade sentinel detected in ServerHello.random (RFC 8446 §4.1.3)"
+                        .into(),
+            });
+        }
+        if !hello_offers_version(&self.hello, LEGACY_VERSION_TLS13) {
+            return Err(HandshakeError::NegotiationFailed {
+                reason: "the server negotiated TLS 1.2, which was not offered".into(),
+            });
+        }
         if legacy_version != LEGACY_VERSION_TLS13 {
             return Err(HandshakeError::NegotiationFailed {
                 reason: format!(
                     "the server negotiated {legacy_version:#06x}, which was not offered"
                 ),
+            });
+        }
+        if compression != 0x00 {
+            return Err(HandshakeError::ProtocolViolation {
+                reason: "the TLS 1.2 ServerHello offers compression other than null".into(),
             });
         }
         let params = tls12::suite12(suite).ok_or_else(|| HandshakeError::NegotiationFailed {
@@ -1561,6 +1747,18 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 reason: "the TLS 1.2 ServerHello dropped the extended master secret".into(),
             });
         }
+        if server_record_size_limit.is_some()
+            && !hello_offers_extension(&self.hello, EXT_RECORD_SIZE_LIMIT)
+        {
+            return Err(HandshakeError::ProtocolViolation {
+                reason: "TLS 1.2 ServerHello carries unoffered record_size_limit extension".into(),
+            });
+        }
+        if session_ticket_seen && !hello_offers_extension(&self.hello, EXT_SESSION_TICKET) {
+            return Err(HandshakeError::ProtocolViolation {
+                reason: "TLS 1.2 ServerHello carries unoffered session_ticket extension".into(),
+            });
+        }
 
         self.server_random = Some(random);
         if let Some(alpn) = server_alpn {
@@ -1569,6 +1767,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
         if let Some(limit) = server_record_size_limit {
             self.max_write_plaintext = limit;
         }
+        self.tls12_session_ticket_negotiated = session_ticket_seen;
         self.transcript.extend_from_slice(message);
         self.negotiated_suite12 = Some(params);
         self.state12 = Some(State12::Certificate);
@@ -1717,9 +1916,20 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                         reason: "TLS 1.2 NewSessionTicket arrived after ChangeCipherSpec".into(),
                     });
                 }
+                if !self.tls12_session_ticket_negotiated {
+                    return Err(HandshakeError::ProtocolViolation {
+                        reason: "TLS 1.2 NewSessionTicket arrived without negotiated session_ticket extension (RFC 5077 §3.3)".into(),
+                    });
+                }
+                if self.tls12_nst_seen {
+                    return Err(HandshakeError::ProtocolViolation {
+                        reason: "duplicate TLS 1.2 NewSessionTicket before ChangeCipherSpec (RFC 5077 §3.3)".into(),
+                    });
+                }
+                self.tls12_nst_seen = true;
                 // RFC 5077 §3.3: when session_ticket is negotiated, the server
                 // sends NewSessionTicket before ChangeCipherSpec and Finished;
-                // it enters the transcript.
+                // it enters the transcript before ServerFinished is verified.
                 self.transcript.extend_from_slice(message);
                 self.state12 = Some(State12::ServerFinished);
             }
@@ -1815,15 +2025,24 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 reason: "the ServerKeyExchange signature length does not match its bytes".into(),
             });
         }
-        // The group must be one the hello offered and the engine completes
-        // ([INV-TLS-06]).
+        // The group must be a classical ECDHE curve offered in the hello;
+        // hybrid PQ groups are TLS 1.3 only ([INV-TLS-06]).
         if !self.hello.extensions.iter().any(|extension| {
             matches!(&extension.body,
                 ExtensionBody::SupportedGroups { groups } if groups.contains(&group))
-        }) || !key_exchange::offerable_group(group)
+        }) || !key_exchange::is_classical_group(group)
         {
             return Err(HandshakeError::NegotiationFailed {
-                reason: format!("the server selected group {group:#06x}, which was not offered"),
+                reason: format!(
+                    "the server selected group {group:#06x}, which was not offered or is not valid in TLS 1.2"
+                ),
+            });
+        }
+        if !hello_offers_signature_scheme(&self.hello, scheme) {
+            return Err(HandshakeError::NegotiationFailed {
+                reason: format!(
+                    "the server signed ServerKeyExchange with scheme {scheme:#06x}, which was not offered"
+                ),
             });
         }
 
@@ -1879,14 +2098,18 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 .ok_or_else(|| HandshakeError::ProtocolViolation {
                     reason: "the client flight lost the ServerKeyExchange".into(),
                 })?;
-        let share = self
-            .shares
-            .iter()
-            .find(|share| share.group == group)
-            .ok_or_else(|| HandshakeError::NegotiationFailed {
-                reason: format!("the negotiated group {group:#06x} has no client share"),
-            })?;
-        let pre_master = share.agree(server_point.as_slice())?;
+        let generated_share;
+        let share = match self.shares.iter().find(|share| share.group == group) {
+            Some(existing) => existing,
+            None => {
+                // TLS 1.2 servers may pick any offered classical curve
+                // (P-256, P-384, P-521, X25519) even when the TLS 1.3
+                // ClientHello did not pre-generate a key_share for it.
+                generated_share = ClientKeyShare::generate(&[group])?.remove(0);
+                &generated_share
+            }
+        };
+        let pre_master = ZeroizingVec::new(share.agree(server_point.as_slice())?);
         let client_random = &self.hello.random;
         let server_random =
             self.server_random
@@ -1894,8 +2117,7 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                     reason: "the client flight lost the server random".into(),
                 })?;
 
-        // ClientKeyExchange: the client's ephemeral public key — the same
-        // share the hello advertised (Go generates one key pair up front).
+        // ClientKeyExchange: the client's ephemeral public key.
         let point = share.share.clone();
         let point_len =
             u8::try_from(point.len()).map_err(|_| HandshakeError::ProtocolViolation {
@@ -1915,21 +2137,21 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
         // extension and the server echoed it, so the master is derived over
         // the transcript through the ClientKeyExchange — not the legacy
         // randoms formula the extension exists to retire.
-        let transcript_hash = tls12::handshake_hash(params.prf, &self.transcript);
-        let master = tls12::prf12(
+        let transcript_hash = tls12::handshake_hash(params.prf, &self.transcript)?;
+        let master = ZeroizingVec::new(tls12::prf12(
             params.prf,
             &pre_master,
             b"extended master secret",
             &transcript_hash,
             48,
-        )?;
-        let key_block = tls12::key_block(
+        )?);
+        let key_block = ZeroizingVec::new(tls12::key_block(
             params.prf,
             &master,
             &server_random,
             client_random,
             params.key_block_len(),
-        )?;
+        )?);
         let (client_cipher, server_cipher) =
             crate::record::record_ciphers_from_key_block(params, &key_block)?;
 
@@ -1945,17 +2167,15 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
         finished.push(FINISHED);
         finished.extend_from_slice(&[0x00, 0x00, 0x0c]);
         finished.extend_from_slice(&verify_data);
-        // The server's Finished covers everything before it — including the
-        // client's Finished (RFC 5246 §7.4.9, "up to but not including this
-        // message") — so the snapshot is taken after the client flight is in
-        // the transcript.
+        // Append client Finished to the transcript; ServerFinished will hash
+        // `self.transcript` when it arrives so any intervening RFC 5077
+        // NewSessionTicket is included (RFC 5077 §3.3, RFC 5246 §7.4.9).
         self.transcript.extend_from_slice(&finished);
-        self.tls12_server_finished_hash = Some(tls12::handshake_hash(params.prf, &self.transcript));
-        self.tls12_master = Some(master);
+        self.tls12_master = Some(master.into_inner());
 
         self.pending_output.extend_from_slice(&unprotected_record(
             CONTENT_HANDSHAKE,
-            LEGACY_VERSION_TLS12,
+            LEGACY_VERSION_TLS13,
             &exchange,
         ));
         self.pending_output.extend_from_slice(&unprotected_record(
@@ -1992,13 +2212,10 @@ impl<V: ServerCertVerifier> ClientHandshake<V> {
                 .ok_or_else(|| HandshakeError::ProtocolViolation {
                     reason: "the server Finished lost the master secret".into(),
                 })?;
-        // The server's Finished covers the handshake up to but excluding
-        // itself — which also excludes the client's Finished.
-        let transcript_hash = self.tls12_server_finished_hash.take().ok_or_else(|| {
-            HandshakeError::ProtocolViolation {
-                reason: "the server Finished lost its transcript hash".into(),
-            }
-        })?;
+        // RFC 5246 §7.4.9 / RFC 5077 §3.3: the server's Finished covers every
+        // preceding handshake message including ClientFinished and any
+        // intervening NewSessionTicket.
+        let transcript_hash = tls12::handshake_hash(params.prf, &self.transcript)?;
         let expected = tls12::prf12(params.prf, master, b"server finished", &transcript_hash, 12)?;
         if verify_slices_are_equal(&expected, &message[4..]).is_err() {
             return Err(HandshakeError::FinishedMismatch);
@@ -2174,6 +2391,44 @@ struct HelloRetryRequest<'a> {
     compression: u8,
 }
 
+struct ServerHello12<'a> {
+    message: &'a [u8],
+    legacy_version: u16,
+    random: [u8; 32],
+    suite: u16,
+    compression: u8,
+    renegotiation_info_seen: bool,
+    extended_master_secret_seen: bool,
+    session_ticket_seen: bool,
+    server_alpn: Option<Vec<u8>>,
+    server_record_size_limit: Option<usize>,
+}
+
+/// Whether `hello` offered TLS wire version `version` (`0x0304` or `0x0303`).
+fn hello_offers_version(hello: &ClientHello, version: u16) -> bool {
+    if let Some(versions) = hello.extensions.iter().find_map(|ext| match &ext.body {
+        ExtensionBody::SupportedVersions { versions } => Some(versions),
+        _ => None,
+    }) {
+        versions.contains(&version)
+    } else {
+        version == LEGACY_VERSION_TLS13 && hello.legacy_version == LEGACY_VERSION_TLS13
+    }
+}
+
+/// Whether `hello` offered extension `kind`.
+fn hello_offers_extension(hello: &ClientHello, kind: u16) -> bool {
+    hello.extensions.iter().any(|ext| ext.kind() == kind)
+}
+
+/// Whether `hello` offered signature scheme `scheme` in `signature_algorithms`.
+fn hello_offers_signature_scheme(hello: &ClientHello, scheme: u16) -> bool {
+    hello.extensions.iter().any(|ext| match &ext.body {
+        ExtensionBody::SignatureAlgorithms { schemes } => schemes.contains(&scheme),
+        _ => false,
+    })
+}
+
 /// The `selected_version` of a ServerHello's `supported_versions`
 /// extension — a single version, not the ClientHello's list.
 fn selected_version_of(payload: &[u8]) -> Result<u16, HandshakeError> {
@@ -2292,6 +2547,7 @@ fn hello_server_name(hello: &ClientHello) -> String {
 impl<V: ServerCertVerifier> Drop for ClientHandshake<V> {
     fn drop(&mut self) {
         crate::zeroize::wipe_option(&mut self.offered_psk);
+        crate::zeroize::wipe_option(&mut self.tls12_master);
         crate::zeroize::wipe(&mut self.transcript);
         crate::zeroize::wipe(&mut self.record_buffer);
         crate::zeroize::wipe(&mut self.flight);

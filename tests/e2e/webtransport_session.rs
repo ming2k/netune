@@ -1,48 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::sync::Arc;
 
-use netune_quic::QuicConnector;
-use netune_quic::owned::{Endpoint, ServerConfigOwned};
 use netune_quic::profile::QuicProfile;
 use netune_quic::wire::transport_parameters::TransportParameters;
+use netune_quic::{Endpoint, QuicConnector, ServerConfig};
 use netune_webtransport::{
     ControlCapsule, WebTransportClient, WebTransportServer, WebTransportSettings,
 };
 
-use crate::common::tls::AcceptAnyCert;
-
 fn server_tls() -> Arc<rustls::ServerConfig> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    Arc::new(tls)
+    test_support::tls::identity(&["localhost"], &[b"h3"]).server
 }
 
 fn client_tls() -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    Arc::new(tls)
+    test_support::tls::dangerous_client_config(&[b"h3"], false)
 }
 
 fn transport() -> TransportParameters {
@@ -64,7 +36,7 @@ fn transport() -> TransportParameters {
 async fn webtransport_session_streams_datagrams_and_close() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: true,
@@ -164,7 +136,7 @@ async fn webtransport_session_streams_datagrams_and_close() {
 async fn a_reliable_partial_reset_delivers_the_prefix_before_the_reset() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -216,7 +188,7 @@ async fn a_reliable_partial_reset_delivers_the_prefix_before_the_reset() {
 async fn a_wt_flow_control_overrun_is_rejected_locally() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -271,7 +243,7 @@ async fn a_wt_flow_control_overrun_is_rejected_locally() {
 async fn a_peer_initiated_session_close_terminates_the_session() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -322,7 +294,7 @@ async fn a_peer_initiated_session_close_terminates_the_session() {
 async fn a_goaway_refuses_new_webtransport_sessions() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,

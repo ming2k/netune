@@ -2,7 +2,7 @@
 
 ## Target Subsystem & Reference Environment
 
-- `netune-diagnostics` with the `json` feature.
+- `netune-diagnostics` (`TraceBundle`, `RedactionPolicy`, and the `netune-diagnose` CLI).
 - A `TraceSnapshot` from `AttemptError::trace()` or an `IngressTrace`.
 - A writable directory chosen by the operator; the transport never writes files by default.
 

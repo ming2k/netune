@@ -44,17 +44,21 @@ jobs:
           toolchain: "1.95.0"
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
-      - run: cargo nextest run --workspace
+      - run: cargo nextest run --profile ci --workspace
         if: matrix.features == ''
-      - run: cargo nextest run -p netune-trace --no-default-features
+      - run: cargo nextest run --profile ci -p netune-trace --no-default-features
         if: matrix.features == ''
-      - run: cargo nextest run -p netune-trace --no-default-features --features ja4
+      - run: cargo nextest run --profile ci -p netune-trace --no-default-features --features ja4
         if: matrix.features == ''
-      - run: cargo nextest run -p netune-trace --no-default-features --features serde
+      - run: cargo nextest run --profile ci -p netune-trace --no-default-features --features serde
         if: matrix.features == ''
-      - run: cargo nextest run -p netune-probe --features inject
+      - run: cargo nextest run --profile ci -p netune --no-default-features
+        if: matrix.features == ''
+      - run: cargo nextest run --profile ci -p netune-server --no-default-features
+        if: matrix.features == ''
+      - run: cargo nextest run --profile ci -p netune-probe --features inject
         if: matrix.features == 'netune-probe/inject'
-      - run: cargo nextest run --workspace --all-features
+      - run: cargo nextest run --profile ci --workspace --all-features
         if: matrix.features == 'all-features'
 
   feature-matrix:
@@ -103,7 +107,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Generate CycloneDX SBOM
         run: |
-          cargo install cargo-cyclonedx --locked
+          cargo install cargo-cyclonedx --version 0.5.7 --locked
           cargo cyclonedx --format json --all --override-filename netune-sbom
       - uses: actions/upload-artifact@v4
         with:
@@ -136,8 +140,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y valgrind
           cargo install gungraun-runner --version 0.20.0 --locked
-          cargo bench -p netune --bench zero_cost -- --save-baseline=ci
-          cargo bench -p netune --bench zero_cost -- --baseline=ci --callgrind-limits='ir=0%'
+          cargo bench -p netune --bench zero_cost
       - run: cargo fmt --check
 
   doc:

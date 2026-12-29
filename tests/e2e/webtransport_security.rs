@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! Adversarial WebTransport request, session-ID and flow-control tests
 //! (ADR-0037 Gate 5).
 
@@ -9,46 +7,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netune_http3::{ExtendedConnectProtocol, H3Client, H3ResponseStream, H3SettingsProfile};
-use netune_quic::QuicConnector;
-use netune_quic::owned::{Endpoint, ServerConfigOwned};
 use netune_quic::profile::QuicProfile;
 use netune_quic::wire::transport_parameters::TransportParameters;
+use netune_quic::{Endpoint, QuicConnector, ServerConfig};
 use netune_webtransport::{
     ControlCapsule, OriginPolicy, WebTransportClient, WebTransportOrigin, WebTransportServer,
     WebTransportSettings,
 };
 
-use crate::common::tls::AcceptAnyCert;
-
 fn server_tls() -> Arc<rustls::ServerConfig> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    Arc::new(tls)
+    test_support::tls::identity(&["localhost"], &[b"h3"]).server
 }
 
 fn client_tls() -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    Arc::new(tls)
+    test_support::tls::dangerous_client_config(&[b"h3"], false)
 }
 
 fn transport() -> TransportParameters {
@@ -71,7 +43,7 @@ async fn origin_server(
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -211,7 +183,7 @@ async fn an_allowlisted_cross_origin_is_accepted() {
 async fn a_client_rejects_a_non_https_session_uri_before_connect() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -271,7 +243,7 @@ async fn a_client_enable_setting_does_not_gate_server_admission() {
 async fn a_replayed_flow_control_capsule_is_rejected() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -326,7 +298,7 @@ async fn a_replayed_flow_control_capsule_is_rejected() {
 async fn a_replayed_stream_limit_capsule_is_rejected() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -384,7 +356,7 @@ async fn a_replayed_stream_limit_capsule_is_rejected() {
 async fn a_peer_close_refuses_control_and_new_streams() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -442,7 +414,7 @@ async fn a_peer_close_refuses_control_and_new_streams() {
 async fn a_spoofed_bidi_session_id_closes_the_h3_connection() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -494,7 +466,7 @@ async fn a_spoofed_bidi_session_id_closes_the_h3_connection() {
 async fn a_spoofed_uni_session_id_closes_the_h3_connection() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -546,7 +518,7 @@ async fn a_spoofed_uni_session_id_closes_the_h3_connection() {
 async fn an_incoming_data_overrun_terminates_the_session() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -608,7 +580,7 @@ async fn an_incoming_data_overrun_terminates_the_session() {
 async fn a_reset_before_payload_surfaces_only_the_stream_header() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -660,7 +632,7 @@ async fn a_reset_before_payload_surfaces_only_the_stream_header() {
 async fn a_drain_refuses_new_streams() {
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,

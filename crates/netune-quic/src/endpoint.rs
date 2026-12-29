@@ -9,28 +9,30 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use bytes::Bytes;
-use rustls::{ClientConfig, ServerConfig};
+use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
 
+use crate::congestion::CongestionControllerFactory;
+use crate::core::{ClientOptions, Core, ReadResult, ServerCoreOptions, TIMER_INTERVAL};
 use crate::crypto::TlsSession;
 use crate::error::QuicError;
-use crate::owned::congestion::CongestionControllerFactory;
+use crate::session::SessionCache;
 use crate::socket::{QuicUdpSocket, recv_from as udp_recv_from, send_to as udp_send_to};
 use crate::wire::transport_parameters::TransportParameters;
 
-use super::core::{Core, ReadResult, TIMER_INTERVAL};
-
 type IncomingDatagram = (Vec<u8>, SocketAddr);
+const MAX_CONCURRENT_ROUTES: usize = 4096;
+const MAX_RETRY_REPLAY_ENTRIES: usize = 4096;
 
-/// A client configuration for the owned endpoint.
+/// A client configuration for the QUIC endpoint.
 #[derive(Clone)]
-pub struct ClientConfigOwned {
+pub struct ClientConfig {
     /// TLS 1.3 client configuration.
-    pub tls: Arc<ClientConfig>,
+    pub tls: Arc<RustlsClientConfig>,
     /// Local QUIC transport parameters advertised to the server.
     pub transport: TransportParameters,
     /// Preferred QUIC version first; later entries are Version Negotiation fallbacks.
@@ -44,14 +46,14 @@ pub struct ClientConfigOwned {
     /// Send a PING after this much receive inactivity.
     pub keep_alive: Option<std::time::Duration>,
     /// QUIC transport parameters remembered from prior authenticated sessions.
-    pub session_cache: Option<Arc<super::session::SessionCache>>,
+    pub session_cache: Option<Arc<SessionCache>>,
 }
 
-/// A server configuration for the owned endpoint.
+/// A server configuration for the QUIC endpoint.
 #[derive(Clone)]
-pub struct ServerConfigOwned {
+pub struct ServerConfig {
     /// TLS 1.3 server configuration.
-    pub tls: Arc<ServerConfig>,
+    pub tls: Arc<RustlsServerConfig>,
     /// Local QUIC transport parameters advertised to clients.
     pub transport: TransportParameters,
     /// Require a Retry token before allocating connection state.
@@ -88,7 +90,7 @@ impl std::fmt::Debug for ServerOptions {
     }
 }
 
-fn prepare_server_config(mut config: ServerConfigOwned) -> ServerConfigOwned {
+fn prepare_server_config(mut config: ServerConfig) -> ServerConfig {
     if config.enable_early_data {
         let mut tls = (*config.tls).clone();
         tls.max_early_data_size = u32::MAX;
@@ -145,14 +147,16 @@ struct EndpointInner {
     udp: Arc<dyn QuicUdpSocket>,
     local: SocketAddr,
     routes: StdMutex<HashMap<Vec<u8>, mpsc::Sender<IncomingDatagram>>>,
+    used_retry_tokens: StdMutex<HashMap<[u8; 16], u64>>,
     accept_tx: mpsc::Sender<AcceptEvent>,
     accept_rx: Mutex<mpsc::Receiver<AcceptEvent>>,
-    server: Option<ServerConfigOwned>,
+    server: Option<ServerConfig>,
     server_options: ServerOptions,
     reset_key: [u8; 32],
     retry_key: [u8; 32],
     cid_len: usize,
     closed: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     driver_stop: Arc<Notify>,
     close_tx: broadcast::Sender<()>,
@@ -166,14 +170,14 @@ impl Endpoint {
     }
 
     /// Bind a server endpoint.
-    pub async fn server(address: &str, config: ServerConfigOwned) -> Result<Self, QuicError> {
+    pub async fn server(address: &str, config: ServerConfig) -> Result<Self, QuicError> {
         Self::server_with_options(address, config, ServerOptions::default()).await
     }
 
     /// Bind a server endpoint with explicit connection policy.
     pub async fn server_with_options(
         address: &str,
-        config: ServerConfigOwned,
+        config: ServerConfig,
         options: ServerOptions,
     ) -> Result<Self, QuicError> {
         Self::bind(address, Some(prepare_server_config(config)), options).await
@@ -187,7 +191,7 @@ impl Endpoint {
     /// endpoint.
     pub async fn server_with_socket(
         udp: Arc<dyn QuicUdpSocket>,
-        config: ServerConfigOwned,
+        config: ServerConfig,
     ) -> Result<Self, QuicError> {
         Self::server_with_socket_and_options(udp, config, ServerOptions::default()).await
     }
@@ -196,7 +200,7 @@ impl Endpoint {
     /// connection policy.
     pub async fn server_with_socket_and_options(
         udp: Arc<dyn QuicUdpSocket>,
-        config: ServerConfigOwned,
+        config: ServerConfig,
         options: ServerOptions,
     ) -> Result<Self, QuicError> {
         Self::from_socket(udp, Some(prepare_server_config(config)), options).await
@@ -219,7 +223,7 @@ impl Endpoint {
 
     async fn bind(
         address: &str,
-        server: Option<ServerConfigOwned>,
+        server: Option<ServerConfig>,
         options: ServerOptions,
     ) -> Result<Self, QuicError> {
         let udp = UdpSocket::bind(address).await.map_err(QuicError::Socket)?;
@@ -228,7 +232,7 @@ impl Endpoint {
 
     async fn from_socket(
         udp: Arc<dyn QuicUdpSocket>,
-        server: Option<ServerConfigOwned>,
+        server: Option<ServerConfig>,
         server_options: ServerOptions,
     ) -> Result<Self, QuicError> {
         let local = udp.local_addr().map_err(QuicError::Socket)?;
@@ -240,6 +244,7 @@ impl Endpoint {
             udp,
             local,
             routes: StdMutex::new(HashMap::new()),
+            used_retry_tokens: StdMutex::new(HashMap::new()),
             accept_tx,
             accept_rx: Mutex::new(accept_rx),
             server,
@@ -248,6 +253,7 @@ impl Endpoint {
             retry_key,
             cid_len: 8,
             closed: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(AtomicUsize::new(0)),
             driver_stop: Arc::new(Notify::new()),
             close_tx,
@@ -270,7 +276,7 @@ impl Endpoint {
         &self,
         target: SocketAddr,
         server_name: &str,
-        config: ClientConfigOwned,
+        config: ClientConfig,
     ) -> Result<Connection, QuicError> {
         let connection = self.connect_early(target, server_name, config).await?;
         connection.wait_established().await?;
@@ -285,7 +291,7 @@ impl Endpoint {
         &self,
         target: SocketAddr,
         server_name: &str,
-        config: ClientConfigOwned,
+        config: ClientConfig,
     ) -> Result<Connection, QuicError> {
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(QuicError::Closed("endpoint closed".to_string()));
@@ -309,7 +315,7 @@ impl Endpoint {
             original_dcid,
             local_cid.clone(),
             local_tp,
-            super::core::ClientOptions {
+            ClientOptions {
                 version,
                 supported_versions: versions,
                 congestion: config.congestion,
@@ -375,7 +381,7 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.dropped.store(true, Ordering::SeqCst);
         self.inner.driver_stop.notify_one();
         if self.inner.connections.load(Ordering::SeqCst) == 0
             && let Some(driver) = self.driver.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -388,7 +394,9 @@ impl Drop for Endpoint {
 async fn endpoint_driver(inner: Arc<EndpointInner>) {
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        if inner.closed.load(Ordering::SeqCst) && inner.connections.load(Ordering::SeqCst) == 0 {
+        if (inner.closed.load(Ordering::SeqCst) || inner.dropped.load(Ordering::SeqCst))
+            && inner.connections.load(Ordering::SeqCst) == 0
+        {
             break;
         }
         let received = tokio::select! {
@@ -405,11 +413,17 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
         let datagram = buffer[..received.0].to_vec();
         let Some(dcid) = parse_dcid(&datagram, &inner.routes, inner.cid_len) else {
             if inner.server.is_some()
-                && datagram.len() >= 21
+                && datagram.len() >= 22
                 && datagram[0] & 0x80 == 0
                 && datagram.len() > 1 + inner.cid_len
             {
-                send_stateless_reset(&inner, received.1, &datagram[1..1 + inner.cid_len]).await;
+                send_stateless_reset(
+                    &inner,
+                    received.1,
+                    &datagram[1..1 + inner.cid_len],
+                    datagram.len(),
+                )
+                .await;
             }
             continue;
         };
@@ -420,7 +434,9 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
             .get(&dcid)
             .cloned();
         if let Some(route) = route {
-            let _ = route.send((datagram, received.1)).await;
+            // Non-blocking dispatch so one congested connection cannot stall UDP
+            // reception for every other connection sharing this endpoint.
+            let _ = route.try_send((datagram, received.1));
             continue;
         }
         if inner.server.is_some()
@@ -445,13 +461,26 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
             }
             continue;
         }
-        if let Some(server) = &inner.server
+        // RFC 9000 §14.1: discard Initial datagrams smaller than 1200 bytes.
+        if !inner.dropped.load(Ordering::SeqCst)
+            && !inner.closed.load(Ordering::SeqCst)
+            && let Some(server) = &inner.server
+            && datagram.len() >= 1200
             && let Some(initial) = parse_initial(&datagram)
         {
+            if inner.routes.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_CONCURRENT_ROUTES
+            {
+                continue;
+            }
             let (version, client_dcid, client_scid, token) = initial;
             let (original_dcid, local_cid) = if server.retry {
-                if let Some(validated) = validate_retry_token(&inner.retry_key, received.1, &token)
-                {
+                if let Some(validated) = validate_retry_token(
+                    &inner.retry_key,
+                    received.1,
+                    &client_dcid,
+                    &token,
+                    &inner.used_retry_tokens,
+                ) {
                     validated
                 } else {
                     let Ok(retry_scid) = random_cid(8) else {
@@ -500,10 +529,13 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
                 local_cid.clone(),
                 client_scid.clone(),
                 local_tp,
-                version,
-                server.congestion,
-                inner.server_options.congestion_factory.clone(),
-                inner.server_options.keep_alive,
+                ServerCoreOptions {
+                    version,
+                    congestion: server.congestion,
+                    congestion_factory: inner.server_options.congestion_factory.clone(),
+                    keep_alive: inner.server_options.keep_alive,
+                    address_validated: server.retry,
+                },
             ) {
                 Ok(core) => core,
                 Err(_) => continue,
@@ -519,7 +551,7 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
             {
                 Ok(value) => value,
                 Err(error) => {
-                    let _ = inner.accept_tx.send(AcceptEvent::Failure(error)).await;
+                    let _ = inner.accept_tx.try_send(AcceptEvent::Failure(error));
                     continue;
                 }
             };
@@ -550,7 +582,7 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
                         .map(|error| AcceptEvent::Failure(clone_error(error)))
                 };
                 if let Some(event) = event {
-                    let _ = accept.send(event).await;
+                    let _ = accept.try_send(event);
                 }
             });
         }
@@ -559,41 +591,44 @@ async fn endpoint_driver(inner: Arc<EndpointInner>) {
 
 struct ConnectionInner {
     core: StdMutex<Core>,
-    notify: Notify,
+    notify: Arc<Notify>,
     readable: Notify,
+    driver_stop: Arc<Notify>,
     established: watch::Sender<bool>,
     closed: watch::Sender<Option<Arc<QuicError>>>,
     close_rx: broadcast::Receiver<()>,
     endpoint: Arc<EndpointInner>,
     route_keys: Vec<Vec<u8>>,
     incoming: Option<mpsc::Sender<IncomingDatagram>>,
-    udp: Arc<dyn QuicUdpSocket>,
     peer: StdMutex<SocketAddr>,
     candidate: StdMutex<Option<SocketAddr>>,
     local: SocketAddr,
-    driver: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-fn remove_routes(inner: &ConnectionInner) {
-    let mut routes = inner
-        .endpoint
-        .routes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for key in &inner.route_keys {
+fn remove_route_keys(endpoint: &EndpointInner, route_keys: &[Vec<u8>]) {
+    let mut routes = endpoint.routes.lock().unwrap_or_else(|e| e.into_inner());
+    for key in route_keys {
         routes.remove(key);
     }
 }
 
+fn remove_routes(inner: &ConnectionInner) {
+    remove_route_keys(&inner.endpoint, &inner.route_keys);
+}
+
 impl Drop for ConnectionInner {
     fn drop(&mut self) {
+        self.driver_stop.notify_one();
         remove_routes(self);
         let remaining = self
             .endpoint
             .connections
             .fetch_sub(1, Ordering::SeqCst)
             .saturating_sub(1);
-        if self.endpoint.closed.load(Ordering::SeqCst) && remaining == 0 {
+        if (self.endpoint.closed.load(Ordering::SeqCst)
+            || self.endpoint.dropped.load(Ordering::SeqCst))
+            && remaining == 0
+        {
             self.endpoint.driver_stop.notify_one();
         }
     }
@@ -661,18 +696,41 @@ impl Connection {
             .max_datagram_size()
     }
 
-    /// Queue one RFC 9221 unreliable datagram for transmission.
+    /// Queue one RFC 9221 unreliable datagram for transmission and flush it to
+    /// the socket so dropping the handle immediately after returning does not
+    /// lose the packet.
     pub async fn send_datagram(&self, data: Bytes) -> Result<(), QuicError> {
         {
             let mut core = self.inner.core.lock().unwrap_or_else(|e| e.into_inner());
             core.send_datagram(data)?;
         }
+        flush_outgoing(&self.inner).await;
         self.inner.notify.notify_one();
         Ok(())
     }
 
+    fn closed_error(&self) -> Option<QuicError> {
+        if self.inner.endpoint.closed.load(Ordering::SeqCst) {
+            return Some(QuicError::Closed("endpoint closed".to_string()));
+        }
+        if let Some(error) = self.inner.closed.borrow().as_ref() {
+            return Some(clone_error(error));
+        }
+        if self
+            .inner
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_closed()
+        {
+            return Some(QuicError::Closed("connection closed".to_string()));
+        }
+        None
+    }
+
     /// Wait for and return the next received RFC 9221 unreliable datagram.
     pub async fn recv_datagram(&self) -> Result<Bytes, QuicError> {
+        let mut close_rx = self.inner.close_rx.resubscribe();
         loop {
             let notified = self.inner.readable.notified();
             tokio::pin!(notified);
@@ -684,7 +742,15 @@ impl Connection {
             if let Some(datagram) = datagram {
                 return Ok(datagram);
             }
-            notified.await;
+            if let Some(error) = self.closed_error() {
+                return Err(error);
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = close_rx.recv() => {
+                    return Err(QuicError::Closed("endpoint closed".to_string()));
+                }
+            }
         }
     }
 
@@ -831,6 +897,7 @@ impl Connection {
 
     /// Accept the next peer-initiated bidirectional stream.
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), QuicError> {
+        let mut close_rx = self.inner.close_rx.resubscribe();
         loop {
             let notified = self.inner.readable.notified();
             tokio::pin!(notified);
@@ -851,12 +918,21 @@ impl Connection {
                     },
                 ));
             }
-            notified.await;
+            if let Some(error) = self.closed_error() {
+                return Err(error);
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = close_rx.recv() => {
+                    return Err(QuicError::Closed("endpoint closed".to_string()));
+                }
+            }
         }
     }
 
     /// Accept the next peer-initiated unidirectional receive stream.
     pub async fn accept_uni(&self) -> Result<RecvStream, QuicError> {
+        let mut close_rx = self.inner.close_rx.resubscribe();
         loop {
             let notified = self.inner.readable.notified();
             tokio::pin!(notified);
@@ -871,7 +947,15 @@ impl Connection {
                     id,
                 });
             }
-            notified.await;
+            if let Some(error) = self.closed_error() {
+                return Err(error);
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = close_rx.recv() => {
+                    return Err(QuicError::Closed("endpoint closed".to_string()));
+                }
+            }
         }
     }
 }
@@ -899,12 +983,15 @@ impl SendStream {
         Ok(())
     }
 
-    /// Signal the end of the send stream (`FIN`) after queued data is sent.
+    /// Signal the end of the send stream (`FIN`) and flush queued packets to
+    /// the socket so dropping the stream or connection immediately after
+    /// returning still transmits the final flight.
     pub async fn finish(&mut self) -> Result<(), QuicError> {
         {
             let mut core = self.inner.core.lock().unwrap_or_else(|e| e.into_inner());
             core.finish(self.id)?;
         }
+        flush_outgoing(&self.inner).await;
         self.inner.notify.notify_one();
         Ok(())
     }
@@ -945,6 +1032,7 @@ impl RecvStream {
 
     /// Read up to `max` bytes from the stream, returning `Ok(None)` on clean `FIN`.
     pub async fn read(&mut self, max: usize) -> Result<Option<Bytes>, QuicError> {
+        let mut close_rx = self.inner.close_rx.resubscribe();
         loop {
             let notified = self.inner.readable.notified();
             tokio::pin!(notified);
@@ -961,7 +1049,29 @@ impl RecvStream {
                         "stream reset by peer with application code {code}"
                     )));
                 }
-                ReadResult::Pending => notified.await,
+                ReadResult::Pending => {
+                    if self.inner.endpoint.closed.load(Ordering::SeqCst) {
+                        return Err(QuicError::Closed("endpoint closed".to_string()));
+                    }
+                    if let Some(error) = self.inner.closed.borrow().as_ref() {
+                        return Err(clone_error(error));
+                    }
+                    if self
+                        .inner
+                        .core
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_closed()
+                    {
+                        return Err(QuicError::Closed("connection closed".to_string()));
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = close_rx.recv() => {
+                            return Err(QuicError::Closed("endpoint closed".to_string()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -976,6 +1086,18 @@ impl RecvStream {
     }
 }
 
+async fn flush_outgoing(inner: &ConnectionInner) {
+    let outgoing = {
+        let mut core = inner.core.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = core.poll_transmit();
+        core.take_outgoing()
+    };
+    if !outgoing.is_empty() {
+        let target = *inner.peer.lock().unwrap_or_else(|e| e.into_inner());
+        send_outgoing(&inner.endpoint.udp, target, outgoing).await;
+    }
+}
+
 fn clone_error(error: &QuicError) -> QuicError {
     match error {
         QuicError::Dns { host, detail } => QuicError::Dns {
@@ -986,6 +1108,7 @@ fn clone_error(error: &QuicError) -> QuicError {
             QuicError::Socket(std::io::Error::new(error.kind(), error.to_string()))
         }
         QuicError::Connect(message) => QuicError::Connect(message.clone()),
+        QuicError::Confinement(refused) => QuicError::Confinement(*refused),
         QuicError::Timeout => QuicError::Timeout,
         QuicError::Stream(message) => QuicError::Stream(message.clone()),
         QuicError::DatagramTooLarge { max, size } => QuicError::DatagramTooLarge {
@@ -1010,22 +1133,23 @@ async fn spawn_connection(
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<IncomingDatagram>(64);
     let (established_tx, _) = watch::channel(false);
     let (closed_tx, _) = watch::channel(None);
+    let notify = Arc::new(Notify::new());
+    let driver_stop = Arc::new(Notify::new());
     endpoint.connections.fetch_add(1, Ordering::SeqCst);
     let inner = Arc::new(ConnectionInner {
         core: StdMutex::new(core),
-        notify: Notify::new(),
+        notify: notify.clone(),
         readable: Notify::new(),
+        driver_stop: driver_stop.clone(),
         established: established_tx,
         closed: closed_tx,
         close_rx: endpoint.close_tx.subscribe(),
         endpoint: endpoint.clone(),
-        route_keys,
+        route_keys: route_keys.clone(),
         incoming: Some(incoming_tx.clone()),
-        udp: endpoint.udp.clone(),
         peer: StdMutex::new(peer),
         candidate: StdMutex::new(None),
         local: endpoint.local,
-        driver: StdMutex::new(None),
     });
     let connection = Connection {
         inner: inner.clone(),
@@ -1033,113 +1157,149 @@ async fn spawn_connection(
     let outgoing = {
         let mut core = inner.core.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(first) = first {
-            core.receive(&first)?;
+            let authenticated = core.receive(&first)?;
+            if !authenticated {
+                return Err(QuicError::Protocol(
+                    "initial packet could not be decrypted".to_string(),
+                ));
+            }
         }
         core.poll_transmit()?;
         core.take_outgoing()
     };
-    let driver_inner = inner.clone();
-    let driver = tokio::spawn(async move {
+    let weak_inner: Weak<ConnectionInner> = Arc::downgrade(&inner);
+    let udp = endpoint.udp.clone();
+    let mut close_rx = endpoint.close_tx.subscribe();
+    tokio::spawn(async move {
         let mut timer = tokio::time::interval(TIMER_INTERVAL);
-        let mut close_rx = driver_inner.close_rx.resubscribe();
+        enum Event {
+            Incoming(Option<IncomingDatagram>),
+            Notified,
+            Closed,
+            Tick,
+            Dropped,
+        }
         loop {
-            let mut outgoing: Vec<Vec<u8>> = Vec::new();
-            let mut close_error: Option<QuicError> = None;
-            if let Some(error) = close_error {
-                remove_routes(&driver_inner);
-                let _ = driver_inner.closed.send(Some(Arc::new(error)));
+            // Hold NO strong `Arc<ConnectionInner>` across `.await` points so
+            // dropping the last public `Connection`/`SendStream`/`RecvStream`
+            // triggers `ConnectionInner::drop` and stops this task cleanly.
+            let event = tokio::select! {
+                msg = incoming_rx.recv() => Event::Incoming(msg),
+                _ = notify.notified() => Event::Notified,
+                _ = driver_stop.notified() => Event::Dropped,
+                _ = close_rx.recv() => Event::Closed,
+                _ = timer.tick() => Event::Tick,
+            };
+            if matches!(event, Event::Dropped) {
+                remove_route_keys(&endpoint, &route_keys);
                 break;
             }
-            tokio::select! {
-                Some((datagram, source)) = incoming_rx.recv() => {
+            let Some(driver_inner) = weak_inner.upgrade() else {
+                remove_route_keys(&endpoint, &route_keys);
+                break;
+            };
+            let mut outgoing: Vec<Vec<u8>> = Vec::new();
+            let mut challenge_packet: Option<(Vec<u8>, SocketAddr)> = None;
+            let mut close_error: Option<QuicError> = None;
+            match event {
+                Event::Dropped => unreachable!(),
+                Event::Incoming(Some((datagram, source))) => {
                     let current = *driver_inner.peer.lock().unwrap_or_else(|e| e.into_inner());
                     let mut core = driver_inner.core.lock().unwrap_or_else(|e| e.into_inner());
-                    if source != current {
-                        if core.migration_disabled() {
-                            continue;
+                    match core.receive(&datagram) {
+                        Err(error) => {
+                            close_error = Some(error);
                         }
-                        let known_candidate = *driver_inner
-                            .candidate
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if known_candidate != Some(source) {
-                            let Ok(challenge) = random_bytes::<8>() else {
-                                continue;
-                            };
-                            core.begin_path_validation(challenge);
-                            *driver_inner
-                                .candidate
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(source);
+                        Ok(false) => {
+                            // Undecryptable or replayed packet: silently ignore without
+                            // touching peer/candidate addresses or tearing down the connection.
                         }
-                    }
-                    if let Err(error) = core.receive(&datagram) {
-                        close_error = Some(error);
-                    } else {
-                        if core.path_validated() {
-                            let candidate = *driver_inner
-                                .candidate
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if let Some(candidate) = candidate {
-                                *driver_inner
-                                    .peer
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = candidate;
-                                *driver_inner
+                        Ok(true) => {
+                            // RFC 9000 §9: only initiate path validation AFTER a packet
+                            // from `source` has been authenticated. Never send normal
+                            // application traffic to an unvalidated candidate.
+                            if source != current && !core.migration_disabled() {
+                                if core.path_validated() {
+                                    let candidate = *driver_inner
+                                        .candidate
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if candidate == Some(source) {
+                                        *driver_inner
+                                            .peer
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = source;
+                                        *driver_inner
+                                            .candidate
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = None;
+                                    }
+                                } else {
+                                    let known_candidate = *driver_inner
+                                        .candidate
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if known_candidate != Some(source)
+                                        && let Ok(challenge) = random_bytes::<8>()
+                                        && let Ok(Some(pkt)) =
+                                            core.build_path_challenge_packet(challenge)
+                                    {
+                                        *driver_inner
+                                            .candidate
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(source);
+                                        challenge_packet = Some((pkt, source));
+                                    }
+                                }
+                            } else if core.path_validated() {
+                                let candidate = *driver_inner
                                     .candidate
                                     .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(candidate) = candidate {
+                                    *driver_inner.peer.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        candidate;
+                                    *driver_inner
+                                        .candidate
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = None;
+                                }
                             }
+                            let _ = core.poll_transmit();
+                            outgoing = core.take_outgoing();
+                            if core.is_closed() {
+                                close_error =
+                                    Some(QuicError::Closed("connection closed".to_string()));
+                            }
+                            driver_inner.readable.notify_waiters();
                         }
-                        let _ = core.poll_transmit();
-                        outgoing = core.take_outgoing();
-                        if core.is_closed() {
-                            close_error = Some(QuicError::Closed(
-                                "connection closed".to_string(),
-                            ));
-                        }
-                        driver_inner.readable.notify_waiters();
-                        driver_inner.readable.notify_one();
                     }
                 }
-                _ = driver_inner.notify.notified() => {
+                Event::Incoming(None) => {
+                    close_error = Some(QuicError::Closed("endpoint closed".to_string()));
+                }
+                Event::Notified => {
                     let mut core = driver_inner.core.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = core.poll_transmit();
                     outgoing = core.take_outgoing();
                     if core.is_closed() {
-                        close_error = Some(QuicError::Closed(
-                            "connection closed".to_string(),
-                        ));
+                        close_error = Some(QuicError::Closed("connection closed".to_string()));
                     }
                 }
-                _ = close_rx.recv() => {
+                Event::Closed => {
                     close_error = Some(QuicError::Closed("endpoint closed".to_string()));
                 }
-                _ = timer.tick() => {
+                Event::Tick => {
                     let mut core = driver_inner.core.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = core.handle_timeout();
                     let _ = core.poll_transmit();
                     outgoing = core.take_outgoing();
                     if core.is_closed() {
-                        close_error = Some(QuicError::Closed(
-                            "connection closed".to_string(),
-                        ));
+                        close_error = Some(QuicError::Closed("connection closed".to_string()));
                     }
                 }
             }
-            let target = *driver_inner
-                .candidate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .unwrap_or(&*driver_inner.peer.lock().unwrap_or_else(|e| e.into_inner()));
-            for datagram in outgoing {
-                if let Err(error) = udp_send_to(&*driver_inner.udp, &datagram, target).await {
-                    close_error = Some(QuicError::Socket(error));
-                    break;
-                }
-            }
+            let target = *driver_inner.peer.lock().unwrap_or_else(|e| e.into_inner());
             let established = driver_inner
                 .core
                 .lock()
@@ -1157,14 +1317,26 @@ async fn spawn_connection(
             {
                 close_error = Some(QuicError::Closed("connection closed".to_string()));
             }
+            drop(driver_inner);
+            if let Some((pkt, candidate_addr)) = challenge_packet {
+                let _ = udp_send_to(&*udp, &pkt, candidate_addr).await;
+            }
+            for datagram in outgoing {
+                if let Err(error) = udp_send_to(&*udp, &datagram, target).await {
+                    close_error = Some(QuicError::Socket(error));
+                    break;
+                }
+            }
             if let Some(error) = close_error {
-                remove_routes(&driver_inner);
-                let _ = driver_inner.closed.send(Some(Arc::new(error)));
+                remove_route_keys(&endpoint, &route_keys);
+                if let Some(driver_inner) = weak_inner.upgrade() {
+                    let _ = driver_inner.closed.send(Some(Arc::new(error)));
+                    driver_inner.readable.notify_waiters();
+                }
                 break;
             }
         }
     });
-    *inner.driver.lock().unwrap_or_else(|e| e.into_inner()) = Some(driver);
     Ok((connection, outgoing))
 }
 
@@ -1290,7 +1462,9 @@ fn issue_retry_token(
 fn validate_retry_token(
     key: &[u8; 32],
     peer: SocketAddr,
+    client_dcid: &[u8],
     token: &[u8],
+    used_tokens: &StdMutex<HashMap<[u8; 16], u64>>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     use aws_lc_rs::hmac;
     if token.len() < 1 + 16 + 2 + 8 + 1 + 1 + 16 || token[0] != 1 {
@@ -1332,6 +1506,23 @@ fn validate_retry_token(
         return None;
     }
     let retry_scid = cursor[1..1 + scid_len].to_vec();
+    // RFC 9000 §8.1.3: client's retried Initial DCID must equal the Retry SCID.
+    if client_dcid != retry_scid.as_slice() {
+        return None;
+    }
+    // Single-use replay defense within the 60s token lifetime.
+    let tag_key: [u8; 16] = tag.try_into().ok()?;
+    {
+        let mut seen = used_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|_, ts| now.saturating_sub(*ts) <= 65);
+        if seen.contains_key(&tag_key) {
+            return None;
+        }
+        if seen.len() >= MAX_RETRY_REPLAY_ENTRIES {
+            return None;
+        }
+        seen.insert(tag_key, now);
+    }
     Some((odcid, retry_scid))
 }
 
@@ -1339,8 +1530,14 @@ async fn send_stateless_reset(
     inner: &EndpointInner,
     peer: SocketAddr,
     destination_connection_id: &[u8],
+    trigger_len: usize,
 ) {
-    let len = 64usize;
+    // RFC 9000 §10.3.3: a Stateless Reset MUST be strictly shorter than the
+    // triggering packet to prevent amplification and reset loops.
+    if trigger_len < 22 {
+        return;
+    }
+    let len = (trigger_len - 1).min(64);
     let mut reset = vec![0u8; len];
     if random_bytes_into(&mut reset).is_err() {
         return;
@@ -1451,7 +1648,7 @@ mod tests {
             .connect_early(
                 sink.local_addr().expect("sink address"),
                 "localhost",
-                ClientConfigOwned {
+                ClientConfig {
                     tls: client_config(),
                     transport: TransportParameters {
                         max_idle_timeout: Some(1_000),

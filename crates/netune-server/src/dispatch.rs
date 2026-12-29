@@ -21,17 +21,25 @@ pub(crate) struct Prepared<'a> {
     stream: u32,
 }
 
+/// Result of running a prepared request through the application handler.
+pub(crate) struct DispatchOutcome {
+    pub response: Response,
+    pub budget: BodyBudget,
+    /// `true` when the handler panicked, timed out, or the request body failed,
+    /// so an HTTP/1 connection must close rather than attempt body discard/reuse.
+    pub close_connection: bool,
+}
+
 fn validate(head: &IncomingRequest, config: &ServerConfig) -> Result<(), &'static str> {
-    if !config.require_host || head.version == Version::HTTP_10 {
-        return Ok(());
-    }
     let mut hosts = head.headers.get_all(header::HOST).iter();
     let Some(host) = hosts.next() else {
-        return if head.form == TargetForm::Absolute {
-            Ok(())
-        } else {
-            Err("missing Host")
-        };
+        if !config.require_host
+            || head.version == Version::HTTP_10
+            || head.form == TargetForm::Absolute
+        {
+            return Ok(());
+        }
+        return Err("missing Host");
     };
     if hosts.next().is_some() {
         return Err("multiple Host fields");
@@ -110,7 +118,7 @@ impl<'a> Prepared<'a> {
         self,
         handler: &dyn Handler,
         source: &mut dyn BodySource,
-    ) -> (Response, BodyBudget) {
+    ) -> DispatchOutcome {
         let Self {
             request,
             mut budget,
@@ -134,23 +142,24 @@ impl<'a> Prepared<'a> {
         // can panic before returning a future.
         let call = async { handler.handle(request, body).await };
         let outcome = tokio::time::timeout(timeout, call.catch_panic()).await;
-        let response = match outcome {
-            Ok(Ok(response)) => response,
+        let (response, handler_failed) = match outcome {
+            Ok(Ok(response)) => (response, false),
             Ok(Err(payload)) => {
                 report(
                     DiagnosticCode::SERVER_HANDLER_PANIC,
                     crate::panic::describe(payload.as_ref()),
                 );
-                Response::internal_error()
+                (Response::internal_error(), true)
             }
             Err(_) => {
                 report(
                     DiagnosticCode::SERVER_HANDLER_TIMEOUT,
                     "handler exceeded handler_timeout".into(),
                 );
-                Response::internal_error()
+                (Response::internal_error(), true)
             }
         };
+        let body_failed = budget.failure().is_some();
         let response = match budget.failure() {
             Some(status) => Response::with_status(status, bytes::Bytes::new()),
             None => response,
@@ -162,7 +171,11 @@ impl<'a> Prepared<'a> {
             response.head.status.as_u16().into(),
             0,
         );
-        (response, budget)
+        DispatchOutcome {
+            response,
+            budget,
+            close_connection: handler_failed || body_failed,
+        }
     }
 }
 
@@ -196,6 +209,28 @@ mod tests {
             assert!(validate(&head, &config).is_err());
         }
         assert!(validate(&request(Version::HTTP_10), &config).is_ok());
+
+        let mut dup_10 = request(Version::HTTP_10);
+        dup_10
+            .headers
+            .append(header::HOST, http::HeaderValue::from_static("a.test"));
+        dup_10
+            .headers
+            .append(header::HOST, http::HeaderValue::from_static("b.test"));
+        assert!(
+            validate(&dup_10, &config).is_err(),
+            "duplicate Host on HTTP/1.0 is still a smuggling risk"
+        );
+
+        let mut bad_10 = request(Version::HTTP_10);
+        bad_10.headers.insert(
+            header::HOST,
+            http::HeaderValue::from_static("evil.test/path"),
+        );
+        assert!(
+            validate(&bad_10, &config).is_err(),
+            "malformed Host on HTTP/1.0 is rejected even though absence is allowed"
+        );
     }
 
     #[test]

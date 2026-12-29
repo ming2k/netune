@@ -15,9 +15,9 @@ not to learn a task.
 | [Diagnostic Codes](diagnostics.md) | Stable failure codes, their phases and retry verdicts, and the trace-bundle review workflow. |
 | [Stability and Production Boundaries](stability.md) | Support tiers, production defaults, and the gates an owned-TLS, HTTP/3 or WebTransport production claim must pass. |
 | [WebTransport Browser Interoperability](webtransport-interop.md) | Pinned browser matrix, executable harness contract, and the evidence required before WebTransport leaves Experimental. |
+| [Migrating to 0.3.0](migration-0.3.0.md) | Pre-production convergence: flattened QUIC API, `H2RequestHead`, fallible WS encoder, pool/ALPN/TLS/ingress hardening. |
 | [Migrating to 0.2.0](migration-0.2.0.md) | Per-request identity, HTTP/2 API changes and shared listener limits. |
 | [Migrating to 0.1.0 (GA)](migration-0.1.0.md) | Breaking changes from `0.0.x` to `0.1.0`, `#[non_exhaustive]` builders, `Client::builder()`, and post-GA SemVer guarantees. |
-| [Migrating to 0.0.26](migration-0.0.26.md) | The breaking trace, sink, error-boundary and configuration changes. |
 
 For the reasoning behind the structure, see
 [Explanation](../explanation/index.md). For binding decisions, see the

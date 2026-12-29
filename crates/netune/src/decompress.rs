@@ -17,12 +17,11 @@ use crate::error::NetError;
 const SCRATCH: usize = 64 * 1024;
 
 /// Decodes a body according to its `Content-Encoding`.
-pub enum Decoder {
-    /// Uncompressed pass-through (`identity` or absent `Content-Encoding`).
+pub struct Decoder(DecoderInner);
+
+enum DecoderInner {
     Identity,
-    /// `gzip` / `deflate` stream decoder.
     Gzip(Box<Gzip>),
-    /// `br` (Brotli) stream decoder.
     Brotli(Box<Brotli>),
 }
 
@@ -30,22 +29,38 @@ impl std::fmt::Debug for Decoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The decoder state is opaque; the variant is what a trace or an error
         // message needs.
-        f.write_str(match self {
-            Self::Identity => "Decoder::Identity",
-            Self::Gzip(_) => "Decoder::Gzip",
-            Self::Brotli(_) => "Decoder::Brotli",
+        f.write_str(match &self.0 {
+            DecoderInner::Identity => "Decoder(Identity)",
+            DecoderInner::Gzip(_) => "Decoder(Gzip)",
+            DecoderInner::Brotli(_) => "Decoder(Brotli)",
         })
     }
 }
 
 impl Decoder {
-    /// Build the decoder for an encoding header value.
+    /// Construct an uncompressed pass-through decoder (`identity`).
+    pub const fn identity() -> Self {
+        Self(DecoderInner::Identity)
+    }
+
+    /// Whether this decoder passes bytes through without decompression.
+    pub const fn is_identity(&self) -> bool {
+        matches!(self.0, DecoderInner::Identity)
+    }
+
+    /// Build the decoder for an encoding header value (case-insensitive per RFC 9110 §8.4).
     pub fn from_encoding(encoding: Option<&str>) -> Result<Self, NetError> {
-        match encoding.map(str::trim).filter(|value| !value.is_empty()) {
-            None | Some("identity") => Ok(Self::Identity),
-            Some("gzip") | Some("x-gzip") => Ok(Self::Gzip(Box::new(Gzip::new()))),
-            Some("br") => Ok(Self::Brotli(Box::new(Brotli::new()))),
-            Some(other) => Err(NetError::UnsupportedEncoding(other.to_ascii_lowercase())),
+        let Some(value) = encoding.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::identity());
+        };
+        if value.eq_ignore_ascii_case("identity") {
+            Ok(Self::identity())
+        } else if value.eq_ignore_ascii_case("gzip") || value.eq_ignore_ascii_case("x-gzip") {
+            Ok(Self(DecoderInner::Gzip(Box::new(Gzip::new()))))
+        } else if value.eq_ignore_ascii_case("br") {
+            Ok(Self(DecoderInner::Brotli(Box::new(Brotli::new()))))
+        } else {
+            Err(NetError::UnsupportedEncoding(value.to_ascii_lowercase()))
         }
     }
 
@@ -55,25 +70,25 @@ impl Decoder {
     /// The decoder checks it before every append, so a single compressed
     /// chunk cannot expand past the caller's bound.
     pub fn push(&mut self, input: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), NetError> {
-        match self {
-            Self::Identity => {
+        match &mut self.0 {
+            DecoderInner::Identity => {
                 if input.len() > limit {
                     return Err(limit_exceeded());
                 }
                 out.extend_from_slice(input);
             }
-            Self::Gzip(decoder) => decoder.push(input, out, limit)?,
-            Self::Brotli(decoder) => decoder.push(input, out, limit)?,
+            DecoderInner::Gzip(decoder) => decoder.push(input, out, limit)?,
+            DecoderInner::Brotli(decoder) => decoder.push(input, out, limit)?,
         }
         Ok(())
     }
 
     /// Finish the stream. A truncated stream is an error, not a short body.
     pub fn finish(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<(), NetError> {
-        match self {
-            Self::Identity => Ok(()),
-            Self::Gzip(decoder) => decoder.finish(out, limit),
-            Self::Brotli(decoder) => decoder.finish(out, limit),
+        match &mut self.0 {
+            DecoderInner::Identity => Ok(()),
+            DecoderInner::Gzip(decoder) => decoder.finish(out, limit),
+            DecoderInner::Brotli(decoder) => decoder.finish(out, limit),
         }
     }
 }
@@ -82,19 +97,23 @@ fn limit_exceeded() -> NetError {
     NetError::Decode("decoded body exceeded the configured limit".into())
 }
 
-/// Streaming gzip (RFC 1952) decoder. Constructed only by [`Decoder`].
+/// Streaming gzip (RFC 1952) decoder supporting concatenated multi-member streams.
 #[derive(Debug)]
-pub struct Gzip {
+struct Gzip {
     inner: flate2::Decompress,
     scratch: Vec<u8>,
+    member_ended: bool,
+    saw_input: bool,
 }
 
 impl Gzip {
     fn new() -> Self {
-        // Window bits 31 selects the gzip container.
+        // Window bits 15 + gzip header wrapper.
         Self {
             inner: flate2::Decompress::new_gzip(15),
             scratch: vec![0; SCRATCH],
+            member_ended: false,
+            saw_input: false,
         }
     }
 
@@ -105,6 +124,14 @@ impl Gzip {
         mut limit: usize,
     ) -> Result<(), NetError> {
         while !input.is_empty() {
+            if self.member_ended {
+                // RFC 1952 §2.2: a gzip stream may consist of multiple
+                // concatenated members; reset the decompressor for the next one.
+                self.inner.reset(false);
+                self.inner = flate2::Decompress::new_gzip(15);
+                self.member_ended = false;
+            }
+            self.saw_input = true;
             let before_in = self.inner.total_in();
             let before_out = self.inner.total_out();
             let status = self
@@ -119,11 +146,12 @@ impl Gzip {
             out.extend_from_slice(&self.scratch[..produced]);
             limit -= produced;
             input = &input[consumed..];
+            if status == flate2::Status::StreamEnd {
+                self.member_ended = true;
+                continue;
+            }
             if consumed == 0 && produced == 0 {
                 // No forward progress: the input needs more bytes than we have.
-                break;
-            }
-            if status == flate2::Status::StreamEnd {
                 break;
             }
         }
@@ -131,6 +159,12 @@ impl Gzip {
     }
 
     fn finish(&mut self, out: &mut Vec<u8>, mut limit: usize) -> Result<(), NetError> {
+        if self.member_ended {
+            return Ok(());
+        }
+        if !self.saw_input {
+            return Err(NetError::Decode("gzip: empty stream".into()));
+        }
         loop {
             let before_in = self.inner.total_in();
             let before_out = self.inner.total_out();
@@ -146,6 +180,7 @@ impl Gzip {
             out.extend_from_slice(&self.scratch[..produced]);
             limit -= produced;
             if status == flate2::Status::StreamEnd {
+                self.member_ended = true;
                 return Ok(());
             }
             if consumed == 0 && produced == 0 {
@@ -155,8 +190,8 @@ impl Gzip {
     }
 }
 
-/// Streaming brotli decoder. Constructed only by [`Decoder`].
-pub struct Brotli {
+/// Streaming brotli decoder.
+struct Brotli {
     state: BrotliState<HeapAlloc<u8>, HeapAlloc<u32>, HeapAlloc<HuffmanCode>>,
     scratch: Vec<u8>,
     finished: bool,
@@ -326,5 +361,20 @@ mod tests {
         let error = Decoder::from_encoding(Some("zstd")).expect_err("unsupported");
         assert_eq!(error.class(), "encoding");
         assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn encoding_names_are_matched_case_insensitively_and_multi_member_gzip_decodes() {
+        let mut combined = gzip(b"first member ");
+        combined.extend_from_slice(&gzip(b"second member"));
+        for chunk in [1, 5, 19, combined.len()] {
+            assert_eq!(
+                decode(Some("GZIP"), &combined, chunk),
+                b"first member second member",
+                "chunk {chunk}"
+            );
+        }
+        assert_eq!(decode(Some("Br"), &brotli(b"hello"), 2), b"hello");
+        assert_eq!(decode(Some("IDENTITY"), b"plain", 2), b"plain");
     }
 }

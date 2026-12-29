@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Transport byte-path wrappers: a syscall-boundary trace tap and an in-process fault injector, with no policy and no socket"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
 readme.workspace = true
 keywords = ["io", "tracing", "observability", "chaos", "async"]
@@ -14,7 +14,7 @@ categories = ["network-programming", "development-tools::debugging"]
 all-features = true
 
 [dependencies]
-netune-trace = { path = "../netune-trace", version = "0.2.1" }
+netune-trace = { path = "../netune-trace", version = "0.3.0" }
 tokio = { workspace = true, features = ["io-util", "rt", "time"] }
 
 [dev-dependencies]

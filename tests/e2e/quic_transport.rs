@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! End-to-end integration and invariant tests for `netune-quic`.
 //!
 //! Verifies:
@@ -10,32 +8,14 @@
 //! - `[INV-QUIC-03]`: monotonic trace event recording in `netune-trace`.
 //! - `[INV-EGRESS-01]` / `[INV-QUIC-02]`: confinement precedes the socket.
 
-use std::sync::Arc;
-
-use crate::common::tls::AcceptAnyCert;
-use netune_quic::owned::{Endpoint, ServerConfigOwned};
 use netune_quic::profile::QuicProfile;
 use netune_quic::socket::QuicSocketConfig;
 use netune_quic::wire::transport_parameters::TransportParameters;
-use netune_quic::{QuicConnector, QuicError};
+use netune_quic::{Endpoint, QuicConnector, QuicError, ServerConfig};
 use netune_trace::{DiagnosticCode, EventKind, TraceCollector};
 
 async fn make_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("rcgen cert");
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let identity = test_support::tls::identity(&["localhost"], &[b"h3"]);
     let transport = TransportParameters {
         max_datagram_frame_size: Some(65_535),
         initial_max_data: Some(16 * 1024 * 1024),
@@ -49,8 +29,8 @@ async fn make_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
     };
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
-            tls: Arc::new(tls),
+        ServerConfig {
+            tls: identity.server,
             transport,
             retry: true,
             congestion: netune_quic::CongestionAlgorithm::NewReno,
@@ -64,13 +44,7 @@ async fn make_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
 }
 
 fn client_crypto() -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth()
+    (*test_support::tls::dangerous_client_config(&[], false)).clone()
 }
 
 #[tokio::test]
@@ -165,13 +139,13 @@ async fn strict_public_confinement_refuses_a_loopback_target() {
         .connect(addr, "localhost", Some(recorder.clone()))
         .await
         .expect_err("loopback must be refused");
-    assert!(matches!(error, QuicError::Connect(_)));
+    assert!(matches!(error, QuicError::Confinement(_)));
     assert_eq!(
         recorder
             .diagnostics()
             .last_error()
             .map(|record| record.code),
-        Some(DiagnosticCode::EGRESS_QUIC_FAILED)
+        Some(DiagnosticCode::EGRESS_SECURITY)
     );
 }
 

@@ -84,30 +84,20 @@ impl RedactionPolicy {
 /// A sink that writes one JSON object per line.
 pub struct JsonLinesSink {
     writer: Mutex<Box<dyn Write + Send>>,
-    policy: RedactionPolicy,
 }
 
 impl fmt::Debug for JsonLinesSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JsonLinesSink")
-            .field("policy", &self.policy)
-            .finish_non_exhaustive()
+        f.debug_struct("JsonLinesSink").finish_non_exhaustive()
     }
 }
 
 impl JsonLinesSink {
-    /// Create a JSONL sink writing to `writer` with the default production redaction policy.
+    /// Create a JSONL sink writing to `writer`.
     pub fn new(writer: impl Write + Send + 'static) -> Self {
         Self {
             writer: Mutex::new(Box::new(writer)),
-            policy: RedactionPolicy::default(),
         }
-    }
-
-    /// Override the redaction policy applied to diagnostics rendered by this sink.
-    pub fn with_policy(mut self, policy: RedactionPolicy) -> Self {
-        self.policy = policy;
-        self
     }
 
     /// Create a JSONL sink writing directly to `stderr`.
@@ -240,12 +230,16 @@ impl TraceBundle {
         policy: RedactionPolicy,
     ) -> io::Result<Self> {
         let directory = directory.into();
-        std::fs::create_dir_all(&directory)?;
-        secure_dir(&directory)?;
+        create_secure_dir(&directory)?;
 
         let mut trace = snapshot.clone();
         trace.diagnostics = redact_table(&trace.diagnostics, policy);
         let diagnosis = redact_diagnosis(diagnosis, policy);
+
+        let mut files = vec!["trace.json", "diagnosis.json", "diagnosis.txt"];
+        if notes.is_some() {
+            files.push("notes.md");
+        }
 
         #[derive(serde::Serialize)]
         struct Manifest<'a> {
@@ -264,18 +258,14 @@ impl TraceBundle {
             build_version: &snapshot.meta.build_version,
             direction: snapshot.meta.direction,
             include_internal_fields: policy.include_internal,
-            files: &["trace.json", "diagnosis.json", "diagnosis.txt"],
+            files: &files,
         };
         write_json(&directory.join("manifest.json"), &manifest)?;
         write_json(&directory.join("trace.json"), &trace)?;
         write_json(&directory.join("diagnosis.json"), &diagnosis)?;
-        let diagnosis_path = directory.join("diagnosis.txt");
-        std::fs::write(&diagnosis_path, diagnosis.render_text())?;
-        secure_file(&diagnosis_path)?;
+        write_text(&directory.join("diagnosis.txt"), &diagnosis.render_text())?;
         if let Some(notes) = notes {
-            let notes_path = directory.join("notes.md");
-            std::fs::write(&notes_path, notes)?;
-            secure_file(&notes_path)?;
+            write_text(&directory.join("notes.md"), notes)?;
         }
 
         Ok(Self { directory })
@@ -287,44 +277,58 @@ impl TraceBundle {
     }
 }
 
+fn create_secure_dir(path: &std::path::Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    // Ensure mode 0o700 even if the directory already existed with broader permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn create_secure_file(path: &std::path::Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // Enforce mode 0o600 on the open fd before writing in case the file already existed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 fn write_json(path: &std::path::Path, value: &impl serde::Serialize) -> io::Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = create_secure_file(path)?;
     let mut writer = io::BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other)?;
     writer.write_all(b"\n")?;
-    writer.flush()?;
-    drop(writer);
-    secure_file(path)
+    writer.flush()
 }
 
-#[cfg(unix)]
-fn secure_dir(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn secure_dir(_path: &std::path::Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn secure_file(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn secure_file(_path: &std::path::Path) -> io::Result<()> {
-    Ok(())
+fn write_text(path: &std::path::Path, text: &str) -> io::Result<()> {
+    let mut file = create_secure_file(path)?;
+    file.write_all(text.as_bytes())?;
+    file.flush()
 }
 
 fn redact_table(table: &DiagnosticTable, policy: RedactionPolicy) -> DiagnosticTable {
-    let mut out = DiagnosticTable::new(table.capacity());
-    for record in table.iter() {
-        out.push(redact_record(record, policy));
-    }
-    out
+    table.map_records(|record| redact_record(record, policy))
 }
 
 fn redact_record(record: &DiagnosticRecord, policy: RedactionPolicy) -> DiagnosticRecord {
@@ -344,17 +348,7 @@ fn redact_record(record: &DiagnosticRecord, policy: RedactionPolicy) -> Diagnost
 fn redact_diagnosis(diagnosis: &Diagnosis, policy: RedactionPolicy) -> Diagnosis {
     let mut diagnosis = diagnosis.clone();
     if let Some(terminal) = &diagnosis.terminal {
-        let mut terminal = terminal.clone();
-        terminal
-            .fields
-            .retain(|field| policy.allows(field.sensitivity));
-        if !policy.allows_text(terminal.message_sensitivity) {
-            terminal.message.clear();
-        }
-        if !policy.allows_text(terminal.cause_sensitivity) {
-            terminal.cause = None;
-        }
-        diagnosis.terminal = Some(terminal);
+        diagnosis.terminal = Some(redact_record(terminal, policy));
     }
     diagnosis
 }
@@ -463,5 +457,116 @@ mod tests {
         let text = String::from_utf8(buffer.lock().unwrap().clone()).expect("utf8");
         assert!(text.contains(meta.id.as_str()));
         assert!(text.contains("\"stream\":7"));
+    }
+
+    #[test]
+    fn redact_table_preserves_sequences_and_dropped_count_after_eviction() {
+        let mut diagnostics = DiagnosticTable::new(2);
+        let seq1 = diagnostics
+            .push(DiagnosticRecord::new(DiagnosticCode::EGRESS_IO).with_public_message("evicted"));
+        let seq2 = diagnostics.push(
+            DiagnosticRecord::new(DiagnosticCode::EGRESS_TCP_FAILED)
+                .with_public_message("retained-two")
+                .with_secret_field("token", "secret-two"),
+        );
+        let seq3 = diagnostics.push(
+            DiagnosticRecord::new(DiagnosticCode::EGRESS_TLS_FAILED)
+                .with_public_message("retained-three")
+                .with_secret_cause("secret-cause"),
+        );
+        assert_eq!((seq1, seq2, seq3), (1, 2, 3));
+        assert_eq!(diagnostics.dropped(), 1);
+
+        let redacted = redact_table(&diagnostics, RedactionPolicy::internal());
+        assert_eq!(redacted.capacity(), 2);
+        assert_eq!(redacted.dropped(), 1);
+        assert_eq!(redacted.get(seq1), None);
+        let two = redacted.get(seq2).expect("sequence 2 preserved");
+        assert_eq!(two.sequence, 2);
+        assert_eq!(two.message, "retained-two");
+        assert!(two.fields.is_empty());
+        let three = redacted.get(seq3).expect("sequence 3 preserved");
+        assert_eq!(three.sequence, 3);
+        assert_eq!(three.message, "retained-three");
+        assert!(three.cause.is_none());
+
+        // Verify EventKind::Error pointing to sequence 3 still resolves after redaction.
+        let mut log = netune_trace::EventLog::with_capacity(8);
+        log.push_at(0, EventKind::Dispatch, 0, 0);
+        log.push_at(
+            5,
+            EventKind::Error,
+            DiagnosticCode::EGRESS_TLS_FAILED.raw(),
+            seq3,
+        );
+        let snapshot = TraceSnapshot::new(TraceMeta::egress(), Fidelity::l0(), log, redacted);
+        let diagnosis = snapshot.diagnose();
+        let terminal = diagnosis.terminal.expect("terminal diagnostic");
+        assert_eq!(terminal.sequence, 3);
+        assert_eq!(terminal.message, "retained-three");
+    }
+
+    #[test]
+    fn manifest_files_include_notes_md_only_when_notes_are_present() {
+        let snapshot = snapshot();
+        let diagnosis = snapshot.diagnose();
+        let base = std::env::temp_dir().join(format!(
+            "netune-manifest-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+
+        let with_notes_dir = base.join("with-notes");
+        let with_notes = TraceBundle::write(
+            &with_notes_dir,
+            &snapshot,
+            &diagnosis,
+            Some("operator notes"),
+            RedactionPolicy::default(),
+        )
+        .expect("write with notes");
+        let manifest_with: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(with_notes.manifest_path()).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        let files_with: Vec<&str> = manifest_with["files"]
+            .as_array()
+            .expect("files array")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect();
+        assert_eq!(
+            files_with,
+            vec!["trace.json", "diagnosis.json", "diagnosis.txt", "notes.md"]
+        );
+
+        let without_notes_dir = base.join("without-notes");
+        let without_notes = TraceBundle::write(
+            &without_notes_dir,
+            &snapshot,
+            &diagnosis,
+            None,
+            RedactionPolicy::default(),
+        )
+        .expect("write without notes");
+        let manifest_without: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(without_notes.manifest_path()).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        let files_without: Vec<&str> = manifest_without["files"]
+            .as_array()
+            .expect("files array")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect();
+        assert_eq!(
+            files_without,
+            vec!["trace.json", "diagnosis.json", "diagnosis.txt"]
+        );
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

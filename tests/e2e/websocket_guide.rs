@@ -1,5 +1,4 @@
 #![cfg(feature = "ws")]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
 //! Compile-and-run guard for the how-to guide's examples.
 //!
 //! `docs/how-to/websocket-client.md` shows code that must stay true to the
@@ -44,7 +43,7 @@ async fn serve(listener: TcpListener, scripted: Vec<Frame>, _client_closes: bool
     let mut read_buf = BytesMut::new();
     for frame in &scripted {
         let mut out = BytesMut::new();
-        FrameEncoder::encode(frame, None, &mut out);
+        FrameEncoder::encode(frame, None, &mut out).expect("encode frame");
         socket.write_all(&out).await.expect("write scripted");
         socket.flush().await.expect("flush scripted");
     }

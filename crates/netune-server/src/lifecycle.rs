@@ -242,7 +242,7 @@ impl Drop for Report {
             peer: self.peer,
             local: self.local,
             protocol: self.protocol,
-            exchanges: totals.completed as u32,
+            exchanges: u32::try_from(totals.completed).unwrap_or(u32::MAX),
             totals,
             records,
             fidelity,

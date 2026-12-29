@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used, clippy::unwrap_used)]
 //! Compile-and-run guard for `docs/how-to/serve-http.md`.
 //!
 //! The guide shows code that must stay true to the real API. Every snippet below is

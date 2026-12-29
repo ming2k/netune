@@ -40,9 +40,7 @@ use tokio::io::AsyncRead;
 
 use crate::error::HttpError;
 use crate::head::{BodyKind, IncomingRequest};
-use crate::stream::{Stream, framing_headers};
-
-pub use crate::stream::Limits;
+use crate::stream::{Limits, Stream, TransferEncoding, framing_headers};
 
 /// Decodes HTTP/1.x requests from `io`.
 #[derive(Debug)]
@@ -154,48 +152,33 @@ impl<R: AsyncRead + Unpin> Http1ServerReader<R> {
     /// Which framing a *request* uses. See the module docs for why each refusal
     /// exists.
     fn body_kind(method: &Method, headers: &HeaderMap) -> Result<BodyKind, HttpError> {
-        let (chunked, length) = framing_headers(headers)?;
-        let has_transfer_encoding = headers.contains_key(http::header::TRANSFER_ENCODING);
+        let (te, length) = framing_headers(headers)?;
+        let has_transfer_encoding = te != TransferEncoding::None;
         // RFC 9110 §9.3.6: a `CONNECT` request has no body. Accepting one would frame
         // bytes that belong to the tunnel this request is trying to open.
-        if method == Method::CONNECT && (chunked || length.is_some()) {
+        if method == Method::CONNECT && (has_transfer_encoding || length.is_some()) {
             return Err(HttpError::Protocol(
                 "a CONNECT request may not carry a body",
             ));
         }
-        if chunked {
-            if length.is_some() {
-                return Err(HttpError::Protocol(
-                    "both transfer-encoding and content-length",
-                ));
+        if has_transfer_encoding && length.is_some() {
+            return Err(HttpError::Protocol(
+                "both transfer-encoding and content-length",
+            ));
+        }
+        match te {
+            TransferEncoding::Chunked => Ok(BodyKind::Chunked),
+            // RFC 9112 §6.1: only `chunked` is implemented on the server role;
+            // unimplemented codings (e.g. `gzip, chunked`) and non-final `chunked`
+            // (`chunked, gzip`) must be refused rather than guessed or misframed.
+            TransferEncoding::OtherThenChunked | TransferEncoding::NotChunkedFinal => {
+                Err(HttpError::Protocol("unsupported request transfer-encoding"))
             }
-            // RFC 9112 §6.1: chunked must be the final coding, or the message
-            // cannot be framed at all.
-            let final_coding = headers
-                .get_all(http::header::TRANSFER_ENCODING)
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(','))
-                .map(str::trim)
-                .rfind(|coding| !coding.is_empty());
-            if final_coding.is_none_or(|coding| !coding.eq_ignore_ascii_case("chunked")) {
-                return Err(HttpError::Protocol(
-                    "transfer-encoding does not end in chunked",
-                ));
-            }
-            return Ok(BodyKind::Chunked);
+            TransferEncoding::None => match length {
+                Some(length) => Ok(BodyKind::Length(length)),
+                None => Ok(BodyKind::Empty),
+            },
         }
-        if has_transfer_encoding {
-            // RFC 9112 §6.1: a request whose `Transfer-Encoding` does not include
-            // `chunked` cannot be framed, and a server must not guess — the
-            // alternatives are "consume the socket as a body" (which eats the next
-            // request) and "ignore the body" (which leaves it in the stream).
-            return Err(HttpError::Protocol("unsupported request transfer-encoding"));
-        }
-        if let Some(length) = length {
-            return Ok(BodyKind::Length(length));
-        }
-        Ok(BodyKind::Empty)
     }
 
     /// Take decoded trailing fields once the body ends.
@@ -269,17 +252,32 @@ mod tests {
     }
 
     #[test]
-    fn a_chunked_among_other_codings_is_accepted_only_when_final() {
-        let final_chunked = head_of(&[("transfer-encoding", "gzip, chunked")]);
-        assert_eq!(
-            Http1ServerReader::<tokio::io::Empty>::body_kind(&Method::GET, &final_chunked)
-                .expect("framed"),
-            BodyKind::Chunked
+    fn unimplemented_and_duplicate_transfer_codings_are_refused() {
+        for value in [
+            "gzip, chunked",
+            "chunked, gzip",
+            "chunked, chunked",
+            "unknown, chunked",
+            "chunked;ext=1",
+            "",
+        ] {
+            let headers = head_of(&[("transfer-encoding", value)]);
+            let error = Http1ServerReader::<tokio::io::Empty>::body_kind(&Method::GET, &headers)
+                .expect_err("refused");
+            assert_eq!(error.class(), "protocol", "case {value:?}");
+        }
+    }
+
+    #[test]
+    fn obs_text_transfer_encoding_is_refused() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::TRANSFER_ENCODING,
+            http::HeaderValue::from_bytes(b"chunked\x80").expect("header bytes"),
         );
-        let not_final = head_of(&[("transfer-encoding", "chunked, gzip")]);
-        assert!(
-            Http1ServerReader::<tokio::io::Empty>::body_kind(&Method::GET, &not_final).is_err()
-        );
+        let error = Http1ServerReader::<tokio::io::Empty>::body_kind(&Method::GET, &headers)
+            .expect_err("obs-text TE must be refused");
+        assert_eq!(error.class(), "protocol");
     }
 
     #[test]

@@ -5,7 +5,8 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use netune_http1::{BodyKind, IncomingResponse};
 use netune_http2::{
-    H2ClientConnection, H2ClientSession, H2ResponseEvent, H2StreamPermit, H2StreamReader,
+    H2ClientConnection, H2ClientSession, H2RequestHead, H2ResponseEvent, H2StreamPermit,
+    H2StreamReader,
 };
 use netune_trace::{
     ConnectionInfo, DiagnosticCode, DiagnosticPhase, DiagnosticRecord, EventKind, RetryVerdict,
@@ -59,65 +60,6 @@ pub(super) async fn handshake(
     Ok(connection.into_session())
 }
 
-/// Materialize the transport-stamped HTTP/2 fields into `extra_headers` and
-/// return the names the transport stamped, in stamping order — the HTTP/2
-/// counterpart of `h1::stamp_transport_headers` ([ADR-0046]).
-///
-/// A header the transport wrote itself is pinned into the request profile's
-/// fixed tail; the same name set by the application stays in the map the
-/// profile orders, which is Go `net/http`'s own provenance rule:
-///
-/// - `content-length`: computed from a known-length body, replacing any
-///   caller value (Go ignores the application's; a mismatched value would
-///   make the request malformed, RFC 9113 §8.1.1). Go's
-///   `shouldSendReqContentLength` rule decides presence: a positive length
-///   is always sent, a zero length only for `POST`, `PUT` and `PATCH` — a
-///   bodyless GET carries none.
-/// - `accept-encoding: gzip`: offered under the same
-///   [`ClientConfig::accept_encoding_gzip`] rule as HTTP/1.1.
-/// - `user-agent`: stamped only when `follow` supplied the client default
-///   ([`Request::transport_stamped`]).
-///
-/// An explicit raw head is the caller's final word, as on HTTP/1.1: nothing
-/// is stamped and nothing is pinned.
-///
-/// [`ClientConfig::accept_encoding_gzip`]: crate::ClientConfig::accept_encoding_gzip
-fn stamp_transport_headers(
-    extra_headers: &mut Vec<(String, String)>,
-    request: &Request,
-    config: &crate::ClientConfig,
-) -> Vec<String> {
-    let mut stamped = Vec::new();
-    if request.head.raw_headers.is_some() {
-        return stamped;
-    }
-    // `request_parts` lower-cases every field name.
-    let carries =
-        |headers: &[(String, String)], wanted: &str| headers.iter().any(|(name, _)| name == wanted);
-    if let Some(len) = request.body.known_len()
-        && (len > 0
-            || matches!(
-                request.head.method,
-                http::Method::POST | http::Method::PUT | http::Method::PATCH
-            ))
-    {
-        extra_headers.retain(|(name, _)| name != "content-length");
-        extra_headers.push(("content-length".to_owned(), len.to_string()));
-        stamped.push("content-length".to_owned());
-    }
-    if super::offers_gzip(
-        config,
-        &request.head.method,
-        carries(extra_headers, "accept-encoding"),
-        carries(extra_headers, "range"),
-    ) {
-        extra_headers.push(("accept-encoding".to_owned(), "gzip".to_owned()));
-        stamped.push("accept-encoding".to_owned());
-    }
-    stamped.extend(request.transport_stamped().iter().cloned());
-    stamped
-}
-
 /// Open a stream on a live [`H2ClientSession`], drive its request body (buffered
 /// or streamed), await the response head under `response_head_timeout`, and
 /// hand back the unread response stream.
@@ -140,7 +82,7 @@ pub(super) async fn exchange_on_session(
     };
     let (authority, mut extra_headers) =
         super::request_parts(&request.head, super::host_field_value(&plan.target));
-    let stamped = stamp_transport_headers(&mut extra_headers, request, attempt.config);
+    let stamped = super::stamp_multiplexed_headers(&mut extra_headers, request, attempt.config);
     let request_profile = plan.h2_request().unwrap_or(*session.request_profile());
 
     recorder.mark(EventKind::RequestWriteStart, 0, 0);
@@ -156,19 +98,17 @@ pub(super) async fn exchange_on_session(
     };
     let initial_len = initial_body.as_ref().map_or(0, Bytes::len);
 
+    let head = H2RequestHead::new(
+        request.head.method.as_str(),
+        &authority,
+        scheme,
+        &request.head.target,
+        &request_profile,
+    )
+    .with_headers(&extra_headers)
+    .with_transport_stamped(&stamped);
     let (sender, head_fut, mut reader) = session
-        .open_request_stamped(
-            Some(permit),
-            request.head.method.as_str(),
-            &authority,
-            scheme,
-            &request.head.target,
-            &extra_headers,
-            &stamped,
-            initial_body,
-            streaming_body,
-            &request_profile,
-        )
+        .open_request(Some(permit), head, initial_body, streaming_body)
         .await
         .map_err(|error| h2_error_traced("request", error, recorder))?;
 
@@ -179,7 +119,11 @@ pub(super) async fn exchange_on_session(
         let trace = recorder.clone();
         Upload::spawn(async move { pump_request_body(source, sender, &trace).await })
     } else {
-        recorder.mark(EventKind::RequestWriteEnd, initial_len as u32, 0);
+        recorder.mark(
+            EventKind::RequestWriteEnd,
+            u32::try_from(initial_len).unwrap_or(u32::MAX),
+            0,
+        );
         Upload::complete(())
     };
     let response = upload
@@ -191,15 +135,26 @@ pub(super) async fn exchange_on_session(
         reader.mark_empty();
     }
 
-    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
+    let status = StatusCode::from_u16(response.status).map_err(|_| {
+        NetError::Protocol(format!(
+            "HTTP/2 response carried invalid :status {}",
+            response.status
+        ))
+    })?;
     let mut headers = HeaderMap::new();
     for (name, value) in response.headers {
-        if let (Ok(name), Ok(value)) = (
-            http::header::HeaderName::try_from(name.as_str()),
-            http::header::HeaderValue::try_from(value.as_str()),
-        ) {
-            headers.append(name, value);
-        }
+        let header_name = http::header::HeaderName::try_from(name.as_str()).map_err(|error| {
+            NetError::Protocol(format!(
+                "HTTP/2 response carried invalid header name {name:?}: {error}"
+            ))
+        })?;
+        let header_value =
+            http::header::HeaderValue::try_from(value.as_str()).map_err(|error| {
+                NetError::Protocol(format!(
+                    "HTTP/2 response carried invalid header value for {name:?}: {error}"
+                ))
+            })?;
+        headers.append(header_name, header_value);
     }
     let body_kind = headers
         .get(http::header::CONTENT_LENGTH)
@@ -207,10 +162,14 @@ pub(super) async fn exchange_on_session(
         .and_then(|value| value.parse::<u64>().ok())
         .map_or(BodyKind::StreamEnd, BodyKind::Length);
 
-    let sampler = socket.as_ref().and_then(|socket| {
-        crate::tcp_info::duplicate(socket)
-            .map(|clone| start_sampler(clone, recorder.clone(), SAMPLE_INTERVAL))
-    });
+    let sampler = if recorder.is_enabled() {
+        socket.as_ref().and_then(|socket| {
+            crate::tcp_info::duplicate(socket)
+                .map(|clone| start_sampler(clone, recorder.clone(), SAMPLE_INTERVAL))
+        })
+    } else {
+        None
+    };
 
     Ok(Exchange {
         head: IncomingResponse::new(http::Version::HTTP_2, status, headers, body_kind),
@@ -261,6 +220,7 @@ struct Body {
 impl BodySource for Body {
     fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, NetError>> {
         Box::pin(async move {
+            self.upload.check()?;
             let Some(reader) = self.reader.as_mut() else {
                 return Ok(None);
             };
@@ -395,297 +355,4 @@ fn h2_error_traced(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::request_parts;
-    use super::*;
-    use http::Method;
-    use netune_http1::RequestHead;
-
-    fn stamp(request: &Request, gzip: bool) -> (Vec<(String, String)>, Vec<String>) {
-        let config = crate::ClientConfig::default().with_accept_encoding_gzip(gzip);
-        let (_, mut fields) = request_parts(&request.head, "target.example");
-        let stamped = stamp_transport_headers(&mut fields, request, &config);
-        (fields, stamped)
-    }
-
-    fn value<'a>(fields: &'a [(String, String)], wanted: &str) -> Option<&'a str> {
-        fields
-            .iter()
-            .find(|(name, _)| name == wanted)
-            .map(|(_, value)| value.as_str())
-    }
-
-    /// Go's `shouldSendReqContentLength`: a positive length is always sent
-    /// and replaces any caller value; a zero length only on POST/PUT/PATCH.
-    #[test]
-    fn content_length_follows_the_go_transport_rule() {
-        let post = Request::new(
-            RequestHead::new(Method::POST, "/p").with_header("content-length", "99"),
-            Bytes::from_static(b"{}"),
-        );
-        let (fields, stamped) = stamp(&post, false);
-        assert_eq!(value(&fields, "content-length"), Some("2"));
-        assert_eq!(
-            fields.iter().filter(|(n, _)| n == "content-length").count(),
-            1
-        );
-        assert_eq!(stamped, ["content-length"]);
-
-        let get = Request::new(RequestHead::new(Method::GET, "/"), RequestBody::Empty);
-        let (fields, stamped) = stamp(&get, false);
-        assert_eq!(
-            value(&fields, "content-length"),
-            None,
-            "a bodyless GET has none"
-        );
-        assert!(stamped.is_empty());
-
-        let empty_post = Request::new(RequestHead::new(Method::POST, "/"), RequestBody::Empty);
-        let (fields, _) = stamp(&empty_post, false);
-        assert_eq!(value(&fields, "content-length"), Some("0"));
-
-        let empty_delete = Request::new(RequestHead::new(Method::DELETE, "/"), RequestBody::Empty);
-        let (fields, _) = stamp(&empty_delete, false);
-        assert_eq!(value(&fields, "content-length"), None);
-    }
-
-    /// The gzip offer shares HTTP/1.1's rule: opt-in, never over a caller's
-    /// encoding, never on HEAD or a Range request.
-    #[test]
-    fn gzip_offer_shares_the_http1_rule() {
-        let get = Request::new(RequestHead::new(Method::GET, "/"), RequestBody::Empty);
-        assert_eq!(
-            value(&stamp(&get, false).0, "accept-encoding"),
-            None,
-            "off by default"
-        );
-        let (fields, stamped) = stamp(&get, true);
-        assert_eq!(value(&fields, "accept-encoding"), Some("gzip"));
-        assert_eq!(stamped, ["accept-encoding"]);
-
-        let caller = Request::new(
-            RequestHead::new(Method::GET, "/").with_header("accept-encoding", "identity"),
-            RequestBody::Empty,
-        );
-        let (fields, stamped) = stamp(&caller, true);
-        assert_eq!(value(&fields, "accept-encoding"), Some("identity"));
-        assert!(
-            stamped.is_empty(),
-            "an application-set encoding is not stamped"
-        );
-
-        let head = Request::new(RequestHead::new(Method::HEAD, "/"), RequestBody::Empty);
-        assert_eq!(value(&stamp(&head, true).0, "accept-encoding"), None);
-        let range = Request::new(
-            RequestHead::new(Method::GET, "/").with_header("range", "bytes=0-9"),
-            RequestBody::Empty,
-        );
-        assert_eq!(value(&stamp(&range, true).0, "accept-encoding"), None);
-    }
-
-    /// An explicit raw head is the caller's final word on HTTP/2 too.
-    #[test]
-    fn a_raw_head_is_never_stamped() {
-        let mut head = RequestHead::new(Method::POST, "/p");
-        head.raw_headers = Some(vec![("Content-Type".into(), "text/plain".into())]);
-        let raw = Request::new(head, Bytes::from_static(b"abc"));
-        let (fields, stamped) = stamp(&raw, true);
-        assert_eq!(
-            fields,
-            [("content-type".to_owned(), "text/plain".to_owned())]
-        );
-        assert!(stamped.is_empty());
-    }
-
-    #[test]
-    fn a_host_header_becomes_the_authority_instead_of_a_regular_field() {
-        let head = RequestHead::new(Method::GET, "/v1").with_header("host", "override.example");
-        let (authority, headers) = request_parts(&head, "target.example");
-        assert_eq!(authority, "override.example");
-        assert!(headers.iter().all(|(name, _)| name != "host"));
-    }
-
-    #[test]
-    fn without_a_host_header_the_target_authority_is_used() {
-        let head = RequestHead::new(Method::GET, "/v1");
-        let (authority, headers) = request_parts(&head, "target.example");
-        assert_eq!(authority, "target.example");
-        assert!(headers.iter().all(|(name, _)| name != "host"));
-    }
-
-    #[test]
-    fn goaway_debug_data_is_recorded_in_the_diagnostic() {
-        let recorder = TraceCollector::start(8);
-        let mapped = h2_error_traced(
-            "request",
-            netune_http2::H2Error::GoAway {
-                error_code: 7,
-                debug_data: b"busy".to_vec(),
-            },
-            &recorder,
-        );
-        assert!(mapped.is_stale_connection());
-        let record = recorder
-            .diagnostics()
-            .last_error()
-            .cloned()
-            .expect("GOAWAY diagnostic");
-        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_REFUSED);
-        assert_eq!(record.retry, RetryVerdict::Retryable);
-        assert!(
-            record
-                .fields
-                .iter()
-                .any(|field| { field.key == "goaway_code" && field.value == "7" })
-        );
-        assert!(
-            record
-                .fields
-                .iter()
-                .any(|field| { field.key == "debug_data" && field.value == "busy" })
-        );
-    }
-
-    #[test]
-    fn inv_transport_17_connection_specific_fields_never_reach_a_multiplexed_request() {
-        let head = RequestHead::new(Method::POST, "/v1")
-            .with_raw_header("Connection", "keep-alive, X-Hop")
-            .with_raw_header("Keep-Alive", "timeout=5")
-            .with_raw_header("Proxy-Connection", "keep-alive")
-            .with_raw_header("Transfer-Encoding", "chunked")
-            .with_raw_header("Upgrade", "h2c")
-            .with_raw_header("TE", "gzip")
-            .with_raw_header("X-Hop", "nominated by Connection")
-            .with_raw_header("Accept", "text/event-stream");
-        let (_, headers) = request_parts(&head, "target.example");
-        assert_eq!(
-            headers,
-            vec![("accept".to_string(), "text/event-stream".to_string())]
-        );
-
-        let head = RequestHead::new(Method::GET, "/v1")
-            .with_header("te", "trailers")
-            .with_header("connection", "close");
-        let (_, headers) = request_parts(&head, "target.example");
-        assert_eq!(headers, vec![("te".to_string(), "trailers".to_string())]);
-    }
-
-    #[test]
-    fn raw_header_casing_is_lowered_for_http2() {
-        let head = RequestHead::new(Method::GET, "/v1").with_raw_header("X-Trace-Id", "abc");
-        let (_, headers) = request_parts(&head, "target.example");
-        assert_eq!(headers, vec![("x-trace-id".to_string(), "abc".to_string())]);
-    }
-
-    #[test]
-    fn a_refusal_before_the_head_is_replayable_on_a_fresh_connection() {
-        let goaway = h2_error(
-            "request",
-            netune_http2::H2Error::GoAway {
-                error_code: 0,
-                debug_data: Vec::new(),
-            },
-        );
-        assert!(goaway.is_stale_connection());
-        assert!(goaway.is_retryable());
-
-        let refused = h2_error(
-            "request",
-            netune_http2::H2Error::StreamReset {
-                stream_id: 1,
-                error_code: netune_http2::error_code::REFUSED_STREAM,
-            },
-        );
-        assert!(refused.is_stale_connection());
-        assert!(refused.is_retryable());
-
-        // A reset after the response head belongs to a stream the peer may
-        // already have processed: never replayed transparently, but the caller
-        // may retry it.
-        let after_head = h2_error(
-            "body",
-            netune_http2::H2Error::StreamReset {
-                stream_id: 1,
-                error_code: netune_http2::error_code::REFUSED_STREAM,
-            },
-        );
-        assert!(!after_head.is_stale_connection());
-        assert!(after_head.is_retryable());
-    }
-
-    #[test]
-    fn inv_transport_16_a_peer_reset_before_the_head_is_typed_and_caller_retryable() {
-        let recorder = TraceCollector::start(8);
-        let mapped = h2_error_traced(
-            "request",
-            netune_http2::H2Error::StreamReset {
-                stream_id: 31,
-                error_code: netune_http2::error_code::PROTOCOL_ERROR,
-            },
-            &recorder,
-        );
-        assert!(matches!(
-            mapped,
-            NetError::StreamReset {
-                stream_id: 31,
-                code: netune_http2::error_code::PROTOCOL_ERROR,
-                before_head: true,
-            }
-        ));
-        assert!(mapped.is_retryable());
-        assert!(
-            !mapped.is_stale_connection(),
-            "the peer may have processed it"
-        );
-        assert_eq!(
-            mapped.to_string(),
-            "HTTP/2 peer reset stream 31 with PROTOCOL_ERROR (0x1) before the response head"
-        );
-
-        let record = recorder
-            .diagnostics()
-            .last_error()
-            .cloned()
-            .expect("reset diagnostic");
-        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_STREAM_RESET);
-        assert_eq!(record.retry, RetryVerdict::Retryable);
-        assert_eq!(record.phase, DiagnosticPhase::Http2);
-        assert!(
-            record
-                .fields
-                .iter()
-                .any(|field| field.key == "reset_code" && field.value == "1")
-        );
-    }
-
-    #[test]
-    fn inv_transport_16_http_1_1_required_is_the_one_terminal_reset() {
-        let mapped = h2_error(
-            "request",
-            netune_http2::H2Error::StreamReset {
-                stream_id: 3,
-                error_code: netune_http2::error_code::HTTP_1_1_REQUIRED,
-            },
-        );
-        assert!(matches!(mapped, NetError::StreamReset { .. }));
-        assert!(!mapped.is_retryable());
-    }
-
-    #[test]
-    fn a_locally_detected_violation_stays_terminal() {
-        let recorder = TraceCollector::start(8);
-        let mapped = h2_error_traced(
-            "body",
-            netune_http2::H2Error::Protocol("bad frame".into()),
-            &recorder,
-        );
-        assert!(!mapped.is_retryable());
-        let record = recorder
-            .diagnostics()
-            .last_error()
-            .cloned()
-            .expect("record");
-        assert_eq!(record.code, DiagnosticCode::EGRESS_HTTP2_PROTOCOL);
-        assert_eq!(record.retry, RetryVerdict::Terminal);
-    }
-}
+mod tests;

@@ -47,12 +47,9 @@ impl<F: Future> Future for CatchPanicFuture<F> {
     type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // `inner` is only ever taken out of the struct, never moved out of the pin: the
-        // pinned field is behind a `&mut` we get from `Pin::get_unchecked_mut`, and the
-        // `Option` is the only thing that changes.
         // SAFETY: `inner` is structurally pinned, and we never move the future it contains —
         // we only replace the whole `Option` with `None` after the future has finished or
-        // panicked, at which point it is dropped in place.
+        // panicked, at which point it is dropped in place inside `catch_unwind`.
         let this = unsafe { self.get_unchecked_mut() };
         let Some(inner) = this.inner.as_mut() else {
             return Poll::Ready(Err(Box::new(PanickedAfterCompletion)));
@@ -62,15 +59,35 @@ impl<F: Future> Future for CatchPanicFuture<F> {
         let pinned = unsafe { Pin::new_unchecked(&mut inner.0) };
         match catch_unwind(AssertUnwindSafe(|| pinned.poll(cx))) {
             Ok(Poll::Ready(value)) => {
-                this.inner = None;
-                Poll::Ready(Ok(value))
+                match catch_unwind(AssertUnwindSafe(|| {
+                    this.inner = None;
+                })) {
+                    Ok(()) => Poll::Ready(Ok(value)),
+                    Err(drop_payload) => Poll::Ready(Err(drop_payload)),
+                }
             }
             Ok(Poll::Pending) => Poll::Pending,
             Err(payload) => {
-                this.inner = None;
+                // Dropping a future that just panicked may itself panic; contain
+                // any secondary unwind so the original panic payload is preserved
+                // without aborting the process.
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    this.inner = None;
+                }));
                 Poll::Ready(Err(payload))
             }
         }
+    }
+}
+
+impl<F> Drop for CatchPanicFuture<F> {
+    fn drop(&mut self) {
+        // Cancelling a handler (for instance via `handler_timeout`) drops the
+        // inner future directly; contain a panicking `Drop` so cancellation
+        // cannot unwind through the connection task.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.inner = None;
+        }));
     }
 }
 
@@ -132,5 +149,35 @@ mod tests {
         .await;
         let payload = outcome.expect_err("captured");
         assert_eq!(describe(payload.as_ref()), "after a yield");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_drop_after_completion_or_cancellation_is_contained() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop boom");
+            }
+        }
+
+        let completed = async {
+            let _guard = PanicOnDrop;
+            1u8
+        }
+        .catch_panic()
+        .await;
+        let payload = completed.expect_err("drop panic after completion is captured");
+        assert_eq!(describe(payload.as_ref()), "drop boom");
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            async {
+                let _guard = PanicOnDrop;
+                std::future::pending::<()>().await;
+            }
+            .catch_panic(),
+        )
+        .await;
+        assert!(cancelled.is_err(), "cancellation contained drop panic");
     }
 }

@@ -1,6 +1,6 @@
 //! Tap overhead and fidelity, measured rather than assumed.
 //!
-//! These are diagnostic measurements, not gates. `docs/dev/testing.md` §2
+//! These are diagnostic measurements, not gates. `docs/dev/guides/testing.md` §2
 //! forbids wall-clock assertions: a loaded CI host cannot distinguish a tap
 //! regression from scheduler noise. The deterministic zero-cost gate is the
 //! `size_of` assertion on `TimedIo<I, NoTap>` and the fixed-width `Counters`
@@ -12,8 +12,6 @@
 //! What this file deliberately does *not* do: compare against `tcpdump`. That
 //! needs a privileged capture and belongs in the CI cross-check job, not here.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -23,19 +21,6 @@ use std::time::{Duration, Instant};
 use netune::TimedIo;
 use netune_trace::{EventKind, Ring, Tap, TimeSource, TraceCollector};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
-
-async fn loopback_pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("addr");
-    let connecting =
-        tokio::spawn(async move { TcpStream::connect(address).await.expect("connect") });
-    let (server, _) = listener.accept().await.expect("accept");
-    let client = connecting.await.expect("join");
-    client.set_nodelay(true).expect("nodelay client");
-    server.set_nodelay(true).expect("nodelay server");
-    (client, server)
-}
 
 #[test]
 fn report_event_recording_cost() {
@@ -81,7 +66,7 @@ async fn the_tap_timestamps_arrival_not_issue() {
     // the two and flaked under parallel load, which says nothing about the tap.
     const TOLERANCE: Duration = Duration::from_millis(12);
 
-    let (client, mut server) = loopback_pair().await;
+    let (client, mut server) = test_support::net::loopback_pair().await;
     let recorder = TraceCollector::start(64);
     let origin = recorder.origin();
     let sent_at = Arc::new(Mutex::new(None));
@@ -191,7 +176,7 @@ async fn the_tap_adds_no_delay_to_the_data_path() {
     // `TimedIo`, versus the same calls on a bare sink. What remains is the tap: two
     // `Instant::now()` calls and two ring pushes. The measure is the *median* per-op cost
     // over many operations, which is a pure function of recorded events rather than of
-    // elapsed wall time (docs/dev/testing.md §2), and the budget is ADR-0001's per-event
+    // elapsed wall time (docs/dev/guides/testing.md §2), and the budget is ADR-0001's per-event
     // figure doubled to allow for the tap doing two events per operation.
     const OPERATIONS: usize = 20_000;
     const WRITE: usize = 1448;

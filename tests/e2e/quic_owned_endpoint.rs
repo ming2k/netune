@@ -1,34 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! End-to-end: owned async endpoint against a quinn server.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::tls::AcceptAnyCert;
-use netune_quic::owned::{ClientConfigOwned, Endpoint};
 use netune_quic::wire::transport_parameters::TransportParameters;
+use netune_quic::{ClientConfig, Endpoint};
 
 fn server_endpoint() -> (quinn::Endpoint, std::net::SocketAddr) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let identity = test_support::tls::identity(&["localhost"], &[b"h3"]);
     let config = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("server crypto"),
+        quinn::crypto::rustls::QuicServerConfig::try_from((*identity.server).clone())
+            .expect("server crypto"),
     ));
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("addr");
@@ -43,15 +27,7 @@ fn server_endpoint() -> (quinn::Endpoint, std::net::SocketAddr) {
 }
 
 fn client_config() -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    Arc::new(config)
+    test_support::tls::dangerous_client_config(&[b"h3"], false)
 }
 
 fn transport() -> TransportParameters {
@@ -90,7 +66,7 @@ async fn owned_endpoint_exchanges_a_bidi_stream_with_quinn() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_config(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],

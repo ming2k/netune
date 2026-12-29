@@ -67,8 +67,8 @@ In `0.1.0`:
 - Calling `.http2(true)` on `ClientBuilder` automatically synchronizes
   `ClientConfig::enable_http2` with the rustls ALPN offer (`["h2", "http/1.1"]`).
 - When constructing a connector directly, use
-  `TlsRouterConnector::platform_default()` or
-  `TlsRouterConnector::with_rustls_alpn(config, enable_http2)`.
+  `TlsRouterConnector::platform_default(inner)` and
+  `.with_rustls_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])`.
 
 ```rust,no_run
 use netune::{Client, HttpProtocol, RequestHead, Target};
@@ -102,7 +102,7 @@ configured on `TlsRouterConnector`.
 `netune::H2Client` is removed. Route HTTP/2 through `Client` and `Pool` with
 `Target::with_protocol(HttpProtocol::Http2)` (for prior-knowledge/forced H2) or
 `HttpProtocol::Auto` with `ClientBuilder::http2(true)` (for ALPN-negotiated H2).
-Direct session use without pooling lives in `netune_http2::client::Session`.
+Direct session use without pooling lives in `netune_http2::client::H2ClientSession`.
 
 ### 5. HTTP/1.1 full-duplex upload finality & `Body::trace()` (`TRACE_SCHEMA_VERSION = 3`)
 

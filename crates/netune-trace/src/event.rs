@@ -26,9 +26,9 @@ pub enum EventKind {
     TcpStart = 3,
     /// TCP connect completed (connection established).
     TcpEnd = 4,
-    /// TLS handshake begins (`a` = 1 when the session was resumed).
+    /// TLS handshake begins (`a` = 1 when session resumption was offered).
     TlsStart = 5,
-    /// TLS handshake completed.
+    /// TLS handshake completed (`a` = 1 when the session was resumed).
     TlsEnd = 6,
     /// The connection came from the pool: no DNS/TCP/TLS phases occurred.
     ConnectReused = 7,
@@ -347,7 +347,7 @@ impl FrameClass {
     }
 }
 
-/// ALPN protocol negotiated on a TLS connection, as recorded in
+/// ALPN protocol negotiated on a TLS or QUIC connection, as recorded in
 /// [`EventKind::TlsInfo`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -361,6 +361,8 @@ pub enum Alpn {
     Http11 = 1,
     /// HTTP/2 (`h2`).
     H2 = 2,
+    /// HTTP/3 (`h3`).
+    H3 = 3,
 }
 
 impl Alpn {
@@ -375,6 +377,7 @@ impl Alpn {
             0 => Self::Unknown,
             1 => Self::Http11,
             2 => Self::H2,
+            3 => Self::H3,
             _ => return None,
         })
     }
@@ -384,7 +387,18 @@ impl Alpn {
         match name {
             Some(b"http/1.1") => Self::Http11,
             Some(b"h2") => Self::H2,
+            Some(b"h3") => Self::H3,
             _ => Self::Unknown,
+        }
+    }
+
+    /// Canonical protocol name (`"http/1.1"`, `"h2"`, `"h3"`, or `"unknown"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Http11 => "http/1.1",
+            Self::H2 => "h2",
+            Self::H3 => "h3",
         }
     }
 }
@@ -462,10 +476,13 @@ impl Event {
         }
     }
 
-    /// The status code a handler produced, for [`EventKind::HandlerEnd`].
+    /// The HTTP status code carried by [`EventKind::HandlerEnd`],
+    /// [`EventKind::Redirect`], or [`EventKind::H3HeadComplete`].
     pub const fn status(self) -> Option<u16> {
         match self.kind {
-            EventKind::HandlerEnd => Some(self.a as u16),
+            EventKind::HandlerEnd | EventKind::Redirect | EventKind::H3HeadComplete => {
+                Some(self.a as u16)
+            }
             _ => None,
         }
     }
@@ -603,5 +620,33 @@ mod tests {
         assert_eq!(received.is_send(), Some(false));
         // A kind with no direction must not answer the question at all.
         assert_eq!(read.is_send(), None);
+
+        let handler = Event::new(14, EventKind::HandlerEnd, 0, 200, 0);
+        assert_eq!(handler.status(), Some(200));
+        let redirect = Event::new(15, EventKind::Redirect, 0, 307, 0);
+        assert_eq!(redirect.status(), Some(307));
+        let h3_head = Event::new(16, EventKind::H3HeadComplete, 1, 204, 0);
+        assert_eq!(h3_head.status(), Some(204));
+        assert_eq!(read.status(), None);
+    }
+
+    #[test]
+    fn alpn_codes_and_names_round_trip_including_h3() {
+        for (code, alpn, name) in [
+            (0u8, Alpn::Unknown, "unknown"),
+            (1, Alpn::Http11, "http/1.1"),
+            (2, Alpn::H2, "h2"),
+            (3, Alpn::H3, "h3"),
+        ] {
+            assert_eq!(alpn.code(), code);
+            assert_eq!(Alpn::from_code(code), Some(alpn));
+            assert_eq!(alpn.as_str(), name);
+        }
+        assert_eq!(Alpn::from_code(4), None);
+        assert_eq!(Alpn::from_name(Some(b"http/1.1")), Alpn::Http11);
+        assert_eq!(Alpn::from_name(Some(b"h2")), Alpn::H2);
+        assert_eq!(Alpn::from_name(Some(b"h3")), Alpn::H3);
+        assert_eq!(Alpn::from_name(Some(b"other")), Alpn::Unknown);
+        assert_eq!(Alpn::from_name(None), Alpn::Unknown);
     }
 }

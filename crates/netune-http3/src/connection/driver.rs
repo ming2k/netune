@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes, BytesMut};
-use netune_quic::owned::{RecvStream, SendStream};
+use netune_quic::{RecvStream, SendStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -14,8 +14,8 @@ use crate::proto::code::{error_code, frame_type, stream_type};
 use crate::proto::frame::{self, Frame};
 use crate::qpack::instructions::{decode_decoder_instruction, decode_encoder_instruction};
 
-use super::IncomingBi;
 use super::shared::{ControlCommand, H3ExtensionStream, Shared};
+use super::{IncomingBi, Role};
 
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
 
@@ -103,6 +103,7 @@ pub(crate) async fn drive(
     loop {
         tokio::select! {
             _ = &mut closed => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             datagram = datagram_connection.recv_datagram() => {
                 if let Ok(data) = datagram {
                     if !shared.datagrams_enabled() {
@@ -114,7 +115,14 @@ pub(crate) async fn drive(
                     }
                     let mut cursor = data.as_ref();
                     if let Ok(quarter) = crate::proto::varint::decode(&mut cursor) {
-                        shared.route_datagram(quarter.saturating_mul(4), Bytes::copy_from_slice(cursor));
+                        let Some(stream_id) = quarter.checked_mul(4) else {
+                            shared.set_error(
+                                error_code::H3_ID_ERROR,
+                                "HTTP/3 datagram Quarter Stream ID overflow",
+                            );
+                            break;
+                        };
+                        shared.route_datagram(stream_id, Bytes::copy_from_slice(cursor));
                     }
                 }
             }
@@ -128,59 +136,17 @@ pub(crate) async fn drive(
             }
             accepted = connection.accept_bi() => {
                 match accepted {
-                    Ok((send, mut recv)) => {
-                        let id = send.id();
-                        let mut prefix = bytes::Bytes::new();
-                        if let Some(signal) = shared.extension_bidi_signal() {
-                            match frame::read_varint_raw(&mut recv).await {
-                                Ok(Some((value, _raw))) if value == signal => {
-                                    let session_id = match frame::read_varint(&mut recv).await {
-                                        Ok(Some(session_id)) => session_id,
-                                        Ok(None) | Err(_) => break,
-                                    };
-                                    if !shared.extension_accepts(session_id) {
-                                        shared.set_error(
-                                            error_code::H3_ID_ERROR,
-                                            "invalid extension stream identifier",
-                                        );
-                                        break;
-                                    }
-                                    let Some(sender) = shared.extension_bidi_sender() else {
-                                        break;
-                                    };
-                                    let _ = sender.send(H3ExtensionStream::Bidi {
-                                        session_id,
-                                        send,
-                                        recv,
-                                    });
-                                    continue;
-                                }
-                                Ok(Some((_, raw))) => prefix = raw,
-                                Ok(None) | Err(_) => break,
-                            }
-                        }
-                        if let Some(incoming) = &incoming_tx {
-                            let accepted = IncomingBi {
-                                send,
-                                recv,
-                                id,
-                                prefix,
-                            };
-                            match incoming.try_send(accepted) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(mut rejected)) => {
-                                    rejected.send.reset(error_code::H3_REQUEST_REJECTED);
-                                    rejected.recv.stop(error_code::H3_REQUEST_REJECTED);
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            }
-                        } else {
-                            shared.set_error(
-                                error_code::H3_ID_ERROR,
-                                "server-initiated bidirectional stream without push support",
-                            );
-                            break;
-                        }
+                    Ok((send, recv)) => {
+                        // Never await peer bytes on the newly accepted bidi
+                        // stream inside the main driver loop: one stalled or
+                        // reset stream must not freeze or tear down the entire
+                        // HTTP/3 connection.
+                        tasks.spawn(handle_bidi_stream(
+                            shared.clone(),
+                            incoming_tx.clone(),
+                            send,
+                            recv,
+                        ));
                     }
                     Err(_) => break,
                 }
@@ -190,6 +156,68 @@ pub(crate) async fn drive(
 
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+}
+
+async fn handle_bidi_stream(
+    shared: Arc<Shared>,
+    incoming_tx: Option<mpsc::Sender<IncomingBi>>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
+    let id = send.id();
+    let mut prefix = Bytes::new();
+    if let Some(signal) = shared.extension_bidi_signal() {
+        match frame::read_varint_raw(&mut recv).await {
+            Ok(Some((value, _raw))) if value == signal => {
+                let session_id = match frame::read_varint(&mut recv).await {
+                    Ok(Some(session_id)) => session_id,
+                    Ok(None) | Err(_) => {
+                        send.reset(error_code::H3_STREAM_CREATION_ERROR);
+                        recv.stop(error_code::H3_STREAM_CREATION_ERROR);
+                        return;
+                    }
+                };
+                if !shared.extension_accepts(session_id) {
+                    shared.set_error(
+                        error_code::H3_ID_ERROR,
+                        "invalid extension stream identifier",
+                    );
+                    return;
+                }
+                if let Some(sender) = shared.extension_bidi_sender() {
+                    let _ = sender.send(H3ExtensionStream::Bidi {
+                        session_id,
+                        send,
+                        recv,
+                    });
+                }
+                return;
+            }
+            Ok(Some((_, raw))) => prefix = raw,
+            Ok(None) | Err(_) => {
+                send.reset(error_code::H3_REQUEST_CANCELLED);
+                recv.stop(error_code::H3_REQUEST_CANCELLED);
+                return;
+            }
+        }
+    }
+    if let Some(incoming) = incoming_tx {
+        let accepted = IncomingBi {
+            send,
+            recv,
+            id,
+            prefix,
+        };
+        if let Err(mpsc::error::TrySendError::Full(mut rejected)) = incoming.try_send(accepted) {
+            rejected.send.reset(error_code::H3_REQUEST_REJECTED);
+            rejected.recv.stop(error_code::H3_REQUEST_REJECTED);
+        }
+    } else {
+        shared.set_error(
+            error_code::H3_ID_ERROR,
+            "server-initiated bidirectional stream without push support",
+        );
+    }
 }
 
 async fn handle_uni_stream(shared: Arc<Shared>, mut recv: RecvStream) {
@@ -276,6 +304,7 @@ async fn handle_uni_stream(shared: Arc<Shared>, mut recv: RecvStream) {
 fn control_frame_error_code(error: &frame::FrameError) -> u64 {
     match error {
         frame::FrameError::Settings(_) => error_code::H3_SETTINGS_ERROR,
+        frame::FrameError::ReservedFrame(_) => error_code::H3_FRAME_UNEXPECTED,
         _ => error_code::H3_FRAME_ERROR,
     }
 }
@@ -331,11 +360,24 @@ async fn read_control(shared: Arc<Shared>, mut recv: RecvStream) {
             }
         };
         match frame {
-            Frame::GoAway(stream_id) => shared.set_goaway(stream_id),
+            Frame::GoAway(stream_id) => {
+                if shared.set_goaway(stream_id).is_err() {
+                    return;
+                }
+            }
             Frame::Settings(_) => {
                 shared.set_error(
                     error_code::H3_FRAME_UNEXPECTED,
                     "SETTINGS received more than once",
+                );
+                return;
+            }
+            Frame::MaxPushId(_) if shared.role() == Role::Client => {
+                // RFC 9114 §7.2.7: a client receiving MAX_PUSH_ID MUST treat it
+                // as a connection error of type H3_FRAME_UNEXPECTED.
+                shared.set_error(
+                    error_code::H3_FRAME_UNEXPECTED,
+                    "MAX_PUSH_ID received by client",
                 );
                 return;
             }

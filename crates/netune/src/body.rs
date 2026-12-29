@@ -176,9 +176,31 @@ impl Body {
                 });
             };
 
-            let mut decoded = Vec::new();
             let remaining = usize::try_from(self.max_decoded.saturating_sub(self.decoded))
                 .unwrap_or(usize::MAX);
+            if self.decoder.is_identity() {
+                if raw.len() > remaining {
+                    return Err(NetError::Decode(
+                        "decoded body exceeded the configured limit".into(),
+                    ));
+                }
+                self.count_decoded(raw.len())?;
+                if !self.started {
+                    self.recorder.mark(EventKind::BodyStart, 0, 0);
+                    self.started = true;
+                }
+                if !raw.is_empty() {
+                    self.recorder.mark(
+                        EventKind::ChunkBoundary,
+                        u32::try_from(raw.len()).unwrap_or(u32::MAX),
+                        0,
+                    );
+                    return Ok(Some(raw));
+                }
+                continue;
+            }
+
+            let mut decoded = Vec::new();
             self.decoder.push(&raw, &mut decoded, remaining)?;
             self.count_decoded(decoded.len())?;
             if !self.started {
@@ -186,8 +208,11 @@ impl Body {
                 self.started = true;
             }
             if !decoded.is_empty() {
-                self.recorder
-                    .mark(EventKind::ChunkBoundary, decoded.len() as u32, 0);
+                self.recorder.mark(
+                    EventKind::ChunkBoundary,
+                    u32::try_from(decoded.len()).unwrap_or(u32::MAX),
+                    0,
+                );
                 return Ok(Some(Bytes::from(decoded)));
             }
             // The decoder consumed the raw bytes without producing output (a
@@ -232,6 +257,7 @@ impl Body {
                 }
             }
         }
+        self.recorder.finish();
     }
 
     /// Drain the body.

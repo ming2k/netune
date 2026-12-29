@@ -2,23 +2,25 @@
 
 //! WebTransport session runtime over the owned H3/QUIC stack.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use http::header::ORIGIN;
 use http::uri::{Authority, Scheme};
+use netune_http3::proto::code::setting_id;
 use netune_http3::{
     Capsule, ExtendedConnectProtocol, H3Client, H3ExtensionStream, H3ResponseStream,
     H3ServerConnection, H3ServerStream, H3SettingsProfile,
 };
-use netune_quic::owned::{Connection as QuicConnection, RecvStream, SendStream};
+use netune_quic::{Connection as QuicConnection, RecvStream, SendStream};
 
 use crate::{
     ControlCapsule, SETTINGS_WT_ENABLED, SETTINGS_WT_ENABLED_DRAFT16, SETTINGS_WT_INITIAL_MAX_DATA,
     SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI, SETTINGS_WT_INITIAL_MAX_STREAMS_UNI, SessionId,
-    WT_STREAM_SIGNAL, WT_UNI_STREAM_TYPE, WebTransportError, WebTransportSettings,
-    WebTransportVersion, encode_bidi_header, encode_uni_header,
+    WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE, WT_STREAM_SIGNAL, WT_UNI_STREAM_TYPE,
+    WebTransportError, WebTransportSettings, WebTransportVersion, encode_bidi_header,
+    encode_uni_header,
 };
 
 /// A reliable bidirectional WebTransport stream (header already consumed).
@@ -69,19 +71,29 @@ impl WebTransportSendStream {
                 "stream was reset".to_string(),
             ));
         }
+        let len = data.len() as u64;
         {
             let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
             if flow.closed {
                 return Err(WebTransportError::SessionClosed("session closed".into()));
             }
-            if flow.sent_data + data.len() as u64 > flow.send_max_data {
+            let next = flow
+                .sent_data
+                .checked_add(len)
+                .ok_or_else(|| WebTransportError::FlowControl("WT_MAX_DATA overflow".into()))?;
+            if next > flow.send_max_data {
                 return Err(WebTransportError::FlowControl(
                     "WT_MAX_DATA exceeded".into(),
                 ));
             }
-            flow.sent_data += data.len() as u64;
+            flow.sent_data = next;
         }
-        self.inner.write_all(data).await.map_err(quic_error)
+        if let Err(error) = self.inner.write_all(data).await {
+            let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+            flow.sent_data = flow.sent_data.saturating_sub(len);
+            return Err(quic_error(error));
+        }
+        Ok(())
     }
     /// Cleanly finish the send side of the stream.
     pub async fn finish(&mut self) -> Result<(), WebTransportError> {
@@ -132,13 +144,14 @@ impl WebTransportRecvStream {
         let data = self.inner.read(max).await.map_err(quic_error)?;
         if let Some(data) = &data {
             let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
-            if flow.recv_data + data.len() as u64 > flow.recv_max_data {
+            let next = flow.recv_data.checked_add(data.len() as u64);
+            if next.is_none_or(|next| next > flow.recv_max_data) {
                 flow.closed = true;
                 return Err(WebTransportError::FlowControl(
                     "WT_MAX_DATA exceeded".into(),
                 ));
             }
-            flow.recv_data += data.len() as u64;
+            flow.recv_data = next.unwrap_or(u64::MAX);
         }
         Ok(data)
     }
@@ -234,9 +247,23 @@ pub enum OriginPolicy {
     Allowlist(Vec<WebTransportOrigin>),
 }
 
-/// A WebTransport client endpoint over one H3 connection.
-type Routes = Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<H3ExtensionStream>>>>;
+const MAX_SESSION_EVENT_QUEUE: usize = 128;
+
+type Routes = Arc<Mutex<HashMap<u64, tokio::sync::mpsc::Sender<H3ExtensionStream>>>>;
+type ClosedSessions = Arc<Mutex<HashSet<u64>>>;
 type Pending = Arc<Mutex<HashMap<u64, VecDeque<H3ExtensionStream>>>>;
+
+/// Shared drop-guard keeping the extension-stream router alive while either
+/// the client/server endpoint OR any `WebTransportSession` still exists.
+struct RouterGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RouterGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
 
 /// A WebTransport client endpoint over one H3 connection.
 pub struct WebTransportClient {
@@ -245,8 +272,9 @@ pub struct WebTransportClient {
     peer: WebTransportSettings,
     version: WebTransportVersion,
     routes: Routes,
+    closed_sessions: ClosedSessions,
     pending: Pending,
-    router: tokio::task::JoinHandle<()>,
+    router: Arc<RouterGuard>,
 }
 
 impl WebTransportClient {
@@ -274,7 +302,7 @@ impl WebTransportClient {
         h3.wait_settings().await;
         if !h3
             .quic_connection()
-            .is_some_and(netune_quic::owned::Connection::peer_reset_stream_at)
+            .is_some_and(netune_quic::Connection::peer_reset_stream_at)
         {
             return Err(WebTransportError::Settings(
                 "peer did not advertise reset_stream_at".to_string(),
@@ -284,26 +312,40 @@ impl WebTransportClient {
             h3.peer_setting(SETTINGS_WT_ENABLED),
             h3.peer_setting(SETTINGS_WT_ENABLED_DRAFT16),
         )?;
-        if h3.peer_setting(0x33).unwrap_or(0) != 1 || h3.peer_setting(0x08).unwrap_or(0) != 1 {
+        if h3.peer_setting(setting_id::H3_DATAGRAM).unwrap_or(0) != 1
+            || h3
+                .peer_setting(setting_id::ENABLE_CONNECT_PROTOCOL)
+                .unwrap_or(0)
+                != 1
+        {
             return Err(WebTransportError::Settings(
                 "peer lacks H3 datagram or extended CONNECT support".to_string(),
             ));
         }
-        let peer = peer_settings(&h3)?;
+        let peer = peer_settings(&h3, false)?;
         let events = h3.enable_stream_extension_with_validator(
             vec![WT_UNI_STREAM_TYPE],
             WT_STREAM_SIGNAL,
             |session_id| SessionId::new(session_id).is_ok(),
         );
         let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
+        let closed_sessions: ClosedSessions = Arc::new(Mutex::new(HashSet::new()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let router = spawn_router(events, routes.clone(), pending.clone());
+        let router = Arc::new(RouterGuard {
+            handle: spawn_router(
+                events,
+                routes.clone(),
+                closed_sessions.clone(),
+                pending.clone(),
+            ),
+        });
         Ok(Self {
             h3,
             settings,
             peer,
             version,
             routes,
+            closed_sessions,
             pending,
             router,
         })
@@ -332,24 +374,25 @@ impl WebTransportClient {
             )));
         }
         let id = SessionId::new(response.id())?;
-        let events = self.register_session(id)?;
+        let events = self.register_session(id);
         Ok(WebTransportSession {
             id,
             transport: SessionTransport::Client(Box::new(response)),
             events,
-            pending: VecDeque::new(),
+            pending_bidi: VecDeque::new(),
+            pending_uni: VecDeque::new(),
             settings: self.settings,
             peer: self.peer,
             version: self.version,
             flow: initial_flow(self.settings, self.peer),
+            routes: self.routes.clone(),
+            closed_sessions: self.closed_sessions.clone(),
+            _router: self.router.clone(),
         })
     }
 
-    fn register_session(
-        &self,
-        id: SessionId,
-    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<H3ExtensionStream>, WebTransportError> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    fn register_session(&self, id: SessionId) -> tokio::sync::mpsc::Receiver<H3ExtensionStream> {
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_SESSION_EVENT_QUEUE);
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -361,16 +404,14 @@ impl WebTransportClient {
             .remove(&id.get())
         {
             while let Some(event) = pending.pop_front() {
-                let _ = tx.send(event);
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(overflow)) =
+                    tx.try_send(event)
+                {
+                    reset_extension_stream(overflow, WT_BUFFERED_STREAM_REJECTED);
+                }
             }
         }
-        Ok(rx)
-    }
-}
-
-impl Drop for WebTransportClient {
-    fn drop(&mut self) {
-        self.router.abort();
+        rx
     }
 }
 
@@ -382,8 +423,9 @@ pub struct WebTransportServer {
     version: WebTransportVersion,
     origin_policy: OriginPolicy,
     routes: Routes,
+    closed_sessions: ClosedSessions,
     pending: Pending,
-    router: tokio::task::JoinHandle<()>,
+    router: Arc<RouterGuard>,
 }
 
 impl WebTransportServer {
@@ -408,16 +450,24 @@ impl WebTransportServer {
             ));
         }
         // draft-ietf-webtrans-http3-17 Section 3.1: SETTINGS_WT_ENABLED has no
-        // meaning when sent by a client; a server MUST ignore it.
-        let peer = peer_settings(&h3)?;
+        // meaning when sent by a client; a server MUST ignore it (`ignore_enabled = true`).
+        let peer = peer_settings(&h3, true)?;
         let events = h3.enable_stream_extension_with_validator(
             vec![WT_UNI_STREAM_TYPE],
             WT_STREAM_SIGNAL,
             |session_id| SessionId::new(session_id).is_ok(),
         );
         let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
+        let closed_sessions: ClosedSessions = Arc::new(Mutex::new(HashSet::new()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let router = spawn_router(events, routes.clone(), pending.clone());
+        let router = Arc::new(RouterGuard {
+            handle: spawn_router(
+                events,
+                routes.clone(),
+                closed_sessions.clone(),
+                pending.clone(),
+            ),
+        });
         Ok(Self {
             h3,
             settings,
@@ -428,6 +478,7 @@ impl WebTransportServer {
             version: WebTransportVersion::Draft17,
             origin_policy: OriginPolicy::default(),
             routes,
+            closed_sessions,
             pending,
             router,
         })
@@ -485,7 +536,7 @@ impl WebTransportServer {
                 .map_err(|error| WebTransportError::Http(error.to_string()))?;
             stream.send_response(response).await.map_err(http3_error)?;
             let id = SessionId::new(stream.id())?;
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = tokio::sync::mpsc::channel(MAX_SESSION_EVENT_QUEUE);
             self.routes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -497,34 +548,49 @@ impl WebTransportServer {
                 .remove(&id.get())
             {
                 while let Some(event) = pending.pop_front() {
-                    let _ = tx.send(event);
+                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(overflow)) =
+                        tx.try_send(event)
+                    {
+                        reset_extension_stream(overflow, WT_BUFFERED_STREAM_REJECTED);
+                    }
                 }
             }
             return Ok(Some(WebTransportSession {
                 id,
                 transport: SessionTransport::Server(Box::new(stream)),
                 events: rx,
-                pending: VecDeque::new(),
+                pending_bidi: VecDeque::new(),
+                pending_uni: VecDeque::new(),
                 settings: self.settings,
                 peer: self.peer,
                 version: self.version,
                 flow: initial_flow(self.settings, self.peer),
+                routes: self.routes.clone(),
+                closed_sessions: self.closed_sessions.clone(),
+                _router: self.router.clone(),
             }));
         }
     }
 }
 
-impl Drop for WebTransportServer {
-    fn drop(&mut self) {
-        self.router.abort();
+const MAX_PENDING_EXTENSION_STREAMS: usize = 64;
+
+fn reset_extension_stream(event: H3ExtensionStream, code: u64) {
+    match event {
+        H3ExtensionStream::Uni { mut recv, .. } => recv.stop(code),
+        H3ExtensionStream::Bidi {
+            mut send, mut recv, ..
+        } => {
+            send.reset(code);
+            recv.stop(code);
+        }
     }
 }
-
-const MAX_PENDING_EXTENSION_STREAMS: usize = 64;
 
 fn spawn_router(
     mut events: tokio::sync::mpsc::UnboundedReceiver<H3ExtensionStream>,
     routes: Routes,
+    closed_sessions: ClosedSessions,
     pending: Pending,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -539,7 +605,25 @@ fn spawn_router(
                 .get(&session_id)
                 .cloned();
             if let Some(sender) = sender {
-                let _ = sender.send(event);
+                match sender.try_send(event) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(overflow)) => {
+                        reset_extension_stream(overflow, WT_BUFFERED_STREAM_REJECTED);
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(closed_ev)) => {
+                        routes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&session_id);
+                        reset_extension_stream(closed_ev, WT_SESSION_GONE);
+                    }
+                }
+            } else if closed_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&session_id)
+            {
+                reset_extension_stream(event, WT_SESSION_GONE);
             } else {
                 let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
                 let total = pending.values().map(VecDeque::len).sum::<usize>();
@@ -547,7 +631,11 @@ fn spawn_router(
                     let queue = pending.entry(session_id).or_default();
                     if queue.len() < 32 {
                         queue.push_back(event);
+                    } else {
+                        reset_extension_stream(event, WT_BUFFERED_STREAM_REJECTED);
                     }
+                } else {
+                    reset_extension_stream(event, WT_BUFFERED_STREAM_REJECTED);
                 }
             }
         }
@@ -563,15 +651,38 @@ enum SessionTransport {
 pub struct WebTransportSession {
     id: SessionId,
     transport: SessionTransport,
-    events: tokio::sync::mpsc::UnboundedReceiver<H3ExtensionStream>,
-    pending: VecDeque<H3ExtensionStream>,
+    events: tokio::sync::mpsc::Receiver<H3ExtensionStream>,
+    pending_bidi: VecDeque<(SendStream, RecvStream)>,
+    pending_uni: VecDeque<RecvStream>,
     settings: WebTransportSettings,
     peer: WebTransportSettings,
     version: WebTransportVersion,
     flow: Arc<Mutex<FlowState>>,
+    routes: Routes,
+    closed_sessions: ClosedSessions,
+    _router: Arc<RouterGuard>,
+}
+
+impl Drop for WebTransportSession {
+    fn drop(&mut self) {
+        self.unregister_route();
+    }
 }
 
 impl WebTransportSession {
+    fn unregister_route(&self) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id.get());
+        let mut closed = self
+            .closed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if closed.len() < 4096 {
+            closed.insert(self.id.get());
+        }
+    }
     /// Return the session's [`SessionId`].
     pub fn id(&self) -> SessionId {
         self.id
@@ -619,10 +730,21 @@ impl WebTransportSession {
             }
             flow.opened_bidi += 1;
         }
-        let (mut send, recv) = self.quic().open_bi().await.map_err(quic_error)?;
+        let (mut send, recv) = match self.quic().open_bi().await {
+            Ok(pair) => pair,
+            Err(error) => {
+                let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+                flow.opened_bidi = flow.opened_bidi.saturating_sub(1);
+                return Err(quic_error(error));
+            }
+        };
         let mut header = bytes::BytesMut::new();
         encode_bidi_header(self.id, &mut header)?;
-        send.write_all(&header).await.map_err(quic_error)?;
+        if let Err(error) = send.write_all(&header).await {
+            let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+            flow.opened_bidi = flow.opened_bidi.saturating_sub(1);
+            return Err(quic_error(error));
+        }
         Ok(WebTransportBidi {
             send: WebTransportSendStream {
                 inner: send,
@@ -656,10 +778,21 @@ impl WebTransportSession {
             }
             flow.opened_uni += 1;
         }
-        let mut send = self.quic().open_uni().await.map_err(quic_error)?;
+        let mut send = match self.quic().open_uni().await {
+            Ok(send) => send,
+            Err(error) => {
+                let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+                flow.opened_uni = flow.opened_uni.saturating_sub(1);
+                return Err(quic_error(error));
+            }
+        };
         let mut header = bytes::BytesMut::new();
         encode_uni_header(self.id, &mut header)?;
-        send.write_all(&header).await.map_err(quic_error)?;
+        if let Err(error) = send.write_all(&header).await {
+            let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+            flow.opened_uni = flow.opened_uni.saturating_sub(1);
+            return Err(quic_error(error));
+        }
         Ok(WebTransportSendStream {
             inner: send,
             flow: self.flow.clone(),
@@ -673,39 +806,48 @@ impl WebTransportSession {
         if self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed {
             return Err(WebTransportError::SessionClosed("session closed".into()));
         }
-        loop {
-            match self.next_event().await? {
+        let (send, recv) = loop {
+            if let Some(pair) = self.pending_bidi.pop_front() {
+                break pair;
+            }
+            match self.recv_event().await? {
                 H3ExtensionStream::Bidi {
                     session_id,
                     send,
                     recv,
-                } if session_id == self.id.get() => {
-                    {
-                        let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
-                        if flow.accepted_bidi >= flow.recv_max_bidi {
-                            flow.closed = true;
-                            return Err(WebTransportError::FlowControl(
-                                "incoming WT_MAX_STREAMS(bidi) exceeded".into(),
-                            ));
-                        }
-                        flow.accepted_bidi += 1;
-                    }
-                    return Ok(WebTransportBidi {
-                        send: WebTransportSendStream {
-                            inner: send,
-                            flow: self.flow.clone(),
-                            header_len: 0,
-                            reset: false,
-                        },
-                        recv: WebTransportRecvStream {
-                            inner: recv,
-                            flow: self.flow.clone(),
-                        },
-                    });
+                } if session_id == self.id.get() => break (send, recv),
+                H3ExtensionStream::Uni {
+                    stream_type,
+                    session_id,
+                    recv,
+                } if stream_type == WT_UNI_STREAM_TYPE && session_id == self.id.get() => {
+                    self.pending_uni.push_back(recv);
                 }
-                event => self.pending.push_back(event),
+                other => reset_extension_stream(other, WT_SESSION_GONE),
             }
+        };
+        {
+            let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+            if flow.accepted_bidi >= flow.recv_max_bidi {
+                flow.closed = true;
+                return Err(WebTransportError::FlowControl(
+                    "incoming WT_MAX_STREAMS(bidi) exceeded".into(),
+                ));
+            }
+            flow.accepted_bidi += 1;
         }
+        Ok(WebTransportBidi {
+            send: WebTransportSendStream {
+                inner: send,
+                flow: self.flow.clone(),
+                header_len: 0,
+                reset: false,
+            },
+            recv: WebTransportRecvStream {
+                inner: recv,
+                flow: self.flow.clone(),
+            },
+        })
     }
 
     /// Accept the next incoming unidirectional WebTransport stream for this session.
@@ -713,37 +855,45 @@ impl WebTransportSession {
         if self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed {
             return Err(WebTransportError::SessionClosed("session closed".into()));
         }
-        loop {
-            match self.next_event().await? {
+        let recv = loop {
+            if let Some(recv) = self.pending_uni.pop_front() {
+                break recv;
+            }
+            match self.recv_event().await? {
                 H3ExtensionStream::Uni {
                     stream_type,
                     session_id,
                     recv,
                 } if stream_type == WT_UNI_STREAM_TYPE && session_id == self.id.get() => {
-                    {
-                        let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
-                        if flow.accepted_uni >= flow.recv_max_uni {
-                            flow.closed = true;
-                            return Err(WebTransportError::FlowControl(
-                                "incoming WT_MAX_STREAMS(uni) exceeded".into(),
-                            ));
-                        }
-                        flow.accepted_uni += 1;
-                    }
-                    return Ok(WebTransportRecvStream {
-                        inner: recv,
-                        flow: self.flow.clone(),
-                    });
+                    break recv;
                 }
-                event => self.pending.push_back(event),
+                H3ExtensionStream::Bidi {
+                    session_id,
+                    send,
+                    recv,
+                } if session_id == self.id.get() => {
+                    self.pending_bidi.push_back((send, recv));
+                }
+                other => reset_extension_stream(other, WT_SESSION_GONE),
             }
+        };
+        {
+            let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+            if flow.accepted_uni >= flow.recv_max_uni {
+                flow.closed = true;
+                return Err(WebTransportError::FlowControl(
+                    "incoming WT_MAX_STREAMS(uni) exceeded".into(),
+                ));
+            }
+            flow.accepted_uni += 1;
         }
+        Ok(WebTransportRecvStream {
+            inner: recv,
+            flow: self.flow.clone(),
+        })
     }
 
-    async fn next_event(&mut self) -> Result<H3ExtensionStream, WebTransportError> {
-        if let Some(event) = self.pending.pop_front() {
-            return Ok(event);
-        }
+    async fn recv_event(&mut self) -> Result<H3ExtensionStream, WebTransportError> {
         self.events
             .recv()
             .await
@@ -778,12 +928,35 @@ impl WebTransportSession {
     }
 
     /// Encode and send a [`ControlCapsule`] on the session's control stream.
+    ///
+    /// Sending `MaxData` or `MaxStreams` updates the corresponding local
+    /// receive flow-control limits monotonically.
     pub async fn send_control(
         &mut self,
-        capsule: &ControlCapsule,
+        control: &ControlCapsule,
     ) -> Result<(), WebTransportError> {
-        let capsule = capsule.to_capsule()?;
-        self.send_capsule(&capsule).await
+        let capsule = control.to_capsule()?;
+        self.send_capsule(&capsule).await?;
+        let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
+        match control {
+            ControlCapsule::MaxData(maximum) => {
+                flow.recv_max_data = flow.recv_max_data.max(*maximum);
+            }
+            ControlCapsule::MaxStreams {
+                bidi: true,
+                maximum,
+            } => {
+                flow.recv_max_bidi = flow.recv_max_bidi.max(*maximum);
+            }
+            ControlCapsule::MaxStreams {
+                bidi: false,
+                maximum,
+            } => {
+                flow.recv_max_uni = flow.recv_max_uni.max(*maximum);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Send a raw HTTP/3 [`Capsule`] on the session's control stream.
@@ -801,28 +974,38 @@ impl WebTransportSession {
         }
     }
 
-    /// Read and process the next capsule from the session stream, returning `None` on EOF or unknown capsule kinds.
+    /// Read and process the next known control capsule from the session stream,
+    /// skipping unknown extension capsules per RFC 9297 §3.2 and returning `None`
+    /// only on clean stream EOF.
     pub async fn next_control(&mut self) -> Result<Option<ControlCapsule>, WebTransportError> {
         if self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed {
             return Err(WebTransportError::SessionClosed("session closed".into()));
         }
-        let capsule = match &mut self.transport {
-            SessionTransport::Client(stream) => stream.next_capsule().await.map_err(http3_error)?,
-            SessionTransport::Server(stream) => stream.next_capsule().await.map_err(http3_error)?,
-        };
-        let Some(capsule) = capsule else {
-            return Ok(None);
-        };
-        let parsed = match ControlCapsule::from_capsule(&capsule) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
-                return Err(error);
-            }
-        };
-        if let Some(control) = &parsed {
+        loop {
+            let capsule = match &mut self.transport {
+                SessionTransport::Client(stream) => {
+                    stream.next_capsule().await.map_err(http3_error)?
+                }
+                SessionTransport::Server(stream) => {
+                    stream.next_capsule().await.map_err(http3_error)?
+                }
+            };
+            let Some(capsule) = capsule else {
+                return Ok(None);
+            };
+            let parsed = match ControlCapsule::from_capsule(&capsule) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+                    return Err(error);
+                }
+            };
+            let Some(control) = parsed else {
+                // RFC 9297 §3.2: endpoints MUST ignore unknown capsule types.
+                continue;
+            };
             let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
-            match control {
+            match &control {
                 ControlCapsule::MaxData(maximum) => {
                     if *maximum <= flow.send_max_data {
                         flow.closed = true;
@@ -863,8 +1046,8 @@ impl WebTransportSession {
                 }
                 _ => {}
             }
+            return Ok(Some(control));
         }
-        Ok(parsed)
     }
 
     /// Send a `WT_CLOSE_SESSION` capsule, finish the session stream, and mark the session closed.
@@ -881,6 +1064,8 @@ impl WebTransportSession {
         let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
         flow.closed = true;
         flow.draining = false;
+        drop(flow);
+        self.unregister_route();
         Ok(())
     }
 
@@ -979,10 +1164,19 @@ impl PeerSettingsSource for H3ServerConnection {
     }
 }
 
-fn peer_settings<T: PeerSettingsSource>(h3: &T) -> Result<WebTransportSettings, WebTransportError> {
+fn peer_settings<T: PeerSettingsSource>(
+    h3: &T,
+    ignore_enabled: bool,
+) -> Result<WebTransportSettings, WebTransportError> {
     let mut extra = Vec::new();
+    if !ignore_enabled {
+        for id in [SETTINGS_WT_ENABLED, SETTINGS_WT_ENABLED_DRAFT16] {
+            if let Some(value) = h3.peer_setting(id) {
+                extra.push((id, value));
+            }
+        }
+    }
     for id in [
-        SETTINGS_WT_ENABLED,
         SETTINGS_WT_INITIAL_MAX_STREAMS_UNI,
         SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI,
         SETTINGS_WT_INITIAL_MAX_DATA,

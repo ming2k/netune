@@ -111,6 +111,11 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 fn is_public_v4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
     let [a, b, c, _d] = octets;
+    // "This host on this network" (0.0.0.0/8, RFC 6890). `is_unspecified()`
+    // matches only 0.0.0.0, whereas hosts like Linux route 0.0.0.0/8 locally.
+    if a == 0 {
+        return false;
+    }
     // Cloud instance-metadata endpoint (AWS/Azure/GCP): link-local 169.254.169.254
     if octets == [169, 254, 169, 254] {
         return false;
@@ -118,7 +123,6 @@ fn is_public_v4(v4: Ipv4Addr) -> bool {
     if v4.is_loopback()        // 127.0.0.0/8
         || v4.is_private()     // 10/8, 172.16/12, 192.168/16
         || v4.is_link_local()  // 169.254/16
-        || v4.is_unspecified() // 0.0.0.0
         || v4.is_broadcast()   // 255.255.255.255
         || v4.is_multicast()
     // 224.0.0.0/4
@@ -167,20 +171,23 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
     if (seg0 & 0xffc0) == 0xfe80 {
         return false;
     }
+    // Deprecated site-local fec0::/10 (RFC 3879)
+    if (seg0 & 0xffc0) == 0xfec0 {
+        return false;
+    }
     // IPv4-mapped IPv6 (::ffff:x.x.x.x)
     if let Some(v4) = v6.to_ipv4_mapped() {
         return is_public_v4(v4);
+    }
+    // IPv4-translated ::ffff:0:0:0/96 (SIIT, RFC 2765 / RFC 6890): not
+    // globally reachable regardless of the embedded IPv4 address.
+    if segments[..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0 {
+        return false;
     }
     // IPv4-compatible ::/96 (deprecated by RFC 4291). It embeds an IPv4
     // address in the low 32 bits and is not globally routable.
     if segments[..6].iter().all(|segment| *segment == 0) {
         return false;
-    }
-    // 6to4 2002::/16 (RFC 3056) embeds an IPv4 address in bits 16..48. It is
-    // only as public as the address it embeds, so a 6to4 form of loopback or
-    // RFC 1918 space must not slip past the predicate.
-    if seg0 == 0x2002 {
-        return is_public_v4(embedded_v4(segments[1], segments[2]));
     }
     // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) embeds IPv4 in the low
     // 32 bits. The local-use prefix 64:ff9b:1::/48 (RFC 8215) is not global.
@@ -192,6 +199,26 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
         // unassigned; neither is globally routable.
         return false;
     }
+    // Discard-only 100::/64 (RFC 6666).
+    if seg0 == 0x0100 && segments[1..4].iter().all(|segment| *segment == 0) {
+        return false;
+    }
+    // Segment-routing SIDs 5f00::/16 (RFC 9602) are not global unicast.
+    if seg0 == 0x5f00 {
+        return false;
+    }
+    // Outside the two transition prefixes handled above, only IANA Global
+    // Unicast 2000::/3 (RFC 4291) is globally routable; all other space is
+    // reserved or unassigned.
+    if (seg0 & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 6to4 2002::/16 (RFC 3056) embeds an IPv4 address in bits 16..48. It is
+    // only as public as the address it embeds, so a 6to4 form of loopback or
+    // RFC 1918 space must not slip past the predicate.
+    if seg0 == 0x2002 {
+        return is_public_v4(embedded_v4(segments[1], segments[2]));
+    }
     // Teredo 2001::/32 and the rest of the IETF protocol-assignment block
     // 2001::/23 (including benchmarking and ORCHID) are not public unicast.
     if seg0 == 0x2001 && segments[1] <= 0x01ff {
@@ -202,14 +229,6 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
         return false;
     }
     if (seg0 & 0xfff0) == 0x3ff0 {
-        return false;
-    }
-    // Discard-only 100::/64 (RFC 6666).
-    if seg0 == 0x0100 && segments[1..4].iter().all(|segment| *segment == 0) {
-        return false;
-    }
-    // Segment-routing SIDs 5f00::/16 (RFC 9602) are not global unicast.
-    if seg0 == 0x5f00 {
         return false;
     }
     true
@@ -230,6 +249,9 @@ mod tests {
     #[test]
     fn non_public_v4_classes_are_refused() {
         for s in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
             "127.0.0.1",
             "10.0.0.1",
             "172.16.0.1",
@@ -237,7 +259,6 @@ mod tests {
             "169.254.169.254",
             "169.254.0.1",
             "100.64.0.1",
-            "0.0.0.0",
             "255.255.255.255",
             "198.18.0.1",
             "198.51.100.1",
@@ -256,6 +277,8 @@ mod tests {
         for s in [
             "::1",
             "fe80::1",
+            "fec0::1",
+            "feff::1",
             "fc00::1",
             "fd00::1",
             "::",
@@ -268,11 +291,24 @@ mod tests {
             "5f00::1",
             "64:ff9b:1::1",
             "::127.0.0.1",
+            "::8.8.8.8",
+            // IPv4-translated ::ffff:0:0:0/96 (RFC 2765 / RFC 6890).
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:8.8.8.8",
+            "::ffff:0:0:0",
+            // Unallocated / reserved ranges outside global unicast 2000::/3.
+            "0200::1",
+            "4000::1",
+            "8000::1",
+            "c000::1",
+            "fe00::1",
             // Transition forms that embed a non-public IPv4 address.
             "2002:7f00:1::1",
             "2002:0a00:1::1",
+            "2002:0000:0001::1",
             "64:ff9b::7f00:1",
             "64:ff9b::a00:1",
+            "64:ff9b::1",
         ] {
             assert!(!is_public_ip(ip(s)), "{s} must not be public");
         }
@@ -287,6 +323,8 @@ mod tests {
 
     #[test]
     fn ipv4_mapped_v6_inherits_the_v4_verdict() {
+        assert!(!is_public_ip(ip("::ffff:0.0.0.1")));
+        assert!(!is_public_ip(ip("::ffff:0.255.255.255")));
         assert!(!is_public_ip(ip("::ffff:127.0.0.1")));
         assert!(!is_public_ip(ip("::ffff:169.254.169.254")));
         assert!(is_public_ip(ip("::ffff:8.8.8.8")));
@@ -299,6 +337,7 @@ mod tests {
             "1.1.1.1",
             "93.184.216.34",
             "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
         ] {
             assert!(is_public_ip(ip(s)), "{s} must be public");
         }

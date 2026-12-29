@@ -20,9 +20,8 @@
 //! direction), but an *egress* attempt is one request by definition here.
 
 use bytes::Bytes;
-use http::Method;
 
-use crate::connection::{H2Connection, LocalSettings, Role};
+use crate::connection::{H2Connection, LocalSettings};
 use crate::error::H2Error;
 use crate::fingerprint::{H2ConnectionProfile, H2Fingerprint, H2RequestProfile};
 use crate::frame::Frame;
@@ -30,6 +29,88 @@ use crate::frame::Frame;
 pub mod session;
 
 pub use session::{H2ClientSession, H2HeadFuture, H2RequestSender, H2StreamPermit, H2StreamReader};
+
+/// Maximum number of `1xx` informational response header blocks accepted before
+/// a final response on a single stream.
+pub(crate) const MAX_INTERIM_RESPONSES: u8 = 16;
+
+/// Borrowed HTTP/2 request head and per-request framing profile.
+///
+/// Groups the pseudo-headers, regular headers, transport-stamping provenance,
+/// and per-request header ordering policy into one value passed to
+/// [`H2ClientSession::open_request`] and
+/// [`H2ClientConnection::start_request_with_profile`].
+#[derive(Debug, Clone, Copy)]
+pub struct H2RequestHead<'a, S: AsRef<str> = &'static str> {
+    /// HTTP request method (`:method`).
+    pub method: &'a str,
+    /// Target authority (`:authority`).
+    pub authority: &'a str,
+    /// URI scheme (`:scheme`, typically `"https"` or `"http"`).
+    pub scheme: &'a str,
+    /// Request target path and query (`:path`).
+    pub path: &'a str,
+    /// Regular (non-pseudo) request headers as `(name, value)` pairs.
+    pub extra_headers: &'a [(String, String)],
+    /// Header names stamped by the transport layer (pinned into the profile's
+    /// transport tail under [`crate::RegularHeaderOrder::GoMapRandom`]).
+    pub transport_stamped: &'a [S],
+    /// Per-request pseudo-header and regular-header ordering profile.
+    pub request_profile: &'a H2RequestProfile,
+}
+
+impl<'a> H2RequestHead<'a, &'static str> {
+    /// Construct a request head with no extra headers and the default
+    /// transport-stamped header set.
+    #[must_use]
+    pub const fn new(
+        method: &'a str,
+        authority: &'a str,
+        scheme: &'a str,
+        path: &'a str,
+        request_profile: &'a H2RequestProfile,
+    ) -> Self {
+        Self {
+            method,
+            authority,
+            scheme,
+            path,
+            extra_headers: &[],
+            transport_stamped: crate::fingerprint::GO_TRANSPORT_TAIL,
+            request_profile,
+        }
+    }
+}
+
+impl<'a, S: AsRef<str>> H2RequestHead<'a, S> {
+    /// Attach regular request headers.
+    #[must_use]
+    pub const fn with_headers(mut self, extra_headers: &'a [(String, String)]) -> Self {
+        self.extra_headers = extra_headers;
+        self
+    }
+
+    /// Override the explicit set of transport-stamped header names.
+    ///
+    /// Headers named here that belong to the profile's transport tail are pinned
+    /// into that tail; same-named headers set by the application remain ordinary
+    /// entries (see [`H2RequestProfile::order_regular_headers`]).
+    #[must_use]
+    pub const fn with_transport_stamped<T: AsRef<str>>(
+        self,
+        transport_stamped: &'a [T],
+    ) -> H2RequestHead<'a, T> {
+        H2RequestHead {
+            method: self.method,
+            authority: self.authority,
+            scheme: self.scheme,
+            path: self.path,
+            extra_headers: self.extra_headers,
+            transport_stamped,
+            request_profile: self.request_profile,
+        }
+    }
+}
 
 /// A parsed HTTP/2 response.
 #[derive(Debug, Clone)]
@@ -295,50 +376,29 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
         body: Option<&[u8]>,
     ) -> Result<u32, H2Error> {
         let profile = self.request_profile;
-        self.start_request_with_profile(
-            method,
-            authority,
-            scheme,
-            path,
-            extra_headers,
-            body,
-            &profile,
-        )
-        .await
+        let head = H2RequestHead::new(method, authority, scheme, path, &profile)
+            .with_headers(extra_headers);
+        self.start_request_with_profile(head, body).await
     }
 
-    /// Write one request using an explicit request-header profile.
+    /// Write one request using an explicit request head and per-request profile.
     ///
     /// This is the per-exchange override: the connection profile and the socket
-    /// do not change, only the pseudo-header order in this HEADERS block.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn start_request_with_profile(
+    /// do not change, only the pseudo-header and regular-header order in this
+    /// `HEADERS` block.
+    pub async fn start_request_with_profile<S: AsRef<str>>(
         &mut self,
-        method: &str,
-        authority: &str,
-        scheme: &str,
-        path: &str,
-        extra_headers: &[(String, String)],
+        head: H2RequestHead<'_, S>,
         body: Option<&[u8]>,
-        request_profile: &H2RequestProfile,
     ) -> Result<u32, H2Error> {
         let stream_id = self
             .connection
             .allocate_stream_id()
             .ok_or_else(|| H2Error::Protocol("no stream id remains on this connection".into()))?;
 
-        // Direct connection calls carry no provenance: every transport-tail
-        // header is treated as transport-stamped, as for a caller composing
-        // its head explicitly.
         let block = encode_request_headers(
             &mut self.connection,
-            method,
-            authority,
-            scheme,
-            path,
-            extra_headers,
-            crate::fingerprint::GO_TRANSPORT_TAIL,
-            request_profile,
+            &head,
             self.header_order_seed,
             stream_id,
         );
@@ -356,13 +416,18 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
         Ok(stream_id)
     }
 
-    /// Read frames until the response head for `stream_id` arrives.
+    /// Read frames until the final (non-`1xx`) response head for `stream_id` arrives.
+    ///
+    /// Up to 16 informational `1xx` header blocks are skipped transparently; an
+    /// informational response that sets `END_STREAM` or exceeds that bound is a
+    /// protocol error.
     ///
     /// # Errors
     ///
     /// A transport error, a protocol error, a stream reset, or a `GOAWAY` that
     /// does not cover this stream.
     pub async fn read_response_head(&mut self, stream_id: u32) -> Result<H2ResponseHead, H2Error> {
+        let mut interim_responses: u8 = 0;
         loop {
             let frame = self.connection.read_frame().await?;
             match frame {
@@ -374,11 +439,25 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
                 } if id == stream_id => {
                     let block = self
                         .connection
-                        .read_header_block(header_block, end_headers)
+                        .read_header_block(stream_id, header_block, end_headers)
                         .await?;
                     let limit = self.connection.local.max_header_list_size as usize;
                     let fields = self.connection.decoder().decode_with_limit(&block, limit)?;
-                    let (status, headers) = split_response(fields);
+                    let (status, headers) = split_response(fields)?;
+                    if (100..200).contains(&status) {
+                        if end_stream {
+                            return Err(H2Error::Protocol(
+                                "informational 1xx response cannot end the stream".into(),
+                            ));
+                        }
+                        interim_responses = interim_responses.saturating_add(1);
+                        if interim_responses > MAX_INTERIM_RESPONSES {
+                            return Err(H2Error::Protocol(format!(
+                                "exceeded {MAX_INTERIM_RESPONSES} informational 1xx responses"
+                            )));
+                        }
+                        continue;
+                    }
                     return Ok(H2ResponseHead {
                         status,
                         headers,
@@ -569,13 +648,18 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
                 } if id == stream_id => {
                     let block = self
                         .connection
-                        .read_header_block(header_block, end_headers)
+                        .read_header_block(stream_id, header_block, end_headers)
                         .await?;
                     let limit = self.connection.local.max_header_list_size as usize;
                     let fields = self.connection.decoder().decode_with_limit(&block, limit)?;
                     if !end_stream {
                         return Err(H2Error::Protocol(
                             "a response trailer block must end the stream".into(),
+                        ));
+                    }
+                    if fields.iter().any(|(name, _)| name.starts_with(':')) {
+                        return Err(H2Error::Protocol(
+                            "response trailers must not contain pseudo-headers".into(),
                         ));
                     }
                     self.return_credit(stream_id, unacked, stream_recv_window, true)
@@ -688,66 +772,79 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> H2ClientConnection
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_request_headers<
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     S: AsRef<str>,
 >(
     connection: &mut H2Connection<T>,
-    method: &str,
-    authority: &str,
-    scheme: &str,
-    path: &str,
-    extra_headers: &[(String, String)],
-    transport_stamped: &[S],
-    request_profile: &H2RequestProfile,
+    head: &H2RequestHead<'_, S>,
     header_order_seed: u64,
     stream_id: u32,
 ) -> Bytes {
-    let pseudo = [
-        (":method", method),
-        (":authority", authority),
-        (":scheme", scheme),
-        (":path", path),
-    ];
-    let mut headers: Vec<(&str, &str)> = request_profile.pseudo_headers_order.order(&pseudo);
+    let mut headers: Vec<(&str, &str)> = if head.method.eq_ignore_ascii_case("CONNECT")
+        && head.scheme.is_empty()
+        && head.path.is_empty()
+    {
+        // RFC 9113 §8.5: plain CONNECT omits `:scheme` and `:path`.
+        head.request_profile
+            .pseudo_headers_order
+            .order(&[(":method", head.method), (":authority", head.authority)])
+    } else {
+        let pseudo = [
+            (":method", head.method),
+            (":authority", head.authority),
+            (":scheme", head.scheme),
+            (":path", head.path),
+        ];
+        head.request_profile.pseudo_headers_order.order(&pseudo)
+    };
 
     // Regular headers follow the profile's order policy; the request seed is
     // the connection seed mixed with the stream id ([INV-CUSTOM-21],
     // [INV-CUSTOM-22]).
-    headers.extend(request_profile.order_regular_headers(
-        extra_headers,
-        transport_stamped,
+    headers.extend(head.request_profile.order_regular_headers(
+        head.extra_headers,
+        head.transport_stamped,
         header_order_seed ^ u64::from(stream_id),
     ));
 
     connection.encode_header_block(headers)
 }
 
-pub(crate) fn split_response(fields: Vec<(String, String)>) -> (u16, Vec<(String, String)>) {
-    let mut status = 0u16;
+pub(crate) fn split_response(
+    fields: Vec<(String, String)>,
+) -> Result<(u16, Vec<(String, String)>), H2Error> {
+    let mut status: Option<u16> = None;
     let mut headers = Vec::with_capacity(fields.len());
+    let mut saw_regular = false;
     for (name, value) in fields {
-        if name == ":status" {
-            status = value.parse().unwrap_or(0);
+        if name.starts_with(':') {
+            if saw_regular {
+                return Err(H2Error::Protocol(
+                    "response pseudo-header appeared after a regular header field".into(),
+                ));
+            }
+            if name != ":status" {
+                return Err(H2Error::Protocol(format!(
+                    "unexpected pseudo-header `{name}` in response"
+                )));
+            }
+            if status.is_some() {
+                return Err(H2Error::Protocol(
+                    "duplicate :status pseudo-header in response".into(),
+                ));
+            }
+            let parsed = http::StatusCode::from_bytes(value.as_bytes())
+                .map_err(|_| H2Error::Protocol(format!("invalid response :status `{value}`")))?;
+            status = Some(parsed.as_u16());
         } else {
+            saw_regular = true;
             headers.push((name, value));
         }
     }
-    (status, headers)
-}
-
-/// Whether `method` may carry a request body in HTTP/2.
-pub fn method_carries_body(method: &Method) -> bool {
-    !matches!(
-        *method,
-        Method::GET | Method::HEAD | Method::CONNECT | Method::OPTIONS
-    )
-}
-
-/// A short name for the role, used by callers that log the direction.
-pub const fn role() -> Role {
-    Role::Client
+    let status = status
+        .ok_or_else(|| H2Error::Protocol("response is missing :status pseudo-header".into()))?;
+    Ok((status, headers))
 }
 
 /// Draw a seed from process entropy: `RandomState` builds fresh hasher keys

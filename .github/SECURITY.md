@@ -6,8 +6,8 @@ maintainers time to investigate before opening a public issue.
 
 ## Supported versions
 
-Only the latest `0.0.x` release (the most recent annotated `v*` tag) is
-supported. Older `0.0.x` tags are historical snapshots and do not receive
+Only the latest `0.x` release (the most recent annotated `v*` tag) is
+supported. Older `0.x` tags are historical snapshots and do not receive
 backports.
 
 ## Reporting a vulnerability

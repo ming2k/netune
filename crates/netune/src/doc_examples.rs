@@ -22,12 +22,13 @@
 //!   `ignore`d, because an ignored block is a block nobody checks.
 //!
 //! `docs/how-to/websocket-client.md` additionally has an executed transcription
-//! in `tests/guide_examples.rs`. That duplication is deliberate: this module
+//! in `tests/e2e/websocket_guide.rs`. That duplication is deliberate: this module
 //! proves the *text* compiles, that test proves the *behaviour* is what the
 //! text says.
 //!
 //! Gated on `cfg(doctest)`, so this contributes nothing to a normal build.
 
+#[cfg(feature = "http2")]
 #[doc = include_str!("../../../README.md")]
 pub struct ReadmeExamples;
 
@@ -43,6 +44,7 @@ pub struct TlsProfileExamples;
 #[doc = include_str!("../../../docs/how-to/fault-injection.md")]
 pub struct FaultInjectionExamples;
 
+#[cfg(feature = "ws")]
 #[doc = include_str!("../../../docs/how-to/websocket-client.md")]
 pub struct WebSocketExamples;
 
@@ -52,8 +54,10 @@ pub struct DiagnoseFailuresExamples;
 #[doc = include_str!("../../../docs/how-to/mock-requests.md")]
 pub struct MockRequestsExamples;
 
+#[cfg(feature = "http2")]
 #[doc = include_str!("../../../docs/how-to/production-operations.md")]
 pub struct ProductionOperationsExamples;
 
+#[cfg(feature = "http2")]
 #[doc = include_str!("../../../docs/reference/migration-0.1.0.md")]
 pub struct Migration010Examples;

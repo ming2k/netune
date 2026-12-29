@@ -71,7 +71,7 @@ it appears, declares `publish = false`, and depends on no workspace crate. The
 architecture gate (`ARCH-001`) rejects any production dependency on it, so it
 cannot drift into the shipping graph. A fixture that encodes transport policy
 belongs in the owning crate's tests instead. The rule is
-[ADR-0044](../adr/0044-test-architecture-nextest-and-tiered-entry-points.md)
+[ADR-0044](../../adr/0044-test-architecture-nextest-and-tiered-entry-points.md)
 (`[INV-TEST-02]`).
 
 ### 1.3 External test entry points
@@ -92,7 +92,7 @@ instead of becoming another executable. `tests/common` is included by both
 entry points with `#[path = "../common/mod.rs"]`, so a helper is written once.
 The root package has only dev-dependencies, no library and no binary; `ARCH-012`
 enforces that shape, and also requires both entry points to exist
-(`[INV-TEST-03..04]`, [ADR-0044](../adr/0044-test-architecture-nextest-and-tiered-entry-points.md)).
+(`[INV-TEST-03..04]`, [ADR-0044](../../adr/0044-test-architecture-nextest-and-tiered-entry-points.md)).
 
 ---
 
@@ -183,15 +183,17 @@ in `.config/nextest.toml`. A wrapper that reimplemented them would be a second,
 weaker test runner.
 
 The benchmark gate is intentionally separate from `cargo nextest run --workspace`: it
-measures instructions, not wall time, and fails a regression against a baseline
-generated in the same CI run (`ir=0%`).
+measures instructions under Callgrind, not wall time, and enforces deterministic
+absolute instruction ceilings (`hard_limits` on `EventKind::Ir` in
+`crates/netune/benches/zero_cost.rs`) so any stray clock syscall or allocation
+on the `NoTap` / `Counters` fast path fails CI immediately.
 
 ### 4.1 Independent WebTransport wire-role differential interop
 
 `crates/netune-webtransport/tests/differential.rs` drives an independent raw-H3
 wire peer in both directions under `cargo nextest`
-([ADR-0038](../adr/0038-webtransport-external-interoperability.md),
-[ADR-0049](../adr/0049-in-workspace-fuzzing-and-differential-webtransport-gate.md)).
+([ADR-0038](../../adr/0038-webtransport-external-interoperability.md),
+[ADR-0049](../../adr/0049-in-workspace-fuzzing-and-differential-webtransport-gate.md)).
 The peer must complete a bidirectional stream, a unidirectional stream in each
 direction, a datagram exchange in both directions and session-close capsule
 teardown against `netune-webtransport`, including when the client omits
@@ -220,7 +222,7 @@ Every wire parser crate owns an in-workspace `tests/fuzz.rs` target backed by
 `crates/netune-http2/tests/fuzz.rs`, `crates/netune-http3/tests/fuzz.rs`,
 `crates/netune-quic/tests/fuzz.rs`, `crates/netune-tls/tests/fuzz.rs`,
 `crates/netune-webtransport/tests/fuzz.rs`)
-(`[INV-TEST-05..06]`, [ADR-0049](../adr/0049-in-workspace-fuzzing-and-differential-webtransport-gate.md)).
+(`[INV-TEST-05..06]`, [ADR-0049](../../adr/0049-in-workspace-fuzzing-and-differential-webtransport-gate.md)).
 Each target runs a fast deterministic corpus, truncation and mutation pass on
 every pull request as part of `cargo nextest run --workspace`, and exposes an
 `#[ignore]` soak entry point (`soak_fuzz_*`) that runs alongside the
@@ -234,6 +236,15 @@ cargo nextest run --workspace --all-features \
 
 A fuzz finding is added to the crate's `SEEDS` slice and paired with a minimal
 regression test in the owning crate's test suite.
+
+In addition to the mandatory in-workspace stable `tests/fuzz.rs` targets, five
+crates carry per-crate Nightly `cargo-fuzz` (`libfuzzer-sys`) harnesses under
+`crates/{netune-http1,netune-http2,netune-http3,netune-quic,netune-tls}/fuzz/`
+for coverage-guided edge instrumentation, alongside a Nightly AddressSanitizer
+pass over `netune-tls`'s FFI and parser tests (`.github/workflows/fuzz.yml`,
+amended [ADR-0049](../../adr/0049-in-workspace-fuzzing-and-differential-webtransport-gate.md)).
+These per-crate harnesses are supplemental weekly campaigns; top-level `fuzz/`,
+`interop/`, and `scripts/` trees remain forbidden (`ARCH-014`).
 
 CI additionally sets `RUSTFLAGS="-D warnings"`, so warnings are failures on `main`.
 
@@ -283,7 +294,7 @@ one proves the *behaviour* the text describes, not just that it compiles.
 `.github/scripts/check-docs.py` enforces the structural rules (links, anchors,
 the public/internal firewall, the ADR registry, invariant governance, version
 consistency). Its rule list is indexed in
-[`standards/README.md`](standards/README.md); it is itself tested by
+[`standards/README.md`](../standards/README.md); it is itself tested by
 `test-check-docs.py`, so a rule cannot be weakened to make a build green.
 
 ```bash

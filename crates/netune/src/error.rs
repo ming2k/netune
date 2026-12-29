@@ -301,6 +301,8 @@ impl ConnectError {
             ConnectErrorKind::Protocol => match self.phase {
                 DiagnosticPhase::WebSocket => DiagnosticCode::EGRESS_WS_FAILED,
                 DiagnosticPhase::Http2 => DiagnosticCode::EGRESS_HTTP2_PROTOCOL,
+                DiagnosticPhase::Quic => DiagnosticCode::EGRESS_QUIC_FAILED,
+                DiagnosticPhase::Http3 => DiagnosticCode::EGRESS_H3_FAILED,
                 _ => DiagnosticCode::EGRESS_PROTOCOL,
             },
             ConnectErrorKind::Io(_) => match self.phase {
@@ -308,6 +310,8 @@ impl ConnectError {
                 DiagnosticPhase::Tls => DiagnosticCode::EGRESS_TLS_FAILED,
                 DiagnosticPhase::WebSocket => DiagnosticCode::EGRESS_WS_FAILED,
                 DiagnosticPhase::Http2 => DiagnosticCode::EGRESS_HTTP2_HANDSHAKE,
+                DiagnosticPhase::Quic => DiagnosticCode::EGRESS_QUIC_FAILED,
+                DiagnosticPhase::Http3 => DiagnosticCode::EGRESS_H3_FAILED,
                 DiagnosticPhase::Dns => DiagnosticCode::EGRESS_DNS_FAILED,
                 DiagnosticPhase::Tcp => DiagnosticCode::EGRESS_TCP_FAILED,
                 _ => DiagnosticCode::EGRESS_IO,
@@ -541,7 +545,6 @@ impl NetError {
                     | BrokenPipe
                     | UnexpectedEof
                     | NotConnected
-                    | TimedOut
             )
         }
         match self {

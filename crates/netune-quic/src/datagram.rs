@@ -4,8 +4,8 @@
 
 use bytes::Bytes;
 
+use crate::endpoint::Connection;
 use crate::error::QuicError;
-use crate::owned::Connection;
 
 /// An unreliable datagram session bound to one connection.
 #[derive(Clone)]

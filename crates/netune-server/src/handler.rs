@@ -60,22 +60,43 @@ pub trait BodyStream: Send {
     fn next_chunk(&mut self) -> ChunkFuture<'_>;
 }
 
+use crate::panic::CatchPanic;
+
+/// Outcome of polling one chunk from a streaming response body.
+pub(crate) enum ResponseChunk {
+    /// A non-empty chunk ready to write.
+    Data(Bytes),
+    /// The response body finished cleanly.
+    End,
+    /// Reading the next chunk failed or timed out.
+    Error(std::io::Error),
+    /// The application's `BodyStream` panicked while producing the next chunk.
+    Panic(String),
+}
+
 /// A write budget covers the entire wait for a nonempty chunk. An empty
 /// item cannot renew the clock or spin indefinitely on a ready producer.
+/// Any panic inside [`BodyStream::next_chunk`] is contained and surfaced as
+/// [`ResponseChunk::Panic`].
 pub(crate) async fn next_response_chunk(
     stream: &mut dyn BodyStream,
     timeout: std::time::Duration,
-) -> ChunkResult {
-    tokio::time::timeout(timeout, async {
+) -> ResponseChunk {
+    let pull = async {
         loop {
             match stream.next_chunk().await {
                 Ok(Some(bytes)) if bytes.is_empty() => tokio::task::yield_now().await,
-                result => return result,
+                Ok(Some(bytes)) => return ResponseChunk::Data(bytes),
+                Ok(None) => return ResponseChunk::End,
+                Err(error) => return ResponseChunk::Error(error),
             }
         }
-    })
-    .await
-    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+    };
+    match tokio::time::timeout(timeout, pull.catch_panic()).await {
+        Ok(Ok(chunk)) => chunk,
+        Ok(Err(payload)) => ResponseChunk::Panic(crate::panic::describe(payload.as_ref())),
+        Err(_) => ResponseChunk::Error(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+    }
 }
 
 impl BodyStream for tokio::sync::mpsc::Receiver<Bytes> {

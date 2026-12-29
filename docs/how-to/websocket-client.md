@@ -5,7 +5,7 @@ owned RFC 6455 stack: the handshake rides the same connector, TLS fingerprint
 profiles, proxy egress, and syscall tap as every HTTP attempt.
 
 The transport is **client-only** by design ([ADR-0007](../adr/0007-owned-client-websocket-codec.md)):
-there is no listening or accept surface anywhere in the workspace.
+there is no WebSocket listening or accept surface anywhere in the workspace.
 
 > **Every snippet on this page is executed by the test suite**
 > (`tests/e2e/websocket_guide.rs`), so the code cannot silently
@@ -60,7 +60,7 @@ What the transport does for you during the session:
   the ping is surfaced to your `receive` loop.
 - **Close completion**: when the server closes first, the reply close frame
   echoes the server's status code (RFC 6455 §5.5.1), `receive` yields
-  `Message::Close`, and a later `close()` of your own is a no-op.
+  `WsMessage::Close`, and a later `close()` of your own is a no-op.
 - **Masking enforcement**: outbound frames carry a fresh 4-byte mask; an
   inbound masked frame (a server bug or an interceptor) fails fast with a
   `PROTOCOL_ERROR` classification.
@@ -158,7 +158,7 @@ terminal error — never a silent truncation.
 - **No server side**: `netune` never listens. Test doubles for the server role
   live in test code only.
 - **No pooling**: a WebSocket is a dedicated, stateful connection; it is never
-  returned to the keep-alive pool ([ADR-0007], `INV-WS-05`).
+  returned to the keep-alive pool ([ADR-0007](../adr/0007-owned-client-websocket-codec.md), `INV-WS-05`).
 - **No permessage-deflate**: the compression extension (RFC 7692) is not
   negotiated.
 

@@ -258,16 +258,32 @@ fn framing_refusals() {
 
 #[test]
 fn oversized_records_are_refused() {
-    // One byte past the RFC 8446 §5.2 ceiling: the content type byte plus
-    // the payload plus the tag must fit 2^14 + 256.
-    let plaintext_len = MAX_CIPHERTEXT_LEN - aead::AES_128_GCM.tag_len();
+    // One byte past the RFC 8446 §5.2 plaintext ceiling (2^14).
     assert_eq!(
-        app_protector().seal(0, CONTENT_APPLICATION_DATA, &vec![0u8; plaintext_len]),
+        app_protector().seal(
+            0,
+            CONTENT_APPLICATION_DATA,
+            &vec![0u8; super::MAX_PLAINTEXT_LEN + 1],
+        ),
+        Err(RecordError::RecordTooLarge {
+            len: super::MAX_PLAINTEXT_LEN + 1,
+            max: super::MAX_PLAINTEXT_LEN,
+        }),
+        "TLS 1.3 plaintext must not exceed 2^14 bytes",
+    );
+
+    // An oversized outer ciphertext (> 2^14 + 256) is refused by open().
+    let oversized_wire = unprotected_record(
+        CONTENT_APPLICATION_DATA,
+        LEGACY_VERSION_TLS13,
+        &vec![0u8; MAX_CIPHERTEXT_LEN + 1],
+    );
+    assert_eq!(
+        app_unprotector().open(0, &oversized_wire),
         Err(RecordError::RecordTooLarge {
             len: MAX_CIPHERTEXT_LEN + 1,
             max: MAX_CIPHERTEXT_LEN,
         }),
-        "the inner content type byte is part of the ciphertext length",
     );
 }
 
@@ -299,7 +315,6 @@ fn tls12_seal_enforces_max_plaintext_len() {
         mac_key: vec![0x11; 20],
         write_key: vec![0x22; 16],
         fixed_iv: [0; 16],
-        algorithm: &aws_lc_rs::cipher::AES_128,
     })
     .expect("protector");
     assert_eq!(
@@ -321,7 +336,6 @@ fn tls12_cbc_open_rejects_empty_and_unaligned_ciphertext_without_panicking() {
         mac_key: vec![0x11; 20],
         write_key: vec![0x22; 16],
         fixed_iv: [0; 16],
-        algorithm: &aws_lc_rs::cipher::AES_128,
     })
     .expect("unprotector");
 
@@ -346,4 +360,70 @@ fn tls12_cbc_open_rejects_empty_and_unaligned_ciphertext_without_panicking() {
     // Direct guard on cbc_transform itself: empty or unaligned input never panics.
     assert!(crate::ffi::cbc_transform(128, &[0x22; 16], [0; 16], &[], false).is_err());
     assert!(crate::ffi::cbc_transform(128, &[0x22; 16], [0; 16], &[0; 3], false).is_err());
+}
+
+#[test]
+fn tls12_chacha20_uses_plaintext_length_in_aad_and_truncates_tag() {
+    let key = vec![0x42u8; 32];
+    let iv = [0x11u8; 12];
+    let protector = super::RecordProtector12::new(super::RecordCipher12::ChaCha20 {
+        key: key.clone(),
+        iv,
+    })
+    .expect("protector");
+    let unprotector = super::RecordUnprotector12::new(super::RecordCipher12::ChaCha20 { key, iv })
+        .expect("unprotector");
+
+    let msg = b"hello TLS 1.2 ChaCha20-Poly1305";
+    let record = protector
+        .seal(7, CONTENT_APPLICATION_DATA, msg)
+        .expect("seal");
+    assert_eq!(record.len(), RECORD_HEADER_LEN + msg.len() + 16);
+
+    let (ct, plain) = unprotector.open(7, &record).expect("open");
+    assert_eq!(ct, CONTENT_APPLICATION_DATA);
+    assert_eq!(plain, msg, "Poly1305 tag must be stripped from plaintext");
+
+    // Verify wire record matches independent RFC 7905 AAD (plaintext len).
+    let mut nonce = iv;
+    for (i, b) in 7u64.to_be_bytes().iter().enumerate() {
+        nonce[4 + i] ^= b;
+    }
+    let mut aad = [0u8; 13];
+    aad[..8].copy_from_slice(&7u64.to_be_bytes());
+    aad[8] = CONTENT_APPLICATION_DATA;
+    aad[9..11].copy_from_slice(&LEGACY_VERSION_TLS13.to_be_bytes());
+    aad[11..13].copy_from_slice(&(msg.len() as u16).to_be_bytes());
+    let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &[0x42u8; 32]).expect("key");
+    let less_safe = aead::LessSafeKey::new(unbound);
+    let mut verify_buf = record[RECORD_HEADER_LEN..].to_vec();
+    let opened = less_safe
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(&aad[..]),
+            &mut verify_buf,
+        )
+        .expect("independent RFC 7905 open");
+    assert_eq!(opened, msg);
+}
+
+#[test]
+fn tls12_cbc_open_accepts_rfc5246_records_above_tls13_cap() {
+    let cipher = || super::RecordCipher12::AesCbcSha1 {
+        mac_key: vec![0x11; 20],
+        write_key: vec![0x22; 16],
+        fixed_iv: [0x33; 16],
+    };
+    let protector = super::RecordProtector12::new(cipher()).expect("protector");
+    let unprotector = super::RecordUnprotector12::new(cipher()).expect("unprotector");
+
+    // 16384-byte plaintext + 20-byte MAC + 12-byte pad + 16-byte IV = 16432 bytes,
+    // and maximum valid padding (256 bytes) reaches 16672 > 16640 (TLS 1.3 cap).
+    let payload = vec![0x5au8; super::MAX_PLAINTEXT_LEN];
+    let sealed = protector
+        .seal(0, CONTENT_APPLICATION_DATA, &payload)
+        .expect("seal full 16KiB CBC");
+    let (ct, plain) = unprotector.open(0, &sealed).expect("open full 16KiB CBC");
+    assert_eq!(ct, CONTENT_APPLICATION_DATA);
+    assert_eq!(plain, payload);
 }

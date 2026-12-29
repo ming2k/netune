@@ -8,21 +8,21 @@ This document provides a factual overview of all crates comprising the `netune` 
 
 | Crate | Directory | Current Version | Primary Responsibility |
 | :--- | :--- | :--- | :--- |
-| `netune-trace` | `crates/netune-trace` | `0.2.1` | Zero-allocation trace ring buffer, pure timing derivations, JA3/JA4 TLS ClientHello parser |
-| `netune-http1` | `crates/netune-http1` | `0.2.1` | HTTP/1.1 line protocol parser and serializer, differential-tested against `hyper` |
-| `netune-http2` | `crates/netune-http2` | `0.2.1` | HTTP/2 wire protocol (RFC 9113) in both roles, HPACK header compression (RFC 7541), and Akamai fingerprint impersonation |
-| `netune-ws` | `crates/netune-ws` | `0.2.1` | Pure RFC 6455 WebSocket codec: frame encoder/decoder, role-enforced masking, fragmented-message reassembly, SHA-1 handshake keys |
-| `netune-io` | `crates/netune-io` | `0.2.1` | Byte-path transport adapters shared by both orchestrators: the `TimedIo` syscall tap and the `FaultIo` chaos twin. No socket, no policy |
-| `netune-diagnostics` | `crates/netune-diagnostics` | `0.2.1` | Native diagnostic sinks and review bundles: stderr/JSONL output, redaction, manifest + trace + diagnosis artifacts. No socket, no orchestrator |
-| `netune-egress` | `crates/netune-egress` | `0.2.1` | Pure egress-address policy: `is_public_ip` and `EgressConfinement`, the single source of truth every outbound transport (TCP, UDP, QUIC) confines with. No I/O, no socket |
-| `netune-tls` | `crates/netune-tls` | `0.2.1` | Owned egress fingerprint TLS engine (ADR-0045): byte-exact ClientHello wire model and forge, TLS 1.2/1.3 handshake and record layer, async driver, `webpki` chain validation. Plain egress TLS uses rustls by default; this engine is opt-in by profile or `netune-tls` (ADR-0054). Primitives from `aws-lc`; rustls is a dev-only oracle inside the crate. No socket |
-| `netune` | `crates/netune` | `0.2.1` | **Egress** orchestrator: DNS, TCP, TLS (rustls production default; owned fingerprint engine opt-in), **UDP datagrams**, pool, proxy (incl. SOCKS5 UDP associate), egress confinement, and client request orchestration |
-| `netune-server` | `crates/netune-server` | `0.2.1` | **Ingress** orchestrator: TCP accept loop, admission control, slow-peer bounds, per-connection ingress tracing, graceful drain, HTTP/1.1 + HTTP/2 + optional HTTP/3 over one handler |
-| `netune-quic` | `crates/netune-quic` | `0.2.1` | First-class QUIC transport (RFC 9000, RFC 9221) with `QuicProfile` handshake shaping, per-connection `QuicUdpSocketFactory`/`CongestionControllerFactory` consumer seams, keep-alive/idle policy and verified peer-certificate access, and unified `aws-lc-rs` crypto (`[INV-QUIC-01..04]`, `[INV-QUIC-18..22]`) |
-| `netune-http3` | `crates/netune-http3` | `0.2.1` | Owned HTTP/3 client and server transport (RFC 9114), owned dynamic QPACK (RFC 9204), and typed SETTINGS profiles |
-| `netune-webtransport` | `crates/netune-webtransport` | `0.2.1` | Owned WebTransport over HTTP/3 draft-17: sessions, bidi/uni streams, datagrams, control/flow capsules, reliable reset, GOAWAY teardown and Adversarial request admission (browser interop still outstanding) |
-| `netune-probe` | `crates/netune-probe` | `0.2.1` | Pure L2 Ethernet/IPv4/TCP frame builder and opt-in wire injector |
-| `test-support` | `crates/test-support` | `0.2.1` | Test-only shared fixtures: scripted I/O, loopback pairs, HTTP/1.1 wire constants, self-signed TLS identities and deterministic byte-stream fuzzing. Never published, never a production dependency |
+| `netune-trace` | `crates/netune-trace` | `0.3.0` | Zero-allocation trace ring buffer, pure timing derivations, JA3/JA4 TLS ClientHello parser |
+| `netune-http1` | `crates/netune-http1` | `0.3.0` | HTTP/1.1 line protocol parser and serializer, differential-tested against `hyper` |
+| `netune-http2` | `crates/netune-http2` | `0.3.0` | HTTP/2 wire protocol (RFC 9113) in both roles, HPACK header compression (RFC 7541), and Akamai fingerprint impersonation |
+| `netune-ws` | `crates/netune-ws` | `0.3.0` | Pure RFC 6455 WebSocket codec: frame encoder/decoder, role-enforced masking, fragmented-message reassembly, SHA-1 handshake keys |
+| `netune-io` | `crates/netune-io` | `0.3.0` | Byte-path transport adapters shared by both orchestrators: the `TimedIo` syscall tap and the `FaultIo` chaos twin. No socket, no policy |
+| `netune-diagnostics` | `crates/netune-diagnostics` | `0.3.0` | Native diagnostic sinks and review bundles: stderr/JSONL output, redaction, manifest + trace + diagnosis artifacts. No socket, no orchestrator |
+| `netune-egress` | `crates/netune-egress` | `0.3.0` | Pure egress-address policy: `is_public_ip` and `EgressConfinement`, the single source of truth every outbound transport (TCP, UDP, QUIC) confines with. No I/O, no socket |
+| `netune-tls` | `crates/netune-tls` | `0.3.0` | Owned egress fingerprint TLS engine (ADR-0045): byte-exact ClientHello wire model and forge, TLS 1.2/1.3 handshake and record layer, async driver, `webpki` chain validation. Plain egress TLS uses rustls by default; this engine is opt-in by profile or `netune-tls` (ADR-0054). Primitives from `aws-lc`; rustls is a dev-only oracle inside the crate. No socket |
+| `netune` | `crates/netune` | `0.3.0` | **Egress** orchestrator: DNS, TCP, TLS (rustls production default; owned fingerprint engine opt-in), **UDP datagrams**, pool, proxy (incl. SOCKS5 UDP associate), egress confinement, and client request orchestration |
+| `netune-server` | `crates/netune-server` | `0.3.0` | **Ingress** orchestrator: TCP accept loop, admission control, slow-peer bounds, per-connection ingress tracing, graceful drain, HTTP/1.1 + HTTP/2 + optional HTTP/3 over one handler |
+| `netune-quic` | `crates/netune-quic` | `0.3.0` | First-class QUIC transport (RFC 9000, RFC 9221) with `QuicProfile` handshake shaping, per-connection `QuicUdpSocketFactory`/`CongestionControllerFactory` consumer seams, keep-alive/idle policy and verified peer-certificate access, and unified `aws-lc-rs` crypto (`[INV-QUIC-01..04]`, `[INV-QUIC-18..22]`) |
+| `netune-http3` | `crates/netune-http3` | `0.3.0` | Owned HTTP/3 client and server transport (RFC 9114), owned dynamic QPACK (RFC 9204), and typed SETTINGS profiles |
+| `netune-webtransport` | `crates/netune-webtransport` | `0.3.0` | Owned WebTransport over HTTP/3 draft-17: sessions, bidi/uni streams, datagrams, control/flow capsules, reliable reset, GOAWAY teardown and Adversarial request admission (browser interop still outstanding) |
+| `netune-probe` | `crates/netune-probe` | `0.3.0` | Pure L2 Ethernet/IPv4/TCP frame builder and opt-in wire injector |
+| `test-support` | `crates/test-support` | `0.3.0` | Test-only shared fixtures: scripted I/O, loopback pairs, HTTP/1.1 wire constants, self-signed TLS identities and deterministic byte-stream fuzzing. Never published, never a production dependency |
 
 ---
 
@@ -35,7 +35,7 @@ This document provides a factual overview of all crates comprising the `netune` 
   - `EventLog`: Ring buffer supporting delta-encoded microsecond timestamps with loss tracking.
   - `TraceCollector`: the only public cold-path handle; control/protocol marks go here, never byte events.
   - `Tap` / `NoTap` / `Counters` / `Ring`: the typed byte-path observation strategy owned by `TimedIo`/`RingIo`; `TapLog` is the only artifact that can be merged into a collector ([ADR-0017](../adr/0017-tiered-observation-and-connection-identity.md), [ADR-0018](../adr/0018-one-trace-collector-per-attempt.md)).
-  - `DerivedTimings`: Pure derived metrics (`connect_us`, `tcp_us`, `tls_us`, `ttfb_us`, `payload_span_us`, `e2e_us`).
+  - `DerivedTimings`: Pure derived metrics (`dns_us`, `tcp_us`, `tls_us`, `ttfb_us`, `payload_span_us`, `e2e_us`).
   - `TraceSink`: optional per-event stream, for a consumer that needs more than the bounded ring window (a long-lived relay); the ring stays the record of truth for the attempt ([ADR-0010](../adr/0010-quic-ownership-and-trace-sink.md)).
   - `DiagnosticCode` / `DiagnosticTable` / `Diagnosis`: stable failure codes, bounded side-table detail, and the pure `diagnose()` review derivation ([ADR-0041](../adr/0041-diagnostic-spine-side-table.md)).
   - `TraceDiff` / `diff`: pure comparison of two snapshots for regression review; `netune-diagnose diff` is the offline command.
@@ -46,7 +46,7 @@ This document provides a factual overview of all crates comprising the `netune` 
 - **Key Types**:
   - `RequestHead` / `ResponseHead`: the heads a role **builds** — method/target plus raw wire headers, and status plus a caller-chosen `ReasonPhrase` and declared body framing.
   - `IncomingRequest` / `IncomingResponse`: the heads a role **receives** — including the version the peer actually spoke and the request target preserved as raw bytes.
-  - `Http1Reader`: response-direction reader (client role), including concurrent transport halves and interim-head handling. `Http1ServerReader`: request-direction reader (server role). Both sit on one private `StreamState`, so chunked decoding exists once ([INV-SERVER-04](../adr/0011-server-side-ingress-transport.md)).
+  - `Http1Reader`: response-direction reader (client role), including concurrent transport halves and interim-head handling. `Http1ServerReader`: request-direction reader (server role). Both sit on one private `Stream<R>`, so chunked decoding exists once ([INV-SERVER-04](../adr/0011-server-side-ingress-transport.md)).
   - `Limits`: `Content-Length`/chunked bounds with tighten-by-default `for_ingress()` values for a listener.
   - `write_request`: request serialization (client role). A request is always self-delimiting, and a target a server would reject is refused before a byte is written.
   - `ResponseWriter`: response serialization (server role) as a state machine — `start` takes the request *method* so it can lock out a body under `HEAD`/`1xx`/`204`/`304`/`CONNECT`-2xx, `write` refuses a body past the declared length, `finish` refuses a short one ([INV-SERVER-12](../adr/0013-response-writer-state-machine.md)).
@@ -61,8 +61,8 @@ This document provides a factual overview of all crates comprising the `netune` 
 - **Why a crate**: both orchestrators need the identical tap, and neither may depend on the other ([ADR-0011](../adr/0011-server-side-ingress-transport.md)). `netune` re-exports both, so its surface is unchanged.
 
 ### `netune-tls`
-- **Dependencies**: `aws-lc-rs` (all cryptographic primitives), `rustls-webpki` + `webpki-root-certs` (chain validation), `rustls-pki-types`, `tokio` (the driver), `thiserror`; `netune-trace` (handshake facts are trace events). `rustls` is strictly a `dev-dependency`, the differential oracle. No socket, no DNS, no confinement ([INV-TLS-08](../adr/0045-owned-egress-tls-engine.md)).
-- **Key Types** (migration in progress, ADR-0045):
+- **Dependencies**: `aws-lc-rs` / `aws-lc-sys` (all cryptographic primitives), `rustls-webpki` + `webpki-root-certs` (chain validation), `rustls-pki-types`, `flate2` + `brotli` (RFC 8879 certificate compression), `tokio` (the driver), `thiserror`. Zero workspace production dependencies; `rustls` is strictly a `dev-dependency` differential oracle. No socket, no DNS, no confinement ([INV-TLS-08](../adr/0045-owned-egress-tls-engine.md)).
+- **Key Types** (Preview, ADR-0045):
   - `wire`: TLS record framing and handshake message headers, u24 lengths, the primitive value spaces (cipher suites, groups, signature algorithms) as raw wire numbers.
   - `hello`: the typed ClientHello model — extension order is first-class data — and byte-exact profiles; serialization is a pure function of profile plus seed (`[INV-TLS-07]`).
   - `key_schedule`: the RFC 8446 §7.1 schedule (`Secret::extract`/`derive_secret`/`traffic_keys`/`finished_key`, `transcript_hash`); every intermediate value is pinned against RFC 8448 §3 (`[INV-TLS-05]`).
@@ -119,7 +119,7 @@ This document provides a factual overview of all crates comprising the `netune` 
   - `FrameDecoder` / `FrameEncoder`: Stateless codec pair; the decoder enforces role-correct masking ([ADR-0007](../adr/0007-owned-client-websocket-codec.md)).
   - `MessageAssembler`: Fragmented-message reassembly with interleaved control frames and bounded message size.
   - `compute_accept_key` / `verify_handshake`: Self-contained SHA-1 handshake digest (RFC 6455 §1.3).
-- **Role Boundary**: The codec understands both endpoint roles for testability, but server transport code exists nowhere in the workspace ([INV-WS-01]).
+- **Role Boundary**: The codec understands both endpoint roles for testability, but WebSocket server transport code exists nowhere in the workspace ([INV-WS-01]).
 
 ### `netune`
 - **Key Types**:
@@ -183,7 +183,7 @@ This document provides a factual overview of all crates comprising the `netune` 
 
 ### `netune-quic`
 - **Dependencies**: `aws-lc-rs`, `netune-egress`, `netune-trace`, `bytes`, `rustls`, `rustls-platform-verifier`, `socket2`, `thiserror`, `tokio`. Compiles strictly against `aws-lc-rs` (`[INV-QUIC-01]`). Dev-only oracles: `quinn`.
-- **Owned QUIC engine (ADR-0028)**: `wire` owns the packet/frame/transport-parameter codec, `crypto` owns rustls packet protection and TLS key changes, and `owned::{core,endpoint}` owns handshake, stream, ACK, flow-control, UDP routing and async handles. `quinn` is dev-only.
+- **Owned QUIC engine (ADR-0028)**: `wire` owns the packet/frame/transport-parameter codec, `crypto` owns rustls packet protection and TLS key changes, and `core`, `endpoint`, `session`, and `congestion` own handshake, stream, ACK, flow-control, UDP routing and async handles directly at the crate root. `quinn` is dev-only.
 - **Key Types**:
   - `QuicConnector`: Coordinates egress confinement (`with_confinement` / `strict_public`), manual socket pre-configuration, and QUIC client endpoint creation. Confinement is checked on the resolved address **before** the UDP socket is created ([INV-QUIC-02](../adr/0016-quic-and-http3-transport.md)).
   - `Endpoint::accept` / `AcceptError`: ingress accepts return either a connection, a non-fatal `Handshake(QuicError)` value, or `EndpointClosed`; a failed peer never looks like a connection or a shutdown ([ADR-0035](../adr/0035-quic-ingress-handshake-observability.md)).
@@ -220,7 +220,7 @@ This document provides a factual overview of all crates comprising the `netune` 
   - Request/response lifecycle with deterministic timing derivation in `netune-trace` (`[INV-QUIC-03]`).
 
 ### `netune-webtransport`
-- **Dependencies**: `netune-http3`, `netune-quic`, `bytes`, `thiserror`, `tokio` (sync). Dev-only tokio for tests. No third-party WebTransport runtime.
+- **Dependencies**: `netune-http3`, `netune-quic`, `bytes`, `http`, `thiserror`, `tokio` (sync). Dev-only tokio for tests. No third-party WebTransport runtime.
 - **Draft pin**: `draft-ietf-webtrans-http3-17`; wire constants and API are draft-scoped, not RFC.
 - **Key Types**:
   - `WebTransportClient` / `WebTransportServer`: H3-backed session acceptance.

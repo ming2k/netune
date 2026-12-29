@@ -5,8 +5,6 @@
 //! rather than about framing, and a failure here is a failure an operator would see in production
 //! rather than a failure a conformance suite would see.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -151,10 +149,9 @@ async fn a_streaming_response_reaches_the_peer_chunk_by_chunk() {
         );
 
         // The honest proof: our own client-role decoder accepts it.
-        let mut reader =
-            netune_http1::Http1Reader::new(crate::common::server::ScriptedIo::from_slices(&[
-                collected.as_slice(),
-            ]));
+        let mut reader = netune_http1::Http1Reader::new(test_support::ScriptedIo::from_slices(&[
+            collected.as_slice(),
+        ]));
         let head = reader
             .read_response_head(&http::Method::GET)
             .await
@@ -909,7 +906,7 @@ async fn an_http2_connect_is_refused_too() {
         .await
         .expect("handshake");
         let response = client
-            .request("CONNECT", "example.com:443", "https", "", &[], None)
+            .request("CONNECT", "example.com:443", "", "", &[], None)
             .await
             .expect("the refusal is a response");
         assert_eq!(

@@ -39,7 +39,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{ListenerEvent, ProtocolVia, ServerConfig, TraceObserver, emit_listener};
 use crate::handler::Handler;
-use crate::lifecycle::{Connection, Report};
+use crate::lifecycle::Report;
 
 /// One finished connection's ingress trace.
 ///
@@ -235,15 +235,28 @@ impl Server {
                     let (stream, peer) = match accepted {
                         Ok(accepted) => accepted,
                         Err(error) => {
-                            // A failed `accept` is almost always a per-connection error (the peer
-                            // reset before we got to it), not a listener failure. Keep serving, but
-                            // do not make the failure invisible.
+                            // Per-connection accept failures (reset/aborted before handover) can be
+                            // retried immediately; listener resource failures (such as `EMFILE` or
+                            // `ENFILE`) must back off briefly so the accept loop never busy-spins.
+                            let transient_connection = matches!(
+                                error.kind(),
+                                std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::Interrupted
+                            );
                             emit_listener(
                                 &config.listener_sink,
                                 ListenerEvent::AcceptFailed {
                                     error: error.to_string(),
                                 },
                             );
+                            if !transient_connection {
+                                tokio::select! {
+                                    biased;
+                                    () = &mut shutdown => break,
+                                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                                }
+                            }
                             continue;
                         }
                     };
@@ -352,19 +365,28 @@ async fn run_connection(
         }
     };
 
-    report.selected(protocol, ProtocolVia::Preface);
     if let Some(prefix) = prefix {
         serve_selected(
             replay(stream, prefix),
             protocol,
+            ProtocolVia::Preface,
             config,
             handler,
-            recorder,
+            &mut report,
             drain,
         )
         .await;
     } else {
-        serve_selected(stream, protocol, config, handler, recorder, drain).await;
+        serve_selected(
+            stream,
+            protocol,
+            ProtocolVia::Preface,
+            config,
+            handler,
+            &mut report,
+            drain,
+        )
+        .await;
     }
 }
 
@@ -416,8 +438,16 @@ async fn run_tls_connection(
         crate::tls::Negotiated::Http1 => ServedProtocol::Http1,
     };
 
-    report.selected(protocol, ProtocolVia::Alpn);
-    serve_selected(stream, protocol, config, handler, recorder, drain).await;
+    serve_selected(
+        stream,
+        protocol,
+        ProtocolVia::Alpn,
+        config,
+        handler,
+        report,
+        drain,
+    )
+    .await;
 }
 
 /// Plaintext and TLS share protocol policy and refusal handling. Both
@@ -425,19 +455,23 @@ async fn run_tls_connection(
 async fn serve_selected<S>(
     stream: S,
     protocol: ServedProtocol,
+    via: ProtocolVia,
     config: Arc<crate::listener::Listener>,
     handler: Arc<dyn Handler>,
-    recorder: Connection,
+    report: &mut Report,
     drain: tokio::sync::watch::Receiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
+    let recorder = report.connection.clone();
     match protocol {
         ServedProtocol::Http1 if config.protocols.http1 => {
+            report.selected(ServedProtocol::Http1, via);
             crate::h1::serve_http1(stream, config, handler, recorder, drain).await;
         }
         #[cfg(feature = "http2")]
         ServedProtocol::Http2 if config.protocols.http2 => {
+            report.selected(ServedProtocol::Http2, via);
             let end = crate::h2::serve_http2(
                 stream,
                 Arc::clone(&config),

@@ -8,7 +8,7 @@ use crate::frame::{CloseCode, Frame, Opcode};
 /// `Continuation`. Encoding that in the type is what lets the assembler's
 /// completion match be exhaustive without an `unreachable!()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataOpcode {
+pub(crate) enum DataOpcode {
     /// A UTF-8 text message.
     Text,
     /// A raw binary message.
@@ -27,7 +27,7 @@ impl DataOpcode {
     }
 
     /// The wire opcode this message is carried in.
-    pub const fn as_opcode(self) -> Opcode {
+    pub(crate) const fn as_opcode(self) -> Opcode {
         match self {
             Self::Text => Opcode::Text,
             Self::Binary => Opcode::Binary,
@@ -94,7 +94,7 @@ struct Utf8Validator {
     range_lo: u8,
     range_hi: u8,
     /// Bytes of the current message so far, for the final assembly.
-    buffer: BytesMut,
+    buffer: Vec<u8>,
     /// Hard ceiling for reassembled text messages.
     max_bytes: usize,
 }
@@ -105,13 +105,27 @@ impl Utf8Validator {
             remaining: 0,
             range_lo: 0,
             range_hi: 0,
-            buffer: BytesMut::new(),
+            buffer: Vec::new(),
             max_bytes,
         }
     }
 
     /// Feed one frame's payload; returns `Err` on the first invalid byte.
     fn push(&mut self, chunk: &[u8]) -> Result<(), WsError> {
+        let new_len =
+            self.buffer
+                .len()
+                .checked_add(chunk.len())
+                .ok_or(WsError::PayloadTooLarge {
+                    length: usize::MAX,
+                    max: self.max_bytes,
+                })?;
+        if new_len > self.max_bytes {
+            return Err(WsError::PayloadTooLarge {
+                length: new_len,
+                max: self.max_bytes,
+            });
+        }
         for &byte in chunk {
             if self.remaining == 0 {
                 // Expecting a lead byte.
@@ -154,12 +168,6 @@ impl Utf8Validator {
                 self.range_hi = 0xBF;
             }
         }
-        if self.buffer.len() + chunk.len() > self.max_bytes {
-            return Err(WsError::PayloadTooLarge {
-                length: self.buffer.len() + chunk.len(),
-                max: self.max_bytes,
-            });
-        }
         self.buffer.extend_from_slice(chunk);
         Ok(())
     }
@@ -172,8 +180,8 @@ impl Utf8Validator {
                 CloseCode::INVALID_PAYLOAD,
             ));
         }
-        let assembled = std::mem::take(&mut self.buffer).freeze();
-        String::from_utf8(assembled.to_vec()).map_err(|_| {
+        let assembled = std::mem::take(&mut self.buffer);
+        String::from_utf8(assembled).map_err(|_| {
             // Unreachable in practice (the validator already enforced the
             // grammar), but the conversion is the honest final word.
             WsError::protocol(
@@ -235,15 +243,43 @@ impl MessageAssembler {
     pub fn process_frame(&mut self, frame: Frame) -> Result<Option<Message>, WsError> {
         match frame.opcode {
             // Control frames can interleave during fragmented data transmission
-            Opcode::Ping => Ok(Some(Message::Ping(frame.payload))),
-            Opcode::Pong => Ok(Some(Message::Pong(frame.payload))),
+            Opcode::Ping => {
+                if !frame.fin || frame.payload.len() > 125 {
+                    return Err(WsError::protocol(
+                        "Invalid ping control frame",
+                        CloseCode::PROTOCOL_ERROR,
+                    ));
+                }
+                Ok(Some(Message::Ping(frame.payload)))
+            }
+            Opcode::Pong => {
+                if !frame.fin || frame.payload.len() > 125 {
+                    return Err(WsError::protocol(
+                        "Invalid pong control frame",
+                        CloseCode::PROTOCOL_ERROR,
+                    ));
+                }
+                Ok(Some(Message::Pong(frame.payload)))
+            }
             Opcode::Close => {
+                if !frame.fin {
+                    return Err(WsError::protocol(
+                        "Close frame must not be fragmented",
+                        CloseCode::PROTOCOL_ERROR,
+                    ));
+                }
                 let reason = Self::parse_close_payload(&frame.payload)?;
                 Ok(Some(Message::Close(reason)))
             }
 
             // Unfragmented data frames
             Opcode::Text if frame.fin && self.fragmented_opcode.is_none() => {
+                if frame.payload.len() > self.max_message_bytes {
+                    return Err(WsError::PayloadTooLarge {
+                        length: frame.payload.len(),
+                        max: self.max_message_bytes,
+                    });
+                }
                 // Full message in one frame: validate whole.
                 let text = std::str::from_utf8(&frame.payload).map_err(|_| {
                     WsError::protocol("Invalid UTF-8 in text frame", CloseCode::INVALID_PAYLOAD)
@@ -282,9 +318,17 @@ impl MessageAssembler {
                 match kind {
                     DataOpcode::Text => self.utf8.push(&frame.payload)?,
                     DataOpcode::Binary => {
-                        if self.binary_buffer.len() + frame.payload.len() > self.max_message_bytes {
+                        let new_len = self
+                            .binary_buffer
+                            .len()
+                            .checked_add(frame.payload.len())
+                            .ok_or(WsError::PayloadTooLarge {
+                                length: usize::MAX,
+                                max: self.max_message_bytes,
+                            })?;
+                        if new_len > self.max_message_bytes {
                             return Err(WsError::PayloadTooLarge {
-                                length: self.binary_buffer.len() + frame.payload.len(),
+                                length: new_len,
                                 max: self.max_message_bytes,
                             });
                         }
@@ -306,7 +350,14 @@ impl MessageAssembler {
                 match kind {
                     DataOpcode::Text => self.utf8.push(&frame.payload)?,
                     DataOpcode::Binary => {
-                        let new_len = self.binary_buffer.len() + frame.payload.len();
+                        let new_len = self
+                            .binary_buffer
+                            .len()
+                            .checked_add(frame.payload.len())
+                            .ok_or(WsError::PayloadTooLarge {
+                                length: usize::MAX,
+                                max: self.max_message_bytes,
+                            })?;
                         if new_len > self.max_message_bytes {
                             return Err(WsError::PayloadTooLarge {
                                 length: new_len,
@@ -345,6 +396,12 @@ impl MessageAssembler {
 
     /// Parse close payload (RFC 6455 §5.5.1).
     fn parse_close_payload(payload: &[u8]) -> Result<Option<CloseReason>, WsError> {
+        if payload.len() > 125 {
+            return Err(WsError::protocol(
+                "Close frame payload cannot exceed 125 bytes",
+                CloseCode::PROTOCOL_ERROR,
+            ));
+        }
         if payload.is_empty() {
             return Ok(None);
         }

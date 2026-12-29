@@ -4,7 +4,16 @@
 
 use bytes::{Buf, BufMut};
 
-use super::error::WireError;
+/// A QUIC variable-length integer error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VarIntError {
+    /// Input buffer ended before all bytes of the varint were available.
+    #[error("unexpected end of QUIC varint")]
+    UnexpectedEnd,
+    /// Value exceeded [`MAX`] (`2^62 - 1`).
+    #[error("QUIC varint exceeds 2^62-1")]
+    TooLarge,
+}
 
 /// The largest value representable by a QUIC varint.
 pub const MAX: u64 = (1u64 << 62) - 1;
@@ -23,9 +32,9 @@ pub fn encoded_len(value: u64) -> usize {
 }
 
 /// Append `value` in QUIC varint form.
-pub fn encode<B: BufMut>(buf: &mut B, value: u64) -> Result<(), WireError> {
+pub fn encode<B: BufMut>(buf: &mut B, value: u64) -> Result<(), VarIntError> {
     if value > MAX {
-        return Err(WireError::IntegerOverflow);
+        return Err(VarIntError::TooLarge);
     }
     match encoded_len(value) {
         1 => buf.put_u8(value as u8),
@@ -54,12 +63,12 @@ pub fn encode<B: BufMut>(buf: &mut B, value: u64) -> Result<(), WireError> {
 }
 
 /// Read one QUIC varint.
-pub fn decode<B: Buf>(buf: &mut B) -> Result<u64, WireError> {
-    let first = buf.try_get_u8().map_err(|_| WireError::UnexpectedEnd)?;
+pub fn decode<B: Buf>(buf: &mut B) -> Result<u64, VarIntError> {
+    let first = buf.try_get_u8().map_err(|_| VarIntError::UnexpectedEnd)?;
     let length = 1usize << (first >> 6);
     let mut value = u64::from(first & 0x3f);
     for _ in 1..length {
-        let byte = buf.try_get_u8().map_err(|_| WireError::UnexpectedEnd)?;
+        let byte = buf.try_get_u8().map_err(|_| VarIntError::UnexpectedEnd)?;
         value = (value << 8) | u64::from(byte);
     }
     Ok(value)
@@ -104,13 +113,19 @@ mod tests {
     #[test]
     fn truncation_and_overflow_are_errors() {
         let mut empty: &[u8] = &[];
-        assert!(matches!(decode(&mut empty), Err(WireError::UnexpectedEnd)));
+        assert!(matches!(
+            decode(&mut empty),
+            Err(VarIntError::UnexpectedEnd)
+        ));
         let mut short: &[u8] = &[0x40];
-        assert!(matches!(decode(&mut short), Err(WireError::UnexpectedEnd)));
+        assert!(matches!(
+            decode(&mut short),
+            Err(VarIntError::UnexpectedEnd)
+        ));
         let mut out = BytesMut::new();
         assert!(matches!(
             encode(&mut out, MAX + 1),
-            Err(WireError::IntegerOverflow)
+            Err(VarIntError::TooLarge)
         ));
     }
 }

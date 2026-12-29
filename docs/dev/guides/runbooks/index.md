@@ -1,6 +1,6 @@
 # Operational Runbooks
 
-Runbooks are durable diagnostic manuals for subsystems that require hands-on inspection, packet capture, or A/B isolation. The authoring standard is [`../standards/runbooks.md`](../standards/runbooks.md).
+Runbooks are durable diagnostic manuals for subsystems that require hands-on inspection, packet capture, or A/B isolation. The authoring standard is [`runbooks.md`](../../standards/runbooks.md).
 
 ## Playbooks
 

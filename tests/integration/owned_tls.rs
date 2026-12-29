@@ -6,8 +6,6 @@
 //!
 //! The server pins the two versions the engine speaks: TLS 1.3 and TLS 1.2.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 
 use netune::{Connector, TlsRouterConnector};

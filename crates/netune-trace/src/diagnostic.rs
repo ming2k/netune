@@ -36,7 +36,6 @@ pub enum DiagnosticLevel {
     Debug = 3,
 }
 
-/// Where in the transport the diagnostic was raised.
 /// Transport or server lifecycle phase where a diagnostic occurred.
 #[non_exhaustive]
 #[repr(u8)]
@@ -448,11 +447,60 @@ impl DiagnosticRecord {
 /// A bounded side table of diagnostics for one attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawDiagnosticTable"))]
 pub struct DiagnosticTable {
     capacity: usize,
     records: Vec<DiagnosticRecord>,
     dropped: u32,
     next_sequence: u32,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RawDiagnosticTable {
+    capacity: usize,
+    records: Vec<DiagnosticRecord>,
+    dropped: u32,
+    next_sequence: u32,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawDiagnosticTable> for DiagnosticTable {
+    type Error = &'static str;
+
+    fn try_from(raw: RawDiagnosticTable) -> Result<Self, Self::Error> {
+        if raw.capacity == 0 {
+            return Err("DiagnosticTable capacity must be greater than 0");
+        }
+        if raw.records.len() > raw.capacity {
+            return Err("DiagnosticTable records length exceeds capacity");
+        }
+        if raw.next_sequence == 0 {
+            return Err("DiagnosticTable next_sequence must be greater than 0");
+        }
+        let mut prev_seq = 0u32;
+        for record in &raw.records {
+            if record.sequence == 0 {
+                return Err("DiagnosticTable record sequence must be greater than 0");
+            }
+            if record.sequence <= prev_seq {
+                return Err("DiagnosticTable record sequences must be strictly increasing");
+            }
+            prev_seq = record.sequence;
+        }
+        if let Some(last) = raw.records.last()
+            && (raw.next_sequence < last.sequence
+                || (last.sequence < u32::MAX && raw.next_sequence == last.sequence))
+        {
+            return Err("DiagnosticTable next_sequence must follow the last record sequence");
+        }
+        Ok(Self {
+            capacity: raw.capacity,
+            records: raw.records,
+            dropped: raw.dropped,
+            next_sequence: raw.next_sequence,
+        })
+    }
 }
 
 impl Default for DiagnosticTable {
@@ -523,6 +571,31 @@ impl DiagnosticTable {
             .iter()
             .rev()
             .find(|record| record.level == DiagnosticLevel::Error)
+    }
+
+    /// Transform each retained diagnostic record while preserving table
+    /// capacity, drop count, and producer sequence numbers.
+    ///
+    /// Each transformed record retains its original `sequence` even if `f`
+    /// modifies it, keeping [`crate::EventKind::Error`] and
+    /// [`crate::EventKind::Note`] side-table pointers valid.
+    pub fn map_records(&self, mut f: impl FnMut(&DiagnosticRecord) -> DiagnosticRecord) -> Self {
+        let records = self
+            .records
+            .iter()
+            .map(|record| {
+                let sequence = record.sequence;
+                let mut mapped = f(record);
+                mapped.sequence = sequence;
+                mapped
+            })
+            .collect();
+        Self {
+            capacity: self.capacity,
+            records,
+            dropped: self.dropped,
+            next_sequence: self.next_sequence,
+        }
     }
 }
 
@@ -596,5 +669,91 @@ mod tests {
         assert_eq!(table.get(first), None);
         assert_eq!(table.get(second).expect("second").sequence, second);
         assert_eq!(table.get(third).expect("third").sequence, third);
+    }
+
+    #[test]
+    fn map_records_preserves_sequences_capacity_and_drops() {
+        let mut table = DiagnosticTable::new(2);
+        let first = table.push(DiagnosticRecord::new(DiagnosticCode::EGRESS_IO).with_message("a"));
+        let second =
+            table.push(DiagnosticRecord::new(DiagnosticCode::EGRESS_TLS_FAILED).with_message("b"));
+        let third =
+            table.push(DiagnosticRecord::new(DiagnosticCode::EGRESS_HTTP1_LIMIT).with_message("c"));
+        assert_eq!(first, 1);
+
+        let mut mapped = table.map_records(|record| {
+            let mut copy = record.clone();
+            copy.sequence = 999; // must be ignored in favor of original sequence
+            copy.message.clear();
+            copy
+        });
+        assert_eq!(mapped.capacity(), 2);
+        assert_eq!(mapped.dropped(), 1);
+        assert_eq!(mapped.get(first), None);
+        assert_eq!(mapped.get(second).expect("second").sequence, second);
+        assert!(mapped.get(second).expect("second").message.is_empty());
+        assert_eq!(mapped.get(third).expect("third").sequence, third);
+        // Next pushed record continues the sequence space without collision.
+        let fourth = mapped.push(DiagnosticRecord::new(DiagnosticCode::EGRESS_TCP_FAILED));
+        assert_eq!(fourth, 4);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn malformed_diagnostic_table_deserialization_is_rejected() {
+        let mut valid = DiagnosticTable::new(2);
+        valid.push(DiagnosticRecord::new(DiagnosticCode::EGRESS_IO));
+        let json = serde_json::to_string(&valid).expect("serialize");
+        let parsed: DiagnosticTable = serde_json::from_str(&json).expect("valid round-trip");
+        assert_eq!(parsed, valid);
+
+        // Zero capacity.
+        let zero_cap = r#"{"capacity":0,"records":[],"dropped":0,"next_sequence":1}"#;
+        assert!(serde_json::from_str::<DiagnosticTable>(zero_cap).is_err());
+
+        // Zero next_sequence.
+        let zero_next = r#"{"capacity":2,"records":[],"dropped":0,"next_sequence":0}"#;
+        assert!(serde_json::from_str::<DiagnosticTable>(zero_next).is_err());
+
+        let rec1 = serde_json::to_string(&DiagnosticRecord {
+            sequence: 1,
+            ..DiagnosticRecord::new(DiagnosticCode::EGRESS_IO)
+        })
+        .expect("rec1");
+        let rec2 = serde_json::to_string(&DiagnosticRecord {
+            sequence: 2,
+            ..DiagnosticRecord::new(DiagnosticCode::EGRESS_TCP_FAILED)
+        })
+        .expect("rec2");
+        let rec0 = serde_json::to_string(&DiagnosticRecord {
+            sequence: 0,
+            ..DiagnosticRecord::new(DiagnosticCode::EGRESS_IO)
+        })
+        .expect("rec0");
+
+        // records.len() > capacity.
+        let over_cap =
+            format!(r#"{{"capacity":1,"records":[{rec1},{rec2}],"dropped":0,"next_sequence":3}}"#);
+        assert!(serde_json::from_str::<DiagnosticTable>(&over_cap).is_err());
+
+        // Zero sequence on a record.
+        let zero_seq =
+            format!(r#"{{"capacity":2,"records":[{rec0}],"dropped":0,"next_sequence":2}}"#);
+        assert!(serde_json::from_str::<DiagnosticTable>(&zero_seq).is_err());
+
+        // Duplicate sequences.
+        let dup_seq =
+            format!(r#"{{"capacity":4,"records":[{rec1},{rec1}],"dropped":0,"next_sequence":3}}"#);
+        assert!(serde_json::from_str::<DiagnosticTable>(&dup_seq).is_err());
+
+        // Non-monotonic sequences.
+        let non_mono =
+            format!(r#"{{"capacity":4,"records":[{rec2},{rec1}],"dropped":0,"next_sequence":3}}"#);
+        assert!(serde_json::from_str::<DiagnosticTable>(&non_mono).is_err());
+
+        // next_sequence not advancing past last record.
+        let stale_next =
+            format!(r#"{{"capacity":4,"records":[{rec1},{rec2}],"dropped":0,"next_sequence":2}}"#);
+        assert!(serde_json::from_str::<DiagnosticTable>(&stale_next).is_err());
     }
 }

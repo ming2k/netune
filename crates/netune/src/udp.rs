@@ -39,9 +39,7 @@ use netune_trace::{DiagnosticPhase, EventKind, TraceCollector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
-use crate::connect::{
-    Connector, EgressConfinement, Target, is_public_ip, order_happy_eyeballs, parse_authority,
-};
+use crate::connect::{Connector, EgressConfinement, Target, order_happy_eyeballs, parse_authority};
 use crate::dns::{DnsResolver, SystemResolver};
 use crate::error::{ConnectError, NetError, ResolveError};
 use crate::proxy::Proxy;
@@ -260,15 +258,10 @@ impl<R: DnsResolver> UdpConnector<R> {
         if addresses.is_empty() {
             return Err(NetError::Resolve(ResolveError::empty(host)));
         }
-        if self.confinement == EgressConfinement::StrictPublic {
-            for addr in &addresses {
-                if !is_public_ip(addr.ip()) {
-                    return Err(NetError::Security(format!(
-                        "refusing to open a datagram socket to non-public address {} for '{host}'",
-                        addr.ip()
-                    )));
-                }
-            }
+        for addr in &addresses {
+            self.confinement
+                .check(addr.ip())
+                .map_err(|refused| NetError::Security(format!("{refused} for '{host}'")))?;
         }
         Ok(addresses)
     }
@@ -302,7 +295,11 @@ impl<R: DnsResolver> DatagramConnector for UdpConnector<R> {
                     return Err(error);
                 }
             };
-            recorder.mark(EventKind::DnsEnd, addresses.len() as u32, 0);
+            recorder.mark(
+                EventKind::DnsEnd,
+                u32::try_from(addresses.len()).unwrap_or(u32::MAX),
+                0,
+            );
 
             let ordered = order_happy_eyeballs(&addresses);
             let mut last_error = None;
@@ -432,7 +429,7 @@ fn split_datagram_authority(authority: &str) -> Result<(&str, u16), NetError> {
 /// would require `Target` to carry a second address channel that TLS verification
 /// and the pool key must both ignore; that is an architectural change with its
 /// own ADR, not a field to bolt on. The refusal is explicit
-/// ([`NetError::UnsupportedEncoding`]) rather than a silent local resolution,
+/// ([`NetError::Connect`]) rather than a silent local resolution,
 /// because resolving here would move the DNS decision away from the caller that
 /// owns the routing policy. Closing the gap is tracked as a named request, not a
 /// latent surprise.
@@ -502,7 +499,11 @@ impl<C: Connector> DatagramConnector for Socks5DatagramConnector<C> {
                 "socks5 UDP associate",
                 self.proxy.authority(),
                 recorder,
-                socks5_udp_associate(&mut control, self.proxy.authority()),
+                socks5_udp_associate(
+                    &mut control,
+                    self.proxy.authority(),
+                    self.proxy.credentials(),
+                ),
             )
             .await
             {
@@ -515,10 +516,25 @@ impl<C: Connector> DatagramConnector for Socks5DatagramConnector<C> {
             };
             recorder.mark(EventKind::ProxyTunnel, 0, 0);
 
+            let peer = match relay_bound_peer(bound, &self.proxy) {
+                Ok(peer) => peer,
+                Err(error) => {
+                    recorder.record_error(error.diagnostic());
+                    return Err(error);
+                }
+            };
+            if let Some(confinement) = self.inner.egress_confinement()
+                && let Err(refused) = confinement.check(peer.ip())
+            {
+                let err = NetError::Security(format!("{refused} for SOCKS5 UDP relay {peer}"));
+                recorder.record_error(err.diagnostic());
+                return Err(err);
+            }
+
             // The local socket binds a wildcard address, not the reply's: a
             // proxy usually answers with its *own* (often public) address, which
             // cannot be bound here.
-            let any = if bound.is_ipv4() {
+            let any = if peer.is_ipv4() {
                 "0.0.0.0:0"
             } else {
                 "[::]:0"
@@ -527,6 +543,15 @@ impl<C: Connector> DatagramConnector for Socks5DatagramConnector<C> {
                 let err = NetError::Connect(ConnectError::io(
                     DiagnosticPhase::Proxy,
                     self.proxy.authority(),
+                    error,
+                ));
+                recorder.record_error(err.diagnostic());
+                err
+            })?;
+            relay.connect(peer).await.map_err(|error| {
+                let err = NetError::Connect(ConnectError::io(
+                    DiagnosticPhase::Proxy,
+                    peer.to_string(),
                     error,
                 ));
                 recorder.record_error(err.diagnostic());
@@ -541,14 +566,8 @@ impl<C: Connector> DatagramConnector for Socks5DatagramConnector<C> {
                 recorder.record_error(err.diagnostic());
                 err
             })?;
-            let peer = match relay_bound_peer(bound, &self.proxy) {
-                Ok(peer) => peer,
-                Err(error) => {
-                    recorder.record_error(error.diagnostic());
-                    return Err(error);
-                }
-            };
-            let max_datagram_size = max_datagram_size(&relay) - SOCKS5_UDP_HEADER_CEILING;
+            let max_datagram_size =
+                max_datagram_size(&relay).saturating_sub(SOCKS5_UDP_HEADER_CEILING);
 
             recorder.mark(EventKind::UdpOpen, 1, 0);
 
@@ -556,7 +575,6 @@ impl<C: Connector> DatagramConnector for Socks5DatagramConnector<C> {
                 datagrams: Box::new(Socks5AssociatedUdp {
                     relay,
                     destination,
-                    peer,
                     max_datagram_size,
                     _control: std::sync::Mutex::new(control),
                 }),
@@ -619,9 +637,12 @@ fn relay_bound_peer(bound: SocketAddr, proxy: &Proxy) -> Result<SocketAddr, NetE
 fn socks5_udp_destination(authority: &str) -> Result<SocketAddr, NetError> {
     let (host, port) = split_datagram_authority(authority)?;
     let ip = host.parse::<std::net::IpAddr>().map_err(|_| {
-        NetError::UnsupportedEncoding(format!(
-            "socks5 UDP destination {authority:?} is a domain; only literal addresses are supported \
-             (remote name resolution for datagrams is a named gap, not a silent local lookup)"
+        NetError::Connect(ConnectError::config(
+            DiagnosticPhase::Proxy,
+            format!(
+                "socks5 UDP destination {authority:?} is a domain; only literal addresses are supported \
+                 (remote name resolution for datagrams is a named gap, not a silent local lookup)"
+            ),
         ))
     })?;
     Ok(SocketAddr::new(ip, port))
@@ -636,12 +657,12 @@ const SOCKS5_UDP_HEADER_CEILING: usize = 2 + 1 + 1 + 256 + 2;
 
 /// A datagram session riding a SOCKS5 UDP association.
 struct Socks5AssociatedUdp {
+    /// Connected to the negotiated relay peer so the kernel filters off-path
+    /// packets and surfaces ICMP errors.
     relay: UdpSocket,
     /// The encapsulated destination: an association is per-peer by design (see
     /// the module note on confinement), so every datagram names it.
     destination: SocketAddr,
-    /// The proxy's relay address, resolved once at association time.
-    peer: SocketAddr,
     max_datagram_size: usize,
     /// Retained, never driven: a SOCKS5 proxy may tear the association down when
     /// its control connection closes, so the stream must outlive the session.
@@ -663,7 +684,7 @@ impl DatagramTransport for Socks5AssociatedUdp {
             // IPv6 one; deriving it from the encoded length keeps that true even
             // if the encoder grows a field.
             let wrapper = framed.len() - payload.len();
-            let written = self.relay.send_to(&framed, self.peer).await?;
+            let written = self.relay.send(&framed).await?;
             // Report *payload* bytes, never framed bytes: a caller checking
             // `sent == payload.len()` must not see the wrapper's overhead.
             Ok(written.saturating_sub(wrapper).min(payload.len()))
@@ -678,7 +699,7 @@ impl DatagramTransport for Socks5AssociatedUdp {
         Box::pin(async move {
             let mut scratch = vec![0u8; buffer.len() + SOCKS5_UDP_HEADER_CEILING];
             loop {
-                let (received, _from) = self.relay.recv_from(&mut scratch).await?;
+                let received = self.relay.recv(&mut scratch).await?;
                 let Some(decoded) = socks5_udp_decode(&scratch[..received]) else {
                     // Malformed, or a fragment we never emit: dropping it is the
                     // only safe reading, since accepting a partial datagram as
@@ -767,41 +788,26 @@ fn socks5_udp_decode(datagram: &[u8]) -> Option<DecodedDatagram<'_>> {
 /// returns the relay address the proxy allocated.
 ///
 /// The control connection reached the proxy through `inner`, not through
-/// `ProxyConnector`, so the SOCKS5 greeting is this function's job.
+/// `ProxyConnector`, so the SOCKS5 greeting/authentication runs here via the
+/// shared [`crate::proxy::socks5_handshake`] helper.
 async fn socks5_udp_associate(
     control: &mut Box<dyn crate::connect::Transport>,
     proxy_authority: &str,
+    credentials: Option<&(String, String)>,
 ) -> Result<SocketAddr, NetError> {
-    let greeting: &[u8] = &[0x05, 0x01, 0x00];
-    control.write_all(greeting).await.map_err(|error| {
-        NetError::Connect(ConnectError::io(
-            DiagnosticPhase::Proxy,
-            proxy_authority,
-            error,
-        ))
-    })?;
-    let mut chosen = [0u8; 2];
-    control.read_exact(&mut chosen).await.map_err(|error| {
-        NetError::Connect(ConnectError::io(
-            DiagnosticPhase::Proxy,
-            proxy_authority,
-            error,
-        ))
-    })?;
-    if chosen[0] != 0x05 || chosen[1] != 0x00 {
-        // Credentials for a UDP association would need their own exchange; until
-        // an authenticated association is implemented, say so rather than send
-        // datagrams a proxy will drop.
-        return Err(NetError::Connect(ConnectError::proxy(
-            proxy_authority,
-            "socks5: UDP associate needs the no-auth method",
-        )));
-    }
+    crate::proxy::socks5_handshake(control, proxy_authority, credentials).await?;
 
     // UDP ASSOCIATE with a wildcard local address: netune does not know which
     // local address the relay socket will bind to, and proxies accept 0.0.0.0:0.
     let request = [0x05u8, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
     control.write_all(&request).await.map_err(|error| {
+        NetError::Connect(ConnectError::io(
+            DiagnosticPhase::Proxy,
+            proxy_authority,
+            error,
+        ))
+    })?;
+    control.flush().await.map_err(|error| {
         NetError::Connect(ConnectError::io(
             DiagnosticPhase::Proxy,
             proxy_authority,
@@ -1032,7 +1038,7 @@ mod tests {
     #[test]
     fn a_domain_destination_is_refused_with_a_reason() {
         let error = socks5_udp_destination("example.com:53").expect_err("domain");
-        assert_eq!(error.class(), "encoding");
+        assert_eq!(error.class(), "connect");
         assert!(error.to_string().contains("literal"), "{error}");
     }
 

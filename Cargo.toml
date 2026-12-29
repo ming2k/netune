@@ -53,19 +53,18 @@ brotli = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
 http = { workspace = true }
-netune = { path = "crates/netune", version = "0.2.1", default-features = false }
-netune-http1 = { path = "crates/netune-http1", version = "0.2.1" }
-netune-http2 = { path = "crates/netune-http2", version = "0.2.1" }
-netune-http3 = { path = "crates/netune-http3", version = "0.2.1" }
-netune-quic = { path = "crates/netune-quic", version = "0.2.1" }
-netune-server = { path = "crates/netune-server", version = "0.2.1", default-features = false }
-netune-tls = { path = "crates/netune-tls", version = "0.2.1" }
-test-support = { path = "crates/test-support", version = "0.2.1" }
-netune-trace = { path = "crates/netune-trace", version = "0.2.1" }
-netune-webtransport = { path = "crates/netune-webtransport", version = "0.2.1" }
-netune-ws = { path = "crates/netune-ws", version = "0.2.1" }
+netune = { path = "crates/netune", version = "0.3.0", default-features = false }
+netune-http1 = { path = "crates/netune-http1", version = "0.3.0" }
+netune-http2 = { path = "crates/netune-http2", version = "0.3.0" }
+netune-http3 = { path = "crates/netune-http3", version = "0.3.0" }
+netune-quic = { path = "crates/netune-quic", version = "0.3.0" }
+netune-server = { path = "crates/netune-server", version = "0.3.0", default-features = false }
+netune-tls = { path = "crates/netune-tls", version = "0.3.0" }
+test-support = { path = "crates/test-support", version = "0.3.0" }
+netune-trace = { path = "crates/netune-trace", version = "0.3.0" }
+netune-webtransport = { path = "crates/netune-webtransport", version = "0.3.0" }
+netune-ws = { path = "crates/netune-ws", version = "0.3.0" }
 quinn = { workspace = true }
-rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 tokio-rustls = { workspace = true }
@@ -74,11 +73,12 @@ tokio-rustls = { workspace = true }
 workspace = true
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/ming2k/netune"
 
 # Shared external dependencies, pinned once here. Crates reference them with
 # `dep = { workspace = true }` (optionally adding features). Internal crates
@@ -92,8 +92,10 @@ http = "1.4"
 tokio = { version = "1", default-features = false }
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
 rustls-platform-verifier = "0.6"
 aws-lc-rs = "1.18"
+aws-lc-sys = "0.45"
 base64 = "0.22"
 brotli = "8"
 flate2 = { version = "1.1", features = ["zlib-rs"] }

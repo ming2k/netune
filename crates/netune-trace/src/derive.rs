@@ -85,6 +85,7 @@ pub(crate) fn span(start: Option<u64>, end: Option<u64>) -> Reading<u64> {
 pub fn derive(trace: &RequestTrace) -> DerivedTimings {
     let log = &trace.log;
 
+    let mut dispatch = None;
     let mut reused = false;
     let mut dns = (None, None);
     let mut tcp = (None, None);
@@ -93,6 +94,9 @@ pub fn derive(trace: &RequestTrace) -> DerivedTimings {
     let mut body_start = None;
     let mut body_end = None;
     let mut first_frame = None;
+    let mut first_payload_at = None;
+    let mut last_payload_at = None;
+    let mut payload_count: usize = 0;
     let mut validated = None;
     let mut tcp_info = false;
     let mut rtt_min: Option<u64> = None;
@@ -100,11 +104,10 @@ pub fn derive(trace: &RequestTrace) -> DerivedTimings {
     let mut request_sent = None;
     let mut last_write = None;
 
-    let mut output: Vec<(u64, u32)> = Vec::new();
-
     for event in log.iter() {
         let at = event.at_ns;
         match event.kind {
+            EventKind::Dispatch => dispatch = dispatch.or(Some(at)),
             EventKind::ConnectReused => reused = true,
             // The reuse claim is revocable: if the socket turned out to be dead
             // and the attempt reconnected, its phases were really paid. Leaving
@@ -122,7 +125,11 @@ pub fn derive(trace: &RequestTrace) -> DerivedTimings {
             EventKind::BodyStart => body_start = body_start.or(Some(at)),
             EventKind::BodyEnd => body_end = body_end.or(Some(at)),
             EventKind::ProtocolFrame => first_frame = first_frame.or(Some(at)),
-            EventKind::Payload => output.push((at, event.a)),
+            EventKind::Payload => {
+                first_payload_at = first_payload_at.or(Some(at));
+                last_payload_at = Some(at);
+                payload_count = payload_count.saturating_add(1);
+            }
             EventKind::Validated => validated = validated.or(Some(at)),
             EventKind::RequestWriteEnd => request_sent = request_sent.or(Some(at)),
             EventKind::Write => last_write = Some(at),
@@ -135,8 +142,7 @@ pub fn derive(trace: &RequestTrace) -> DerivedTimings {
         }
     }
 
-    let dispatch = log.first_of(EventKind::Dispatch).map(|event| event.at_ns);
-    if dispatch.is_none() {
+    let Some(origin) = dispatch else {
         // Without an origin nothing is measurable against anything.
         return DerivedTimings {
             dns_us: Reading::not_estimable(Reason::NoOrigin),
@@ -155,8 +161,7 @@ pub fn derive(trace: &RequestTrace) -> DerivedTimings {
             rtt_us: Reading::not_estimable(Reason::NoOrigin),
             retransmits: Reading::not_estimable(Reason::NoOrigin),
         };
-    }
-    let origin = dispatch.unwrap_or(0);
+    };
 
     let connect_phase = |pair: (Option<u64>, Option<u64>)| {
         if reused {
@@ -166,29 +171,24 @@ pub fn derive(trace: &RequestTrace) -> DerivedTimings {
         }
     };
 
-    let head_at = head;
-    let first_payload_at = output.first().map(|(at, _)| *at);
-    let last_payload_at = output.last().map(|(at, _)| *at);
-
     let frame_to_payload_us = match (first_frame, first_payload_at) {
-        (Some(frame), Some(payload)) if payload >= frame => {
-            let head_to_body = match (head_at, body_start) {
-                (Some(head), Some(body)) => body.saturating_sub(head),
-                // Without a body-start anchor the batched test cannot be run;
-                // refusing is the honest response.
-                _ => u64::MAX,
-            };
-            if head_to_body < crate::BATCH_GAP_NS {
-                Reading::not_estimable(Reason::TransportBatched)
-            } else {
-                Reading::measured(us(payload - frame))
+        (Some(frame), Some(payload)) if payload >= frame => match (head, body_start) {
+            (Some(head), Some(body)) => {
+                if body.saturating_sub(head) < crate::BATCH_GAP_NS {
+                    Reading::not_estimable(Reason::TransportBatched)
+                } else {
+                    Reading::measured(us(payload - frame))
+                }
             }
-        }
+            // Without both head and body-start anchors the batched test cannot
+            // be run; refusing is the honest response.
+            _ => Reading::not_estimable(Reason::PhaseAbsent),
+        },
         _ => Reading::not_applicable(Reason::PhaseAbsent),
     };
 
     let payload_span_us = match (first_payload_at, last_payload_at) {
-        (Some(first), Some(last)) if output.len() >= 2 && last >= first => {
+        (Some(first), Some(last)) if payload_count >= 2 && last >= first => {
             Reading::measured(us(last - first))
         }
         (Some(_), Some(_)) => Reading::not_applicable(Reason::FewerThanTwoPayloadEvents),

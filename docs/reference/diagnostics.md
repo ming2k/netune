@@ -90,4 +90,4 @@ A failed `netune` attempt returns an `AttemptError` carrying the original error,
 3. If the record is incomplete, check `dropped_events`, `dropped_diagnostics`, and `fidelity` before trusting a missing phase.
 4. For an offline review, write a `TraceBundle` with `netune-diagnostics` and attach it to the failure report. The default policy is production-safe (public fields/text only); `internal()` keeps internal context for local review. Secret fields and text are removed by both policies.
 5. For a regression comparison, run `netune-diagnose diff <baseline> <regression>`. It reports outcome, terminal code, drop counts, and the first event where the logs diverge.
-6. A postmortem action item must name a test, gate, or invariant that verifies the fix. See `docs/dev/postmortems/TEMPLATE.md`.
+6. A postmortem action item must name a test, gate, or invariant that verifies the fix.

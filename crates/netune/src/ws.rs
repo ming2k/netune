@@ -15,7 +15,7 @@ use netune_ws::{
     Opcode, Role, generate_mask,
 };
 
-use crate::error::{ConnectError, NetError};
+use crate::error::NetError;
 
 /// Re-exported from the codec: frame/message size ceilings live with the
 /// framing logic that enforces them.
@@ -158,10 +158,6 @@ pub struct WsStream<S> {
     limits: Limits,
     recorder: Option<TraceCollector>,
     closed: bool,
-    /// Payload of the most recent client-issued ping, awaiting its matching
-    /// pong. Incoming pongs that carry a different payload are peer-initiated
-    /// pongs: liveness evidence, but not a discharge of our probe.
-    outstanding_ping: Option<Bytes>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
@@ -180,7 +176,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             limits,
             recorder,
             closed: false,
-            outstanding_ping: None,
+        }
+    }
+
+    pub(crate) fn record_session_error(&self, message: impl Into<String>) {
+        if let Some(rec) = &self.recorder {
+            rec.record_error(
+                DiagnosticRecord::new(DiagnosticCode::EGRESS_WS_FAILED)
+                    .with_phase(DiagnosticPhase::WebSocket)
+                    .with_message(message),
+            );
         }
     }
 
@@ -199,15 +204,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             };
         }
 
-        let frame = match message {
-            Message::Text(text) => Frame::text(Bytes::from(text)),
-            Message::Binary(bytes) => Frame::binary(bytes),
-            Message::Ping(payload) => {
-                // Track this probe so only its own pong discharges it.
-                self.outstanding_ping = Some(payload.clone());
-                Frame::ping(payload)
-            }
-            Message::Pong(payload) => Frame::pong(payload),
+        let (frame, frame_class) = match message {
+            Message::Text(text) => (Frame::text(Bytes::from(text)), FrameClass::Text),
+            Message::Binary(bytes) => (Frame::binary(bytes), FrameClass::Binary),
+            Message::Ping(payload) => (Frame::ping(payload), FrameClass::KeepAlive),
+            Message::Pong(payload) => (Frame::pong(payload), FrameClass::KeepAlive),
             Message::Close(reason) => {
                 self.closed = true;
                 let (code, desc) = match reason {
@@ -226,9 +227,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                     }
                     rec.record_note(record);
                 }
-                Frame::close(code, &desc)
+                (Frame::close(code, &desc), FrameClass::Close)
             }
         };
+
+        if let Some(ref rec) = self.recorder {
+            rec.mark(
+                EventKind::WsFrame,
+                u32::from(frame_class.code()),
+                u32::try_from(frame.payload.len()).unwrap_or(u32::MAX),
+            );
+        }
 
         self.write_frame(&frame).await
     }
@@ -303,51 +312,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                 if let Some(ref rec) = self.recorder {
                     rec.mark(
                         EventKind::WsFrame,
-                        frame_class.code() as u32,
-                        frame.payload.len() as u32,
+                        u32::from(frame_class.code()),
+                        u32::try_from(frame.payload.len()).unwrap_or(u32::MAX),
                     );
                 }
 
-                // Control frame automatic responses
-                let peer_close = match frame.opcode {
-                    Opcode::Ping => {
-                        // Immediately respond with Pong carrying identical payload
-                        let pong_frame = Frame::pong(frame.payload.clone());
-                        self.write_frame(&pong_frame).await?;
-                        None
-                    }
-                    Opcode::Close if !self.closed => {
-                        // Peer initiated close: echo their code if given
-                        // (RFC 6455 §5.5.1), else 1000.
-                        let echo = FrameDecoder::parse_close_code(&frame.payload)
-                            .unwrap_or(CloseCode::NORMAL);
-                        if let Some(rec) = &self.recorder {
-                            rec.record_note(
-                                DiagnosticRecord::new(DiagnosticCode::EGRESS_WS_CLOSED)
-                                    .with_phase(DiagnosticPhase::WebSocket)
-                                    .with_message("peer requested close")
-                                    .with_field("close_code", echo.0.to_string()),
-                            );
-                        }
-                        let close_reply = Frame::close(Some(echo), "");
-                        // Mark closed before `.await` so cancelling mid-flush under
-                        // `tokio::select!` cannot permit a subsequent data frame
-                        // (RFC 6455 §5.5.1) or misclassify EOF as premature close.
-                        self.closed = true;
-                        let _ = self.write_frame(&close_reply).await;
-                        Some(echo)
-                    }
-                    Opcode::Close => Some(CloseCode::NORMAL),
-                    Opcode::Pong => None,
-                    _ => None,
-                };
-
-                // Assemble into a complete application Message
+                // Validate and assemble the frame BEFORE sending automatic
+                // control replies so malformed close codes or invalid UTF-8
+                // reasons fail immediately instead of being echoed.
                 if let Some(msg) = self
                     .assembler
                     .process_frame(frame)
                     .map_err(|e| NetError::Protocol(format!("WebSocket assemble: {e}")))?
                 {
+                    match &msg {
+                        Message::Ping(payload) => {
+                            let pong_frame = Frame::pong(payload.clone());
+                            self.write_frame(&pong_frame).await?;
+                        }
+                        Message::Close(reason) if !self.closed => {
+                            let echo = reason.as_ref().map(|r| r.code).unwrap_or(CloseCode::NORMAL);
+                            if let Some(rec) = &self.recorder {
+                                rec.record_note(
+                                    DiagnosticRecord::new(DiagnosticCode::EGRESS_WS_CLOSED)
+                                        .with_phase(DiagnosticPhase::WebSocket)
+                                        .with_message("peer requested close")
+                                        .with_field("close_code", echo.0.to_string()),
+                                );
+                            }
+                            let close_reply = Frame::close(Some(echo), "");
+                            // Mark closed before `.await` so cancelling mid-flush under
+                            // `tokio::select!` cannot permit a subsequent data frame
+                            // (RFC 6455 §5.5.1) or misclassify EOF as premature close.
+                            self.closed = true;
+                            let _ = self.write_frame(&close_reply).await;
+                        }
+                        _ => {}
+                    }
+
                     // Message-level event: the assembler saw a complete
                     // message; the frame-level events above already cover
                     // every frame that composed it.
@@ -358,15 +360,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                             Message::Ping(_) | Message::Pong(_) => FrameClass::KeepAlive,
                             Message::Close(_) => FrameClass::Close,
                         };
-                        rec.mark(EventKind::ProtocolFrame, class.code() as u32, 0);
+                        rec.mark(EventKind::ProtocolFrame, u32::from(class.code()), 0);
                     }
                     return Ok(Some(msg));
-                }
-
-                if let Some(echo_code) = peer_close {
-                    // The close frame was consumed by the handshake reply, but
-                    // the peer's close must still surface as a Message::Close.
-                    return Ok(Some(Message::Close(Some(CloseReason::new(echo_code, "")))));
                 }
                 continue;
             }
@@ -376,21 +372,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                 .stream
                 .read_buf(&mut self.read_buf)
                 .await
-                .map_err(|e| {
-                    NetError::Connect(ConnectError::io(DiagnosticPhase::WebSocket, "websocket", e))
-                })?;
+                .map_err(NetError::Io)?;
 
             if bytes_read == 0 {
                 if self.closed {
                     return Ok(None);
                 }
-                if let Some(rec) = &self.recorder {
-                    rec.record_error(
-                        DiagnosticRecord::new(DiagnosticCode::EGRESS_WS_FAILED)
-                            .with_phase(DiagnosticPhase::WebSocket)
-                            .with_message("WebSocket connection closed prematurely by peer"),
-                    );
-                }
+                self.record_session_error("WebSocket connection closed prematurely by peer");
                 return Err(NetError::Protocol(
                     "WebSocket connection closed prematurely by peer".to_string(),
                 ));
@@ -398,46 +386,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         }
     }
 
-    /// Whether a pong carrying `payload` answers the currently outstanding
-    /// client ping. The session layer asks this so only a *matching* pong
-    /// discharges its probe; peer-initiated pongs are liveness evidence but
-    /// not answers.
-    pub fn outstanding_ping_matches(&self, payload: &[u8]) -> bool {
-        self.outstanding_ping
-            .as_ref()
-            .map(|expected| expected.as_ref() == payload)
-            .unwrap_or(false)
-    }
-
     /// Internal helper: append a masked frame and flush `write_buf`
     /// incrementally so dropping the future mid-write never corrupts frame
     /// framing (`[INV-WS-09]`).
     async fn write_frame(&mut self, frame: &Frame) -> Result<(), NetError> {
         let mask = Some(generate_mask());
-        FrameEncoder::encode(frame, mask, &mut self.write_buf);
+        FrameEncoder::encode(frame, mask, &mut self.write_buf)
+            .map_err(|e| NetError::Protocol(format!("WebSocket encode: {e}")))?;
         self.flush_write_buf().await
     }
 
     async fn flush_write_buf(&mut self) -> Result<(), NetError> {
         while !self.write_buf.is_empty() {
-            let written = self.stream.write(&self.write_buf).await.map_err(|e| {
-                NetError::Connect(ConnectError::io(DiagnosticPhase::WebSocket, "websocket", e))
-            })?;
+            let written = self
+                .stream
+                .write(&self.write_buf)
+                .await
+                .map_err(NetError::Io)?;
             if written == 0 {
-                return Err(NetError::Connect(ConnectError::io(
-                    DiagnosticPhase::WebSocket,
-                    "websocket",
-                    std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "failed to write WebSocket frame",
-                    ),
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write WebSocket frame",
                 )));
             }
             self.write_buf.advance(written);
         }
-        self.stream.flush().await.map_err(|e| {
-            NetError::Connect(ConnectError::io(DiagnosticPhase::WebSocket, "websocket", e))
-        })?;
+        self.stream.flush().await.map_err(NetError::Io)?;
         Ok(())
     }
 }

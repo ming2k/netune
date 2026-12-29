@@ -45,11 +45,9 @@ fn key(authority: &str) -> PoolKey {
     PoolKey::new(authority, ConnectionIdentity::default())
 }
 
-fn take_http1(pool: &Pool, authority: &str) -> Http1Idle {
-    match pool.take(&key(authority)) {
-        Some(IdleConnection::Http1(idle)) => idle,
-        None => panic!("expected an idle connection"),
-    }
+fn take_http1(pool: &Pool, authority: &str) -> IdleConnection {
+    pool.take(&key(authority))
+        .expect("expected an idle connection")
 }
 
 fn pool(max_idle: usize, idle_timeout: Duration) -> Pool {
@@ -136,26 +134,36 @@ fn a_stale_connection_is_discarded_rather_than_reused() {
     );
 }
 
-#[test]
-fn a_candidate_the_caller_cannot_drive_is_left_in_place() {
-    let pool = pool(2, Duration::from_secs(60));
-    pool.put(
-        &key("example:443"),
-        idle_stream(),
-        BytesMut::new(),
-        None,
-        None,
-    );
-    assert!(
-        pool.take_matching(&key("example:443"), |protocol| protocol != Protocol::Http1)
-            .is_none(),
-        "an HTTP/1.1 socket must not be handed to a caller that wants HTTP/2"
-    );
-    assert_eq!(
-        pool.idle_count(&key("example:443")),
-        1,
-        "the rejected candidate must remain available to a compatible request"
-    );
+#[tokio::test]
+async fn saturated_authority_does_not_starve_other_authorities_globally() {
+    let pool = Pool::new(PoolConfig {
+        max_in_flight_per_authority: Some(1),
+        max_in_flight_total: Some(2),
+        ..PoolConfig::default()
+    });
+    let _p1 = pool
+        .acquire_in_flight("slow.example:443")
+        .await
+        .expect("permit 1")
+        .expect("bounded");
+
+    // Queue a waiter behind slow.example:443 — it must wait on per-authority
+    // BEFORE grabbing a global permit, leaving the 2nd global slot free for
+    // fast.example:443.
+    let pool_clone = pool.clone();
+    let waiter =
+        tokio::spawn(async move { pool_clone.acquire_in_flight("slow.example:443").await });
+    tokio::task::yield_now().await;
+
+    let fast = tokio::time::timeout(
+        Duration::from_millis(100),
+        pool.acquire_in_flight("fast.example:443"),
+    )
+    .await
+    .expect("fast authority must not be starved by slow authority waiter")
+    .expect("permit");
+    assert!(fast.is_some());
+    waiter.abort();
 }
 
 /// Same authority, same pool, two runtimes: the second runtime must not
@@ -422,20 +430,25 @@ async fn shared_h2_session_bounds_concurrent_permits_and_evicts_on_goaway() {
     pool.register_http2(&k, session, Some(1234), None);
     assert_eq!(pool.idle_count(&k), 1);
 
-    let c1 = pool.checkout_http2(&k).expect("permit 1");
+    let c1 = pool.checkout_http2(&k, false).expect("permit 1");
     assert_eq!(pool.idle_count(&k), 0, "busy session is no longer idle");
-    let c2 = pool.checkout_http2(&k).expect("permit 2");
-    assert!(pool.checkout_http2(&k).is_none(), "max streams = 2 reached");
+    let c2 = pool.checkout_http2(&k, false).expect("permit 2");
+    assert!(
+        pool.checkout_http2(&k, false).is_none(),
+        "max streams = 2 reached"
+    );
 
     drop(c1);
-    let c3 = pool.checkout_http2(&k).expect("slot freed on permit drop");
+    let c3 = pool
+        .checkout_http2(&k, false)
+        .expect("slot freed on permit drop");
     drop(c2);
     drop(c3);
     assert_eq!(pool.idle_count(&k), 1);
 
     let _ = goaway_tx.send(());
     server.await.expect("server");
-    assert!(pool.checkout_http2(&k).is_none());
+    assert!(pool.checkout_http2(&k, false).is_none());
     assert_eq!(pool.idle_count(&k), 0);
 }
 

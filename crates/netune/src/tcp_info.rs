@@ -63,19 +63,18 @@ pub fn start(socket: std::net::TcpStream, recorder: TraceCollector, interval: Du
 
 /// Duplicate a socket's descriptor so sampling outlives any single borrow.
 ///
+/// Uses `AsFd::try_clone_to_owned` (`F_DUPFD_CLOEXEC`) so the duplicated
+/// descriptor is close-on-exec and constructed without `unsafe`.
+///
 /// `None` when the platform refuses the duplicate, which costs only the
 /// RTT/retransmit scopes — never a fabricated value.
 #[cfg(unix)]
-pub fn duplicate<S: std::os::fd::AsRawFd>(source: &S) -> Option<std::net::TcpStream> {
-    use std::os::fd::{FromRawFd, RawFd};
-
-    // SAFETY: `source` owns a live descriptor; `dup` returns a new one.
-    let fd: RawFd = unsafe { libc::dup(source.as_raw_fd()) };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: `fd` is a fresh, owned descriptor that nothing else owns.
-    Some(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+pub fn duplicate<S: std::os::fd::AsFd>(source: &S) -> Option<std::net::TcpStream> {
+    source
+        .as_fd()
+        .try_clone_to_owned()
+        .ok()
+        .map(std::net::TcpStream::from)
 }
 
 #[cfg(not(unix))]
@@ -105,6 +104,15 @@ pub fn sample(stream: &std::net::TcpStream) -> Option<TcpSample> {
         )
     };
     if result != 0 {
+        return None;
+    }
+    let min_len = (std::mem::offset_of!(libc::tcp_info, tcpi_rtt)
+        + std::mem::size_of_val(&info.tcpi_rtt))
+    .max(
+        std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans)
+            + std::mem::size_of_val(&info.tcpi_total_retrans),
+    );
+    if (length as usize) < min_len {
         return None;
     }
     Some(TcpSample {

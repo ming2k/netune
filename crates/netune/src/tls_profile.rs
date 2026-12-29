@@ -228,34 +228,20 @@ impl TlsProfile {
         &self,
         server_name: &str,
     ) -> Result<(ClientHello, Vec<ClientKeyShare>), crate::error::NetError> {
+        let mut entropy = [0u8; 32 + 32 + 8 + 32];
+        netune_tls::hello::fill_random(&mut entropy).map_err(|error| {
+            crate::error::NetError::Connect(crate::error::ConnectError::tls(
+                server_name,
+                format!("TLS randomness: {error}"),
+            ))
+        })?;
         let mut random = [0u8; 32];
-        netune_tls::hello::fill_random(&mut random).map_err(|error| {
-            crate::error::NetError::Connect(crate::error::ConnectError::tls(
-                server_name,
-                format!("TLS randomness: {error}"),
-            ))
-        })?;
-        let mut session_id = [0u8; 32];
-        netune_tls::hello::fill_random(&mut session_id).map_err(|error| {
-            crate::error::NetError::Connect(crate::error::ConnectError::tls(
-                server_name,
-                format!("TLS randomness: {error}"),
-            ))
-        })?;
+        random.copy_from_slice(&entropy[0..32]);
+        let session_id = &entropy[32..64];
         let mut grease_seed = [0u8; 8];
-        netune_tls::hello::fill_random(&mut grease_seed).map_err(|error| {
-            crate::error::NetError::Connect(crate::error::ConnectError::tls(
-                server_name,
-                format!("TLS randomness: {error}"),
-            ))
-        })?;
+        grease_seed.copy_from_slice(&entropy[64..72]);
         let mut permutation_seed = [0u8; 32];
-        netune_tls::hello::fill_random(&mut permutation_seed).map_err(|error| {
-            crate::error::NetError::Connect(crate::error::ConnectError::tls(
-                server_name,
-                format!("TLS randomness: {error}"),
-            ))
-        })?;
+        permutation_seed.copy_from_slice(&entropy[72..104]);
 
         let shares =
             ClientKeyShare::generate(&self.blueprint.key_share_groups).map_err(|error| {
@@ -276,7 +262,7 @@ impl TlsProfile {
             .build(BlueprintBuildParams {
                 server_name,
                 random,
-                session_id: &session_id,
+                session_id,
                 key_shares: entries,
                 grease_seed,
                 permutation_seed,

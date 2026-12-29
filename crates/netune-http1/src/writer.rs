@@ -30,7 +30,10 @@ use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::error::HttpError;
-use crate::head::RequestHead;
+use crate::head::{RequestHead, validate_raw_header};
+use crate::stream::{
+    TransferEncoding, TransferEncodingParser, framing_headers, parse_content_length_value,
+};
 
 /// How a streamed request body is framed on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +90,11 @@ impl<W: AsyncWrite + Unpin> RequestWriter<W> {
         }
         match self.framing {
             RequestFraming::Length(declared) => {
-                let after = self.written + bytes.len() as u64;
+                let Some(after) = self.written.checked_add(bytes.len() as u64) else {
+                    return Err(HttpError::Protocol(
+                        "the request body exceeds the content-length the head declared",
+                    ));
+                };
                 if after > declared {
                     return Err(HttpError::Protocol(
                         "the request body exceeds the content-length the head declared",
@@ -138,57 +145,36 @@ impl<W: AsyncWrite + Unpin> RequestWriter<W> {
 }
 
 fn classify_request_framing(head: &RequestHead) -> Result<RequestFraming, HttpError> {
-    let mut content_length: Option<u64> = None;
-    let mut chunked = false;
-    let check_pair = |name: &str,
-                      value: &str,
-                      cl: &mut Option<u64>,
-                      chunked: &mut bool|
-     -> Result<(), HttpError> {
-        if name.eq_ignore_ascii_case("content-length") {
-            let parsed = value
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| HttpError::Protocol("invalid request content-length header"))?;
-            if let Some(prev) = cl
-                && *prev != parsed
-            {
-                return Err(HttpError::Protocol(
-                    "conflicting content-length headers on request",
-                ));
-            }
-            *cl = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if value.trim().eq_ignore_ascii_case("chunked") {
-                *chunked = true;
-            } else {
-                return Err(HttpError::Protocol(
-                    "streaming request transfer-encoding must be chunked",
-                ));
-            }
-        }
-        Ok(())
-    };
-
-    if let Some(raw) = &head.raw_headers {
+    let (te, content_length) = if let Some(raw) = &head.raw_headers {
+        let mut content_length = None;
+        let mut te = TransferEncodingParser::default();
         for (name, value) in raw {
-            check_pair(name, value, &mut content_length, &mut chunked)?;
+            validate_raw_header(name, value)?;
+            if name.eq_ignore_ascii_case("content-length") {
+                parse_content_length_value(value.as_bytes(), &mut content_length)?;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                te.feed(value.as_bytes())?;
+            }
         }
+        (te.finish()?, content_length)
     } else {
-        for (name, value) in &head.headers {
-            let value = value
-                .to_str()
-                .map_err(|_| HttpError::Protocol("non-ASCII request framing header"))?;
-            check_pair(name.as_str(), value, &mut content_length, &mut chunked)?;
-        }
-    }
-    match (content_length, chunked) {
-        (Some(_), true) => Err(HttpError::Protocol(
+        framing_headers(&head.headers)?
+    };
+    match (content_length, te) {
+        (
+            Some(_),
+            TransferEncoding::Chunked
+            | TransferEncoding::OtherThenChunked
+            | TransferEncoding::NotChunkedFinal,
+        ) => Err(HttpError::Protocol(
             "request declares both content-length and transfer-encoding",
         )),
-        (Some(len), false) => Ok(RequestFraming::Length(len)),
-        (None, true) => Ok(RequestFraming::Chunked),
-        (None, false) => Err(HttpError::Protocol(
+        (Some(len), TransferEncoding::None) => Ok(RequestFraming::Length(len)),
+        (None, TransferEncoding::Chunked) => Ok(RequestFraming::Chunked),
+        (None, TransferEncoding::OtherThenChunked | TransferEncoding::NotChunkedFinal) => Err(
+            HttpError::Protocol("streaming request transfer-encoding must be chunked"),
+        ),
+        (None, TransferEncoding::None) => Err(HttpError::Protocol(
             "streaming request head must declare content-length or transfer-encoding: chunked",
         )),
     }
@@ -250,6 +236,7 @@ fn encode_head(
     let mut wrote_length = false;
     if let Some(raw_headers) = &head.raw_headers {
         for (name, value) in raw_headers {
+            validate_raw_header(name, value)?;
             if name.eq_ignore_ascii_case("content-length") {
                 wrote_length = true;
             }
@@ -406,5 +393,55 @@ mod tests {
             .await
             .expect_err("conflicting framing must fail");
         assert_eq!(error.class(), "protocol");
+    }
+
+    #[tokio::test]
+    async fn raw_headers_reject_crlf_nul_empty_and_colon_names() {
+        let bad_cases = [
+            ("", "value"),
+            ("Bad:Name", "value"),
+            ("Bad\r\nName", "value"),
+            ("Bad\0Name", "value"),
+            ("X-Header", "ok\r\nInjected: yes"),
+            ("X-Header", "ok\nInjected: yes"),
+            ("X-Header", "ok\rInjected: yes"),
+            ("X-Header", "ok\0nul"),
+        ];
+        for (name, value) in bad_cases {
+            let head = RequestHead::new(Method::GET, "/").with_raw_header(name, value);
+            let mut out = Vec::new();
+            let err = write_request(&mut out, &head, None)
+                .await
+                .expect_err("must reject raw header injection");
+            assert_eq!(err.class(), "protocol", "case ({name:?}, {value:?})");
+            assert!(out.is_empty(), "must not write any bytes on error");
+
+            let mut out2 = Vec::new();
+            let err2 = write_request_head(&mut out2, &head)
+                .await
+                .expect_err("write_request_head must reject raw header injection");
+            assert_eq!(err2.class(), "protocol");
+            assert!(out2.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_request_writer_enforces_strict_framing_grammar() {
+        for bad_cl in ["+5", "-1", "5, 6", "5,", ""] {
+            let head =
+                RequestHead::new(Method::POST, "/upload").with_raw_header("Content-Length", bad_cl);
+            let err = RequestWriter::start(Vec::new(), &head)
+                .await
+                .expect_err("malformed CL must fail");
+            assert_eq!(err.class(), "protocol", "CL {bad_cl:?}");
+        }
+        for bad_te in ["chunked, chunked", "gzip, chunked", "chunked, gzip", "gzip"] {
+            let head = RequestHead::new(Method::POST, "/upload")
+                .with_raw_header("Transfer-Encoding", bad_te);
+            let err = RequestWriter::start(Vec::new(), &head)
+                .await
+                .expect_err("malformed/unsupported TE must fail");
+            assert_eq!(err.class(), "protocol", "TE {bad_te:?}");
+        }
     }
 }

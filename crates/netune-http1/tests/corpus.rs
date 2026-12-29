@@ -224,11 +224,65 @@ async fn a_malformed_status_line_is_rejected() {
         &b"NOTHTTP 200 OK\r\ncontent-length: 0\r\n\r\n"[..],
         b"HTTP/1.1 abc OK\r\ncontent-length: 0\r\n\r\n",
         b"HTTP/1.1 99\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 +200 OK\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 0200 OK\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 +99 OK\r\ncontent-length: 0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nbroken-header\r\n\r\n",
     ] {
         let error = read_all(line, 4, Method::GET)
             .await
             .expect_err("must reject");
-        assert_eq!(error.class(), "protocol");
+        assert_eq!(error.class(), "protocol", "case {line:?}");
     }
+}
+
+#[tokio::test]
+async fn client_reader_exposes_chunked_trailers() {
+    let mut reader = Http1Reader::new(ScriptedIo::chunked(CHUNKED_RESPONSE, 3));
+    let head = reader.read_response_head(&Method::GET).await.expect("head");
+    assert_eq!(head.body, BodyKind::Chunked);
+    let body = reader.read_body_to_end().await.expect("body");
+    assert_eq!(&body[..], b"data: a\ndata: b");
+    let trailers = reader.take_trailers().expect("trailers present");
+    assert_eq!(trailers.get("x-trace").unwrap(), "done");
+    assert!(reader.take_trailers().is_none(), "take_trailers consumes");
+}
+
+#[tokio::test]
+async fn client_transfer_encoding_rules_are_strict() {
+    // obs-text in Transfer-Encoding must be rejected rather than silently skipped.
+    let obs_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\x80\r\n\r\n0\r\n\r\n";
+    let err = read_all(obs_te, 8, Method::GET)
+        .await
+        .expect_err("obs-text TE must fail");
+    assert_eq!(err.class(), "protocol");
+
+    // Duplicate `chunked` must be rejected.
+    let dup = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n";
+    let err = read_all(dup, 8, Method::GET)
+        .await
+        .expect_err("duplicate chunked must fail");
+    assert_eq!(err.class(), "protocol");
+
+    // RFC 9112 §6.3: when `chunked` is NOT the final coding on a response,
+    // framing is UntilClose rather than Chunked.
+    let not_final = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nraw-until-eof";
+    let mut reader = Http1Reader::new(ScriptedIo::chunked(not_final, 8));
+    let head = reader.read_response_head(&Method::GET).await.expect("head");
+    assert_eq!(head.body, BodyKind::UntilClose);
+    let body = reader.read_body_to_end().await.expect("body");
+    assert_eq!(&body[..], b"raw-until-eof");
+}
+
+#[tokio::test]
+async fn http_error_display_uses_neutral_message_wording() {
+    let proto = HttpError::Protocol("bad").to_string();
+    let limit = HttpError::LimitExceeded("max_head_bytes").to_string();
+    let inc = HttpError::Incomplete("eof").to_string();
+    assert!(proto.contains("HTTP message"), "{proto}");
+    assert!(limit.contains("HTTP message"), "{limit}");
+    assert!(inc.contains("HTTP message"), "{inc}");
+    assert!(!proto.contains("response"), "{proto}");
+    assert!(!limit.contains("response"), "{limit}");
+    assert!(!inc.contains("response"), "{inc}");
 }

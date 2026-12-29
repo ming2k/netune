@@ -60,7 +60,7 @@ fn frame_encoding_agrees_with_tungstenite_across_length_boundaries() {
         let frame = our_frame(size, 31);
 
         let mut ours = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut ours);
+        FrameEncoder::encode(&frame, None, &mut ours).expect("encode");
 
         let theirs = tungstenite_encode(&frame);
         assert_eq!(
@@ -90,7 +90,7 @@ fn wire_bytes_decode_identically_across_length_boundaries() {
         // Encode with ours, decode with tungstenite (via its public
         // FrameSocket reader over an in-memory stream).
         let mut buf = BytesMut::new();
-        FrameEncoder::encode(&frame, None, &mut buf);
+        FrameEncoder::encode(&frame, None, &mut buf).expect("encode");
         let mut socket = FrameSocket::new(Cursor::new(buf.to_vec()));
         let tframe = socket
             .read(Some(1024 * 1024))

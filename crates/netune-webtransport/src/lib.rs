@@ -5,7 +5,7 @@
 //! # Experimental status
 //!
 //! This crate is **experimental**, not production-stable. The draft, browser
-//! support, and the public API may change between `0.0.x` releases. Reliable
+//! support, and the public API may change between `0.x` releases. Reliable
 //! `RESET_STREAM_AT` is implemented; browser interoperability and draft-version
 //! negotiation remain open gates; see `docs/reference/stability.md`.
 
@@ -295,7 +295,7 @@ fn parse_header(
     let mut cursor = input;
     let kind = match netune_quic::wire::varint::decode(&mut cursor) {
         Ok(kind) => kind,
-        Err(netune_quic::wire::WireError::UnexpectedEnd) => return Ok(None),
+        Err(netune_quic::wire::varint::VarIntError::UnexpectedEnd) => return Ok(None),
         Err(error) => return Err(WebTransportError::Wire(error.to_string())),
     };
     if kind != expected {
@@ -303,7 +303,7 @@ fn parse_header(
     }
     let session = match netune_quic::wire::varint::decode(&mut cursor) {
         Ok(session) => session,
-        Err(netune_quic::wire::WireError::UnexpectedEnd) => return Ok(None),
+        Err(netune_quic::wire::varint::VarIntError::UnexpectedEnd) => return Ok(None),
         Err(error) => return Err(WebTransportError::Wire(error.to_string())),
     };
     Ok(Some((SessionId::new(session)?, input.len() - cursor.len())))
@@ -440,15 +440,20 @@ impl ControlCapsule {
             WT_DATA_BLOCKED => Self::DataBlocked(parse_varint(&capsule.value)?),
             _ => return Ok(None),
         };
-        if let Self::MaxStreams { maximum, .. }
-        | Self::StreamsBlocked { maximum, .. }
-        | Self::MaxData(maximum)
-        | Self::DataBlocked(maximum) = out
-            && maximum > (1 << 62) - 1
-        {
-            return Err(WebTransportError::Capsule(
-                "WebTransport flow-control value is out of range".to_string(),
-            ));
+        match &out {
+            Self::MaxStreams { maximum, .. } | Self::StreamsBlocked { maximum, .. }
+                if *maximum > (1 << 60) =>
+            {
+                return Err(WebTransportError::Capsule(
+                    "WebTransport stream flow-control value exceeds 2^60".to_string(),
+                ));
+            }
+            Self::MaxData(maximum) | Self::DataBlocked(maximum) if *maximum > (1 << 62) - 1 => {
+                return Err(WebTransportError::Capsule(
+                    "WebTransport data flow-control value exceeds 2^62-1".to_string(),
+                ));
+            }
+            _ => {}
         }
         Ok(Some(out))
     }

@@ -198,6 +198,21 @@ pub enum Frame {
         /// HPACK-encoded promised request headers.
         header_block: Bytes,
     },
+    /// An unrecognized extension frame type (RFC 9113 §4.1).
+    ///
+    /// Endpoints MUST ignore unknown frame types outside a `HEADERS`/`CONTINUATION`
+    /// header block and MUST reject them inside one. Payload bytes are discarded
+    /// upon decoding.
+    Unknown {
+        /// Raw 8-bit frame type code.
+        frame_type: u8,
+        /// Raw 8-bit flags bitfield.
+        flags: u8,
+        /// 31-bit stream identifier.
+        stream_id: u32,
+        /// Declared payload length in bytes.
+        payload_len: u32,
+    },
 }
 
 impl Frame {
@@ -400,6 +415,20 @@ impl Frame {
                 buf.put_u32(*promised_stream_id & 0x7FFFFFFF);
                 buf.extend_from_slice(header_block);
             }
+            Self::Unknown {
+                frame_type,
+                flags,
+                stream_id,
+                ..
+            } => {
+                let header = FrameHeader {
+                    length: 0,
+                    frame_type: *frame_type,
+                    flags: *flags,
+                    stream_id: *stream_id,
+                };
+                buf.extend_from_slice(&header.encode());
+            }
         }
         buf.freeze()
     }
@@ -417,11 +446,23 @@ impl Frame {
     ///
     /// # Errors
     ///
-    /// A pad length longer than the payload, a `HEADERS` frame carrying `PRIORITY` with no
+    /// A payload whose length disagrees with `header.length`, an illegal stream identifier
+    /// (`stream_id == 0` on stream-scoped frames or `stream_id != 0` on connection-scoped frames),
+    /// a pad length longer than the payload, a `HEADERS` frame carrying `PRIORITY` with no
     /// room for its 5-octet prefix, and any frame whose own length rule is violated.
     pub fn decode(header: &FrameHeader, payload: Bytes) -> Result<Self, H2Error> {
+        if payload.len() != header.length as usize {
+            return Err(H2Error::FrameSize(format!(
+                "frame header declares {} bytes but payload has {} bytes",
+                header.length,
+                payload.len()
+            )));
+        }
         match header.frame_type {
             FRAME_DATA => {
+                if header.stream_id == 0 {
+                    return Err(H2Error::Protocol("DATA on stream 0".into()));
+                }
                 let pad = strip_pad(header.flags, &payload, "DATA")?;
                 Ok(Self::Data {
                     stream_id: header.stream_id,
@@ -430,6 +471,9 @@ impl Frame {
                 })
             }
             FRAME_HEADERS => {
+                if header.stream_id == 0 {
+                    return Err(H2Error::Protocol("HEADERS on stream 0".into()));
+                }
                 let mut block = payload;
                 if header.flags & FLAG_PADDED != 0 {
                     block = strip_pad(header.flags, &block, "HEADERS")?;
@@ -450,29 +494,28 @@ impl Frame {
                 })
             }
             FRAME_PRIORITY => {
+                if header.stream_id == 0 {
+                    return Err(H2Error::Protocol("PRIORITY on stream 0".into()));
+                }
                 if header.length != 5 {
                     return Err(H2Error::FrameSize(
                         "PRIORITY must be exactly 5 bytes".into(),
                     ));
                 }
-                if header.stream_id == 0 {
-                    return Err(H2Error::Protocol("PRIORITY on stream 0".into()));
-                }
-                let dependency = payload[0..4].to_vec();
-                let raw = u32::from_be_bytes([
-                    dependency[0] & 0x7F,
-                    dependency[1],
-                    dependency[2],
-                    dependency[3],
-                ]);
+                let exclusive = (payload[0] & 0x80) != 0;
+                let stream_dependency =
+                    u32::from_be_bytes([payload[0] & 0x7F, payload[1], payload[2], payload[3]]);
                 Ok(Self::Priority {
                     stream_id: header.stream_id,
-                    exclusive: dependency[0] & 0x80 != 0,
-                    stream_dependency: raw,
+                    exclusive,
+                    stream_dependency,
                     weight: payload[4],
                 })
             }
             FRAME_SETTINGS => {
+                if header.stream_id != 0 {
+                    return Err(H2Error::Protocol("SETTINGS on non-zero stream".into()));
+                }
                 let ack = (header.flags & FLAG_ACK) != 0;
                 if ack {
                     if header.length != 0 {
@@ -504,6 +547,9 @@ impl Frame {
                 }
             }
             FRAME_PING => {
+                if header.stream_id != 0 {
+                    return Err(H2Error::Protocol("PING on non-zero stream".into()));
+                }
                 if header.length != 8 {
                     return Err(H2Error::FrameSize(
                         "PING frame must be exactly 8 bytes".into(),
@@ -528,6 +574,9 @@ impl Frame {
                 })
             }
             FRAME_RST_STREAM => {
+                if header.stream_id == 0 {
+                    return Err(H2Error::Protocol("RST_STREAM on stream 0".into()));
+                }
                 if header.length != 4 {
                     return Err(H2Error::FrameSize("RST_STREAM must be 4 bytes".into()));
                 }
@@ -539,6 +588,9 @@ impl Frame {
                 })
             }
             FRAME_GOAWAY => {
+                if header.stream_id != 0 {
+                    return Err(H2Error::Protocol("GOAWAY on non-zero stream".into()));
+                }
                 if header.length < 8 {
                     return Err(H2Error::FrameSize("GOAWAY must be at least 8 bytes".into()));
                 }
@@ -553,12 +605,20 @@ impl Frame {
                     debug_data,
                 })
             }
-            FRAME_CONTINUATION => Ok(Self::Continuation {
-                stream_id: header.stream_id,
-                end_headers: (header.flags & FLAG_END_HEADERS) != 0,
-                header_block: payload,
-            }),
+            FRAME_CONTINUATION => {
+                if header.stream_id == 0 {
+                    return Err(H2Error::Protocol("CONTINUATION on stream 0".into()));
+                }
+                Ok(Self::Continuation {
+                    stream_id: header.stream_id,
+                    end_headers: (header.flags & FLAG_END_HEADERS) != 0,
+                    header_block: payload,
+                })
+            }
             FRAME_PUSH_PROMISE => {
+                if header.stream_id == 0 {
+                    return Err(H2Error::Protocol("PUSH_PROMISE on stream 0".into()));
+                }
                 let mut block = payload;
                 if header.flags & FLAG_PADDED != 0 {
                     block = strip_pad(header.flags, &block, "PUSH_PROMISE")?;
@@ -577,7 +637,12 @@ impl Frame {
                     header_block: block.slice(4..),
                 })
             }
-            other => Err(H2Error::Protocol(format!("unhandled frame type {other}"))),
+            other => Ok(Self::Unknown {
+                frame_type: other,
+                flags: header.flags,
+                stream_id: header.stream_id,
+                payload_len: header.length,
+            }),
         }
     }
 }
@@ -638,5 +703,100 @@ mod tests {
         let header = FrameHeader::parse(&bytes[..FRAME_HEADER_LEN]).expect("header");
         let decoded = Frame::decode(&header, bytes.slice(FRAME_HEADER_LEN..)).expect("decode");
         assert_eq!(frame, decoded);
+    }
+
+    #[test]
+    fn decode_rejects_mismatched_payload_length_without_panicking() {
+        for (frame_type, declared_len, stream_id) in [
+            (FRAME_PRIORITY, 5, 1),
+            (FRAME_PING, 8, 0),
+            (FRAME_WINDOW_UPDATE, 4, 0),
+            (FRAME_RST_STREAM, 4, 1),
+            (FRAME_GOAWAY, 8, 0),
+        ] {
+            let header = FrameHeader::new(declared_len, frame_type, 0, stream_id);
+            let err = Frame::decode(&header, Bytes::new()).expect_err("must reject short payload");
+            assert!(matches!(err, H2Error::FrameSize(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn decode_enforces_rfc9113_stream_id_constraints() {
+        // Connection-scoped frames MUST use stream 0.
+        assert!(matches!(
+            Frame::decode(&FrameHeader::new(0, FRAME_SETTINGS, 0, 1), Bytes::new()),
+            Err(H2Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Frame::decode(
+                &FrameHeader::new(8, FRAME_PING, 0, 1),
+                Bytes::from_static(&[0u8; 8])
+            ),
+            Err(H2Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Frame::decode(
+                &FrameHeader::new(8, FRAME_GOAWAY, 0, 1),
+                Bytes::from_static(&[0u8; 8])
+            ),
+            Err(H2Error::Protocol(_))
+        ));
+
+        // Stream-scoped frames MUST use a non-zero stream id.
+        assert!(matches!(
+            Frame::decode(&FrameHeader::new(0, FRAME_DATA, 0, 0), Bytes::new()),
+            Err(H2Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Frame::decode(&FrameHeader::new(0, FRAME_HEADERS, 0, 0), Bytes::new()),
+            Err(H2Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Frame::decode(
+                &FrameHeader::new(4, FRAME_RST_STREAM, 0, 0),
+                Bytes::from_static(&[0u8; 4])
+            ),
+            Err(H2Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Frame::decode(&FrameHeader::new(0, FRAME_CONTINUATION, 0, 0), Bytes::new()),
+            Err(H2Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Frame::decode(
+                &FrameHeader::new(4, FRAME_PUSH_PROMISE, 0, 0),
+                Bytes::from_static(&[0, 0, 0, 2])
+            ),
+            Err(H2Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_extension_frames_decode_to_unknown_variant() {
+        let header = FrameHeader::new(6, 0x0a, 0x02, 0);
+        let frame = Frame::decode(&header, Bytes::from_static(b"altsvc")).expect("decode unknown");
+        assert_eq!(
+            frame,
+            Frame::Unknown {
+                frame_type: 0x0a,
+                flags: 0x02,
+                stream_id: 0,
+                payload_len: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn priority_frame_round_trip_without_allocation() {
+        let original = Frame::Priority {
+            stream_id: 3,
+            exclusive: true,
+            stream_dependency: 1,
+            weight: 42,
+        };
+        let raw = original.encode();
+        let header = FrameHeader::parse(&raw[..FRAME_HEADER_LEN]).expect("header");
+        let decoded = Frame::decode(&header, raw.slice(FRAME_HEADER_LEN..)).expect("decode");
+        assert_eq!(decoded, original);
     }
 }

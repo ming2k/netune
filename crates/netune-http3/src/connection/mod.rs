@@ -9,7 +9,7 @@ mod stream;
 use std::sync::Arc;
 
 use bytes::BytesMut;
-use netune_quic::owned::{Connection as QuicConnection, RecvStream, SendStream};
+use netune_quic::{Connection as QuicConnection, RecvStream, SendStream};
 use tokio::sync::mpsc;
 
 use crate::error::H3Error;
@@ -84,7 +84,7 @@ impl Connection {
         };
 
         let shared = Arc::new(Shared::new(
-            quic, settings, encoder_tx, decoder_tx, control_tx,
+            quic, role, settings, encoder_tx, decoder_tx, control_tx,
         )?);
         let driver = tokio::spawn(driver::drive(
             shared.clone(),

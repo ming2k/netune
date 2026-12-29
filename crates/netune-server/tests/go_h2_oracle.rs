@@ -17,9 +17,9 @@
 //! 4. netune's profile output for the same request belongs to the same
 //!    rotation family with the same tail.
 //!
-//! Run with `NETUNE_GO_ORACLE=1` and `go` on `PATH` (or `NETUNE_GO_BIN=<path>`).
-//! Skipped otherwise: the oracle needs a real Go toolchain, which CI may not
-//! carry.
+//! Run with `cargo nextest run -p netune-server --test go_h2_oracle --run-ignored ignored-only`
+//! (with `go` on `PATH` or `NETUNE_GO_BIN=<path>`). Marked `#[ignore]` because
+//! the oracle requires an external Go toolchain not present in every CI job.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -29,7 +29,6 @@ use bytes::Bytes;
 use netune_http2::connection::H2Connection;
 use netune_http2::hpack::{HpackDecoder, HpackEncoder};
 use netune_http2::{Frame, LocalSettings};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
 
 /// Upper bound on one `go run` (including the fixture's first compile) and on
@@ -192,36 +191,31 @@ fn assert_pseudo(fields: &Fields) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn go_runtime_matches_the_go_nethttp_profile() {
-    if std::env::var("NETUNE_GO_ORACLE").is_err() {
-        eprintln!("skipped: set NETUNE_GO_ORACLE=1 with a Go toolchain on PATH");
-        return;
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a Go toolchain on PATH (or NETUNE_GO_BIN)"]
+async fn go_runtime_matches_the_go_nethttp_profile() {
     let go_bin = std::env::var("NETUNE_GO_BIN").unwrap_or_else(|_| "go".to_string());
 
     // TLS identity for the listener the Go client trusts.
-    let key = rcgen::KeyPair::generate().expect("key");
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    let cert = params.self_signed(&key).expect("self sign");
-    let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-
-    let mut server_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .expect("server config");
-    server_tls.alpn_protocols = vec![b"h2".to_vec()];
-    let server_tls = Arc::new(server_tls);
+    let id = test_support::tls::identity(&["localhost"], &[b"h2"]);
+    let server_tls = id.server;
 
     // Fixture path and CA file for the Go process.
     let manifest = env!("CARGO_MANIFEST_DIR");
     let fixture = format!("{manifest}/tests/fixtures/go_oracle/main.go");
-    let temp = std::env::temp_dir().join(format!("netune-go-oracle-{}", std::process::id()));
-    std::fs::create_dir_all(&temp).expect("temp dir");
-    std::fs::write(temp.join("ca.der"), cert.der()).expect("write ca der");
-    let ca_arg = temp.join("ca.der");
+    let temp_dir =
+        TempDirGuard(std::env::temp_dir().join(format!("netune-go-oracle-{}", std::process::id())));
+    std::fs::create_dir_all(&temp_dir.0).expect("temp dir");
+    let ca_arg = temp_dir.0.join("ca.der");
+    std::fs::write(&ca_arg, id.certificate.as_ref()).expect("write ca der");
 
     let scenarios: &[(&str, Scenario)] = &[
         (

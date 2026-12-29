@@ -15,10 +15,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::client::{
-    H2ClientConnection, H2ResponseEvent, H2ResponseHead, REPLENISH_THRESHOLD,
-    encode_request_headers, split_response,
+    H2ClientConnection, H2RequestHead, H2ResponseEvent, H2ResponseHead, MAX_INTERIM_RESPONSES,
+    REPLENISH_THRESHOLD, encode_request_headers, split_response,
 };
-use crate::connection::{H2Connection, error_code};
+use crate::connection::{H2Connection, MAX_CONTINUATION_FRAMES, error_code};
 use crate::error::H2Error;
 use crate::fingerprint::{H2ConnectionProfile, H2RequestProfile};
 use crate::frame::Frame;
@@ -96,8 +96,9 @@ impl H2ClientSession {
             .connection
             .peer_max_concurrent_streams()
             .unwrap_or(u32::MAX);
-        // A GOAWAY can arrive while the handshake is still being read.
-        let draining = connection.connection.goaway_last_stream().is_some();
+        // A GOAWAY can arrive while the handshake is still being read, or the
+        // connection may already have been marked unusable.
+        let draining = !connection.is_reusable();
         let view = Arc::new(SessionView::new(max_streams, draining));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         tokio::spawn(drive_client(connection, Arc::clone(&view), cmd_rx));
@@ -173,56 +174,14 @@ impl H2ClientSession {
     /// Open a new HTTP/2 stream, writing its request `HEADERS` (and optional
     /// buffered body) through the connection driver.
     ///
-    /// Every header in `extra_headers` that belongs to the request profile's
-    /// transport tail is treated as transport-stamped — the request a caller
-    /// composes when it writes the head explicitly. A caller that tracks
-    /// provenance passes it to [`Self::open_request_stamped`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_request(
+    /// Use [`H2RequestHead::with_transport_stamped`] when the caller tracks
+    /// transport-stamping provenance (see [`H2RequestProfile::order_regular_headers`]).
+    pub async fn open_request<S: AsRef<str>>(
         &self,
         permit: Option<H2StreamPermit>,
-        method: &str,
-        authority: &str,
-        scheme: &str,
-        path: &str,
-        extra_headers: &[(String, String)],
+        head: H2RequestHead<'_, S>,
         initial_body: Option<Bytes>,
         streaming_body: bool,
-        request_profile: &H2RequestProfile,
-    ) -> Result<(Option<H2RequestSender>, H2HeadFuture, H2StreamReader), H2Error> {
-        self.open_request_stamped(
-            permit,
-            method,
-            authority,
-            scheme,
-            path,
-            extra_headers,
-            crate::fingerprint::GO_TRANSPORT_TAIL,
-            initial_body,
-            streaming_body,
-            request_profile,
-        )
-        .await
-    }
-
-    /// [`Self::open_request`] with explicit provenance: `transport_stamped`
-    /// names the headers the transport wrote itself, which the request
-    /// profile pins into its transport tail; a same-named header the
-    /// application set stays an ordinary entry
-    /// (see [`H2RequestProfile::order_regular_headers`]).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_request_stamped<S: AsRef<str>>(
-        &self,
-        permit: Option<H2StreamPermit>,
-        method: &str,
-        authority: &str,
-        scheme: &str,
-        path: &str,
-        extra_headers: &[(String, String)],
-        transport_stamped: &[S],
-        initial_body: Option<Bytes>,
-        streaming_body: bool,
-        request_profile: &H2RequestProfile,
     ) -> Result<(Option<H2RequestSender>, H2HeadFuture, H2StreamReader), H2Error> {
         let permit = match permit {
             Some(permit) => permit,
@@ -237,18 +196,19 @@ impl H2ClientSession {
 
         let cmd = ClientCmd::OpenRequest(Box::new(OpenRequestCmd {
             permit,
-            method: method.to_owned(),
-            authority: authority.to_owned(),
-            scheme: scheme.to_owned(),
-            path: path.to_owned(),
-            extra_headers: extra_headers.to_vec(),
-            transport_stamped: transport_stamped
+            method: head.method.to_owned(),
+            authority: head.authority.to_owned(),
+            scheme: head.scheme.to_owned(),
+            path: head.path.to_owned(),
+            extra_headers: head.extra_headers.to_vec(),
+            transport_stamped: head
+                .transport_stamped
                 .iter()
                 .map(|name| name.as_ref().to_owned())
                 .collect(),
             initial_body,
             streaming_body,
-            request_profile: *request_profile,
+            request_profile: *head.request_profile,
             outbound_permits: Arc::clone(&outbound_permits),
             head_tx,
             body_tx,
@@ -490,6 +450,7 @@ enum ClientCmd {
 struct PendingHeaderBlock {
     stream_id: u32,
     end_stream: bool,
+    continuations: usize,
     block: BytesMut,
 }
 
@@ -504,6 +465,7 @@ struct ActiveStream {
     recv_window: i64,
     unacked_recv: u32,
     buffered_unread: u32,
+    interim_responses: u8,
     head_received: bool,
     peer_closed: bool,
     permit: Option<H2StreamPermit>,
@@ -708,15 +670,12 @@ async fn handle_cmd<T: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(());
             };
 
+            let head = H2RequestHead::new(&method, &authority, &scheme, &path, &request_profile)
+                .with_headers(&extra_headers)
+                .with_transport_stamped(&transport_stamped);
             let block = encode_request_headers(
                 &mut client.connection,
-                &method,
-                &authority,
-                &scheme,
-                &path,
-                &extra_headers,
-                &transport_stamped,
-                &request_profile,
+                &head,
                 client.header_order_seed,
                 stream_id,
             );
@@ -747,6 +706,7 @@ async fn handle_cmd<T: AsyncRead + AsyncWrite + Unpin>(
                 recv_window: i64::from(client.connection.local.initial_window_size),
                 unacked_recv: 0,
                 buffered_unread: 0,
+                interim_responses: 0,
                 head_received: false,
                 peer_closed: false,
                 permit: Some(permit),
@@ -798,6 +758,7 @@ async fn handle_cmd<T: AsyncRead + AsyncWrite + Unpin>(
                                 || client.connection.flush().await.is_err()
                             {
                                 client.unusable = true;
+                                view.draining.store(true, Ordering::Release);
                             }
                         } else {
                             client.connection.replenish(stream_id, credit).await?;
@@ -808,6 +769,9 @@ async fn handle_cmd<T: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if end_stream && stream.peer_closed && stream.end_stream_written {
                     state.streams.remove(&stream_id);
+                }
+                if client.unusable && state.streams.is_empty() {
+                    view.closed.store(true, Ordering::Release);
                 }
             }
         }
@@ -952,7 +916,18 @@ async fn handle_frame<T: AsyncRead + AsyncWrite + Unpin>(
                 stream_id,
                 end_headers,
                 header_block,
-            } if stream_id == pending.stream_id => {
+            } if stream_id == pending.stream_id && stream_id != 0 => {
+                if header_block.is_empty() && !end_headers {
+                    return Err(H2Error::Protocol(
+                        "empty non-final CONTINUATION frame is forbidden".into(),
+                    ));
+                }
+                let continuations = pending.continuations + 1;
+                if continuations > MAX_CONTINUATION_FRAMES {
+                    return Err(H2Error::Protocol(format!(
+                        "header block exceeded {MAX_CONTINUATION_FRAMES} CONTINUATION frames"
+                    )));
+                }
                 let mut block = pending.block;
                 block.extend_from_slice(&header_block);
                 let limit = connection.local.max_header_list_size as usize;
@@ -975,6 +950,7 @@ async fn handle_frame<T: AsyncRead + AsyncWrite + Unpin>(
                     state.pending_headers = Some(PendingHeaderBlock {
                         stream_id,
                         end_stream: pending.end_stream,
+                        continuations,
                         block,
                     });
                 }
@@ -1008,6 +984,7 @@ async fn handle_frame<T: AsyncRead + AsyncWrite + Unpin>(
                 state.pending_headers = Some(PendingHeaderBlock {
                     stream_id,
                     end_stream,
+                    continuations: 0,
                     block: BytesMut::from(&header_block[..]),
                 });
             }
@@ -1169,10 +1146,21 @@ async fn handle_frame<T: AsyncRead + AsyncWrite + Unpin>(
                 for (&stream_id, stream) in &mut state.streams {
                     stream.send_window += delta;
                     if stream.send_window > 0x7FFF_FFFF {
+                        // RFC 9113 §6.9.2: a SETTINGS_INITIAL_WINDOW_SIZE change that
+                        // overflows any stream's flow-control window is a connection
+                        // error of type FLOW_CONTROL_ERROR.
                         let _ = connection
-                            .reset_stream(stream_id, error_code::FLOW_CONTROL_ERROR)
+                            .send_goaway(
+                                0,
+                                error_code::FLOW_CONTROL_ERROR,
+                                b"stream window overflow after SETTINGS",
+                            )
                             .await;
-                    } else if stream.send_window > 0
+                        return Err(H2Error::Protocol(format!(
+                            "stream {stream_id} flow-control window overflowed after SETTINGS_INITIAL_WINDOW_SIZE"
+                        )));
+                    }
+                    if stream.send_window > 0
                         && !stream.outbound.is_empty()
                         && !state.outbound_order.contains(&stream_id)
                     {
@@ -1268,13 +1256,45 @@ async fn finish_header_block<T: AsyncRead + AsyncWrite + Unpin>(
     };
 
     if !stream.head_received {
-        let (status, headers) = split_response(fields);
+        let (status, headers) = match split_response(fields) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let _ = connection
+                    .reset_stream(stream_id, error_code::PROTOCOL_ERROR)
+                    .await;
+                let _ = connection.flush().await;
+                state.fail_stream(stream_id, error);
+                if !end_stream {
+                    state.mark_recently_reset(stream_id);
+                }
+                return Ok(());
+            }
+        };
         if (100..200).contains(&status) {
             if end_stream {
+                let _ = connection
+                    .reset_stream(stream_id, error_code::PROTOCOL_ERROR)
+                    .await;
+                let _ = connection.flush().await;
                 state.fail_stream(
                     stream_id,
                     H2Error::Protocol("informational 1xx response cannot end the stream".into()),
                 );
+                return Ok(());
+            }
+            stream.interim_responses = stream.interim_responses.saturating_add(1);
+            if stream.interim_responses > MAX_INTERIM_RESPONSES {
+                let _ = connection
+                    .reset_stream(stream_id, error_code::PROTOCOL_ERROR)
+                    .await;
+                let _ = connection.flush().await;
+                state.fail_stream(
+                    stream_id,
+                    H2Error::Protocol(format!(
+                        "exceeded {MAX_INTERIM_RESPONSES} informational 1xx responses"
+                    )),
+                );
+                state.mark_recently_reset(stream_id);
             }
             return Ok(());
         }
@@ -1302,6 +1322,17 @@ async fn finish_header_block<T: AsyncRead + AsyncWrite + Unpin>(
         return Err(H2Error::Protocol(
             "a response trailer block must end the stream".into(),
         ));
+    }
+    if fields.iter().any(|(name, _)| name.starts_with(':')) {
+        let _ = connection
+            .reset_stream(stream_id, error_code::PROTOCOL_ERROR)
+            .await;
+        let _ = connection.flush().await;
+        state.fail_stream(
+            stream_id,
+            H2Error::Protocol("response trailers must not contain pseudo-headers".into()),
+        );
+        return Ok(());
     }
     stream.peer_closed = true;
     stream.release_if_wire_closed();

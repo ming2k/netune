@@ -12,6 +12,7 @@
 //! it, and the same regardless of whether the bytes are a request being read by
 //! a server or a response being read by a client.
 
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -93,6 +94,25 @@ impl<I: AsyncWrite + Unpin, T: Tap> AsyncWrite for TimedIo<I, T> {
         result
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(written)) = &result
+            && *written > 0
+        {
+            this.record(*written, true);
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
@@ -161,6 +181,23 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for RingIo<T> {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.as_mut().get_mut().transport() {
+            Ok(io) => Pin::new(io).poll_write_vectored(context, bufs),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(AsyncWrite::is_write_vectored)
+    }
+
     fn poll_flush(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -195,11 +232,111 @@ impl<T> Drop for RingIo<T> {
 mod tests {
     use super::*;
     use std::mem::size_of;
+    use std::sync::{Arc, Mutex};
+
+    use netune_trace::{Counters, EventKind};
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Default, Clone)]
+    struct VectoredRecorder {
+        vectored_calls: Arc<Mutex<usize>>,
+        scalar_calls: Arc<Mutex<usize>>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for VectoredRecorder {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            *self.scalar_calls.lock().unwrap() += 1;
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            *self.vectored_calls.lock().unwrap() += 1;
+            let mut written = self.written.lock().unwrap();
+            let mut total = 0;
+            for slice in bufs {
+                written.extend_from_slice(slice);
+                total += slice.len();
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn no_tap_does_not_change_the_wrapper_size() {
         // A ZST tap must not add a field's worth of padding or state. The
         // wrapper is the inner stream plus an empty type.
         assert_eq!(size_of::<TimedIo<usize, NoTap>>(), size_of::<usize>());
+    }
+
+    #[tokio::test]
+    async fn timed_io_forwards_vectored_writes_and_records_bytes() {
+        let recorder = VectoredRecorder::default();
+        let mut io = TimedIo::new(recorder.clone(), Counters::default());
+        assert!(io.is_write_vectored());
+
+        let written = io
+            .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+            .await
+            .expect("vectored write");
+        assert_eq!(written, 11);
+        assert_eq!(*recorder.vectored_calls.lock().unwrap(), 1);
+        assert_eq!(*recorder.scalar_calls.lock().unwrap(), 0);
+        assert_eq!(*recorder.written.lock().unwrap(), b"hello world");
+
+        let (_inner, counters) = io.into_parts();
+        assert_eq!(counters.writes, 1);
+        assert_eq!(counters.write_bytes, 11);
+    }
+
+    #[tokio::test]
+    async fn ring_io_forwards_vectored_writes_and_records_events() {
+        let recorder = VectoredRecorder::default();
+        let collector = TraceCollector::start(32);
+        let ring = Ring::new(collector.origin(), 32, None);
+
+        {
+            let mut io = RingIo::new(recorder.clone(), ring, collector.clone());
+            assert!(io.is_write_vectored());
+
+            let written = io
+                .write_vectored(&[IoSlice::new(b"abc"), IoSlice::new(b"defg")])
+                .await
+                .expect("vectored write");
+            assert_eq!(written, 7);
+        }
+
+        assert_eq!(*recorder.vectored_calls.lock().unwrap(), 1);
+        assert_eq!(*recorder.scalar_calls.lock().unwrap(), 0);
+        assert_eq!(*recorder.written.lock().unwrap(), b"abcdefg");
+
+        let writes: Vec<u32> = collector
+            .log()
+            .iter()
+            .filter(|event| event.kind == EventKind::Write)
+            .map(|event| event.a)
+            .collect();
+        assert_eq!(writes, vec![7]);
     }
 }

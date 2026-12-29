@@ -80,10 +80,10 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     # probe: parses and builds L2 frames; links none of the stack.
     "netune-probe": set(),
     # owned egress TLS engine (ADR-0045): pure protocol layer over aws-lc
-    # primitives; handshake facts go into the trace model like netune-io's.
-    "netune-tls": {"netune-trace"},
-    # QUIC and HTTP/3 client transport (ADR-0016).
-    "netune-quic": {"netune-egress", "netune-io", "netune-trace"},
+    # primitives with zero workspace production dependencies.
+    "netune-tls": set(),
+    # QUIC and HTTP/3 client transport (ADR-0016, ADR-0028).
+    "netune-quic": {"netune-egress", "netune-trace"},
     "netune-http3": {"netune-quic", "netune-trace"},
     "netune-webtransport": {"netune-http3", "netune-quic"},
     # egress orchestrator. `netune-tls` is the owned TLS engine (ADR-0045).
@@ -97,7 +97,6 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "netune-trace",
         "netune-ws",
         "netune-io",
-        "netune-diagnostics",
     },
     # ingress orchestrator: the peer of `netune`, never its dependency.
     "netune-server": {
@@ -107,7 +106,6 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "netune-io",
         "netune-quic",
         "netune-trace",
-        "netune-diagnostics",
     },
 }
 
@@ -127,7 +125,6 @@ FORBIDDEN_QUIC_RUNTIME = {
     "h3",
     "h3-quinn",
 }
-ALLOWED_RUNTIME_DEPS: dict[str, set[str]] = {}
 # ADR-0045 owns the egress fingerprint engine; ADR-0054 keeps rustls as the
 # audited default for plain egress TLS targets and makes the owned engine
 # opt-in. No other crate may link a TLS implementation unless an ADR ratifies
@@ -143,8 +140,8 @@ FORBIDDEN_TLS_RUNTIME = {
 ALLOWED_TLS_RUNTIME_DEPS: dict[str, set[str]] = {
     "netune": {"rustls", "tokio-rustls"},
     "netune-server": {"rustls", "tokio-rustls"},
-    "netune-quic": {"rustls", "tokio-rustls"},
-    "test-support": {"rustls", "tokio-rustls"},
+    "netune-quic": {"rustls"},
+    "test-support": {"rustls"},
 }
 FORBIDDEN_WS_RUNTIME = {
     "tungstenite",
@@ -210,23 +207,48 @@ class Workspace:
     def _section(data: dict, key: str) -> dict:
         return data.get(key, {}) or {}
 
+    @classmethod
+    def _iter_production_deps(cls, data: dict) -> list[tuple[str, object]]:
+        """Yield `(resolved_package_name, spec)` across shipping dependency tables.
+
+        Covers `[dependencies]`, `[build-dependencies]`, and all
+        `[target.*.dependencies]` / `[target.*.build-dependencies]` tables,
+        resolving Cargo dependency renames (`alias = { package = "real", ... }`).
+        """
+        out: list[tuple[str, object]] = []
+        sections: list[dict] = [
+            cls._section(data, "dependencies"),
+            cls._section(data, "build-dependencies"),
+        ]
+        for target_cfg in cls._section(data, "target").values():
+            if isinstance(target_cfg, dict):
+                sections.append(cls._section(target_cfg, "dependencies"))
+                sections.append(cls._section(target_cfg, "build-dependencies"))
+        for table in sections:
+            for name, spec in table.items():
+                real_name = (
+                    spec.get("package", name)
+                    if isinstance(spec, dict) and isinstance(spec.get("package"), str)
+                    else name
+                )
+                out.append((normalise(real_name), spec))
+        return out
+
     def production_deps(self, crate: str) -> set[str]:
         """Workspace crates this crate depends on in a *shipping* build."""
-        deps = self._section(self.manifests[crate], "dependencies")
-        return {normalise(name) for name in deps} & set(ALLOWED_EDGES)
-
-    def dev_deps(self, crate: str) -> set[str]:
-        deps = self._section(self.manifests[crate], "dev-dependencies")
-        return {normalise(name) for name in deps} & set(ALLOWED_EDGES)
+        return {
+            name
+            for name, _ in self._iter_production_deps(self.manifests[crate])
+            if name in ALLOWED_EDGES
+        }
 
     def third_party_production(self, crate: str) -> dict[str, str]:
         """Every non-workspace production dependency, `name -> version spec`."""
-        deps = self._section(self.manifests[crate], "dependencies")
         out: dict[str, str] = {}
-        for name, spec in deps.items():
-            if normalise(name) in ALLOWED_EDGES:
+        for name, spec in self._iter_production_deps(self.manifests[crate]):
+            if name in ALLOWED_EDGES:
                 continue
-            out[normalise(name)] = spec.get("version", "") if isinstance(spec, dict) else str(spec)
+            out[name] = spec.get("version", "") if isinstance(spec, dict) else str(spec)
         return out
 
     # -- ARCH-001..004: topology ------------------------------------------
@@ -263,16 +285,6 @@ class Workspace:
                 if crate == "netune-probe":
                     self.report("ARCH-004", crate, f"probe depends on a workspace crate ({dep})")
 
-        # ARCH-002 also covers the direction that a stray edge would express:
-        # one orchestrator reached from the other through a shared leaf is fine,
-        # one reaching the other directly is the inversion ADR-0011 forbids.
-        for orchestrator in sorted(ORCHESTRATORS):
-            for other in sorted(ORCHESTRATORS - {orchestrator}):
-                if other in self.dev_deps(orchestrator):
-                    # Allowed and deliberate: the interop suite drives ingress
-                    # from the egress client. It must never ship.
-                    continue
-
         unknown = set(self.manifests) - set(ALLOWED_EDGES)
         for crate in sorted(unknown):
             self.report(
@@ -294,13 +306,11 @@ class Workspace:
                         f"production dependency on {name} (HTTP/2 or QUIC runtime, ADR-0001/ADR-0010)",
                     )
                 if name in FORBIDDEN_QUIC_RUNTIME:
-                    allowed = ALLOWED_RUNTIME_DEPS.get(crate, set())
-                    if name not in allowed:
-                        self.report(
-                            "ARCH-005",
-                            crate,
-                            f"production dependency on {name} (third-party protocol runtime, ADR-0001/ADR-0027)",
-                        )
+                    self.report(
+                        "ARCH-005",
+                        crate,
+                        f"production dependency on {name} (third-party protocol runtime, ADR-0001/ADR-0027)",
+                    )
                 if name in FORBIDDEN_WS_RUNTIME:
                     self.report(
                         "ARCH-005",
@@ -329,8 +339,8 @@ class Workspace:
             package = data.get("package", {})
             if package.get("version") != {"workspace": True}:
                 self.report("ARCH-007", crate, "crate does not inherit `version.workspace = true`")
-            for dep, spec in self._section(data, "dependencies").items():
-                if normalise(dep) not in ALLOWED_EDGES or not isinstance(spec, dict):
+            for dep, spec in self._iter_production_deps(data):
+                if dep not in ALLOWED_EDGES or not isinstance(spec, dict):
                     continue
                 stated = spec.get("version")
                 if stated is None:
@@ -340,6 +350,27 @@ class Workspace:
                         "ARCH-009",
                         crate,
                         f"workspace dependency {dep} pinned to {stated}, workspace is {self.workspace_version}",
+                    )
+        root_manifest = self.root / "Cargo.toml"
+        if root_manifest.is_file():
+            root_data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+            for dep, spec in self._section(root_data, "dev-dependencies").items():
+                if normalise(dep) not in ALLOWED_EDGES or not isinstance(spec, dict):
+                    continue
+                if "path" not in spec:
+                    continue
+                stated = spec.get("version")
+                if stated is None:
+                    self.report(
+                        "ARCH-009",
+                        "Cargo.toml",
+                        f"workspace dev-dependency {dep} carries no `version`",
+                    )
+                elif stated != self.workspace_version:
+                    self.report(
+                        "ARCH-009",
+                        "Cargo.toml",
+                        f"workspace dev-dependency {dep} pinned to {stated}, workspace is {self.workspace_version}",
                     )
 
     # -- ARCH-011: one diagnostic producer path ---------------------------
@@ -358,7 +389,8 @@ class Workspace:
                 continue
             text = source.read_text(encoding="utf-8", errors="replace")
             for index, line in enumerate(text.split("\n"), start=1):
-                if "EventKind::Error" in line:
+                code = line.split("//", 1)[0]
+                if "EventKind::Error" in code:
                     self.report(
                         "ARCH-011",
                         relative,
@@ -459,7 +491,7 @@ class Workspace:
         """The root package exists only to compile integration/e2e tests.
 
         A root package that grows a library, a binary or production
-        dependencies has become a thirteenth product crate, which is exactly
+        dependencies has become an extra product crate, which is exactly
         what the multi-crate topology does not allow. All of its dependencies
         must be dev-dependencies, and both external-test entry points must be
         declared explicitly so `cargo nextest run` always sees them.
@@ -474,7 +506,7 @@ class Workspace:
             return
         if package.get("publish") is not False:
             self.report("ARCH-012", "Cargo.toml", "root test package must set `publish = false`")
-        if data.get("dependencies"):
+        if self._iter_production_deps(data):
             self.report(
                 "ARCH-012",
                 "Cargo.toml",
@@ -486,6 +518,13 @@ class Workspace:
                     "ARCH-012",
                     "Cargo.toml",
                     f"root test package declares a `[{section}]` target",
+                )
+        for stray in ("src/lib.rs", "src/main.rs"):
+            if (self.root / stray).exists():
+                self.report(
+                    "ARCH-012",
+                    stray,
+                    f"root test package must not contain `{stray}`",
                 )
         declared = {
             target.get("name")

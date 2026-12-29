@@ -82,8 +82,8 @@ impl Congestion {
 
     pub(crate) fn on_ack(&mut self, acked_bytes: u64, now: Instant, rtt: Option<Duration>) {
         match self {
-            Self::NewReno(state) => state.on_ack(acked_bytes),
-            Self::Cubic(state) => state.on_ack(acked_bytes, now),
+            Self::NewReno(state) => state.on_ack(acked_bytes, now, rtt),
+            Self::Cubic(state) => state.on_ack(acked_bytes, now, rtt),
             Self::Bbr(state) => state.on_ack(acked_bytes, now, rtt),
             Self::Custom(state) => state.on_ack(acked_bytes, now, rtt),
         }
@@ -91,8 +91,8 @@ impl Congestion {
 
     pub(crate) fn on_loss(&mut self, now: Instant, lost_bytes: u64) {
         match self {
-            Self::NewReno(state) => state.on_loss(),
-            Self::Cubic(state) => state.on_loss(),
+            Self::NewReno(state) => state.on_loss(now),
+            Self::Cubic(state) => state.on_loss(now),
             Self::Bbr(state) => state.on_loss(now),
             Self::Custom(state) => state.on_loss(now, lost_bytes),
         }
@@ -100,8 +100,10 @@ impl Congestion {
 
     pub(crate) fn on_pto(&mut self, now: Instant) {
         match self {
-            Self::NewReno(state) => state.on_loss(),
-            Self::Cubic(state) => state.on_loss(),
+            // RFC 9002 §6.2.4: a PTO probe is not itself a congestion event;
+            // cwnd reduction occurs only when packets are declared lost or
+            // persistent congestion is established.
+            Self::NewReno(_) | Self::Cubic(_) => {}
             Self::Bbr(state) => state.on_pto(now),
             Self::Custom(state) => state.on_pto(now),
         }
@@ -111,6 +113,7 @@ impl Congestion {
 pub(crate) struct NewReno {
     cwnd: u64,
     ssthresh: u64,
+    recovery_until: Option<Instant>,
 }
 
 impl NewReno {
@@ -118,10 +121,18 @@ impl NewReno {
         Self {
             cwnd: 10 * MSS,
             ssthresh: u64::MAX,
+            recovery_until: None,
         }
     }
 
-    fn on_ack(&mut self, acked_bytes: u64) {
+    fn on_ack(&mut self, acked_bytes: u64, now: Instant, rtt: Option<Duration>) {
+        if let Some(until) = self.recovery_until {
+            if now < until {
+                return;
+            }
+            self.recovery_until = None;
+        }
+        let _ = rtt;
         if self.cwnd < self.ssthresh {
             self.cwnd = self.cwnd.saturating_add(acked_bytes);
         } else {
@@ -131,18 +142,26 @@ impl NewReno {
         }
     }
 
-    fn on_loss(&mut self) {
+    fn on_loss(&mut self, now: Instant) {
+        if self.recovery_until.is_some_and(|until| now < until) {
+            return;
+        }
         self.ssthresh = (self.cwnd / 2).max(MIN_CWND);
         self.cwnd = self.ssthresh;
+        // One multiplicative decrease per congestion epoch (bounded to at least
+        // one nominal RTT window so a single burst of losses halves once).
+        self.recovery_until = Some(now + Duration::from_millis(50));
     }
 }
 
 pub(crate) struct Cubic {
     cwnd: u64,
     ssthresh: u64,
-    w_max: f64,
+    /// `W_max` in MSS-sized packets (RFC 9438 §4.1).
+    w_max_packets: f64,
     epoch: Option<Instant>,
     k: f64,
+    recovery_until: Option<Instant>,
 }
 
 impl Cubic {
@@ -153,36 +172,50 @@ impl Cubic {
         Self {
             cwnd: 10 * MSS,
             ssthresh: u64::MAX,
-            w_max: 0.0,
+            w_max_packets: 0.0,
             epoch: None,
             k: 0.0,
+            recovery_until: None,
         }
     }
 
-    fn on_ack(&mut self, acked_bytes: u64, now: Instant) {
+    fn on_ack(&mut self, acked_bytes: u64, now: Instant, rtt: Option<Duration>) {
+        if let Some(until) = self.recovery_until {
+            if now < until {
+                return;
+            }
+            self.recovery_until = None;
+        }
+        let _ = rtt;
         if self.cwnd < self.ssthresh {
             self.cwnd = self.cwnd.saturating_add(acked_bytes);
             return;
         }
-        let cwnd = self.cwnd as f64;
+        let cwnd_packets = (self.cwnd as f64) / (MSS as f64);
         let epoch = *self.epoch.get_or_insert_with(|| {
-            self.w_max = self.w_max.max(cwnd);
-            self.k = ((self.w_max * (1.0 - Self::BETA) / Self::C).max(0.0)).cbrt();
+            self.w_max_packets = self.w_max_packets.max(cwnd_packets);
+            self.k = ((self.w_max_packets * (1.0 - Self::BETA) / Self::C).max(0.0)).cbrt();
             now
         });
         let elapsed = now.saturating_duration_since(epoch).as_secs_f64();
-        let target = Self::C * (elapsed - self.k).powi(3) + self.w_max;
-        let increment = ((target - cwnd) / cwnd.max(1.0)) * acked_bytes as f64;
+        let target_packets = Self::C * (elapsed - self.k).powi(3) + self.w_max_packets;
+        let target_bytes = target_packets * (MSS as f64);
+        let cwnd_bytes = self.cwnd as f64;
+        let increment = ((target_bytes - cwnd_bytes) / cwnd_bytes.max(1.0)) * acked_bytes as f64;
         if increment > 0.0 {
             self.cwnd = self.cwnd.saturating_add(increment as u64);
         }
     }
 
-    fn on_loss(&mut self) {
-        self.w_max = self.cwnd as f64;
+    fn on_loss(&mut self, now: Instant) {
+        if self.recovery_until.is_some_and(|until| now < until) {
+            return;
+        }
+        self.w_max_packets = (self.cwnd as f64) / (MSS as f64);
         self.ssthresh = ((self.cwnd as f64 * Self::BETA) as u64).max(MIN_CWND);
         self.cwnd = self.ssthresh;
         self.epoch = None;
+        self.recovery_until = Some(now + Duration::from_millis(50));
     }
 }
 
@@ -194,9 +227,13 @@ enum BbrState {
     ProbeRtt,
 }
 
+const BBR_BW_WINDOW: usize = 10;
+
 pub(crate) struct Bbr {
     cwnd: u64,
     min_rtt: Option<Duration>,
+    bw_samples: [(u32, f64); BBR_BW_WINDOW],
+    bw_cursor: usize,
     max_bw: f64,
     last_ack: Instant,
     rounds: u32,
@@ -210,6 +247,8 @@ impl Bbr {
         Self {
             cwnd: 10 * MSS,
             min_rtt: None,
+            bw_samples: [(0, 0.0); BBR_BW_WINDOW],
+            bw_cursor: 0,
             max_bw: 0.0,
             last_ack: now,
             rounds: 0,
@@ -220,19 +259,35 @@ impl Bbr {
     }
 
     fn on_ack(&mut self, acked_bytes: u64, now: Instant, rtt: Option<Duration>) {
+        // Bound the delivery interval by at least one smoothed RTT (or 5 ms
+        // floor) so sub-millisecond ACK coalescing bursts cannot latch an
+        // artificially huge bandwidth estimate forever.
+        let floor = rtt
+            .map(|sample| sample.as_secs_f64())
+            .unwrap_or(0.005)
+            .max(0.005);
         let elapsed = now
             .saturating_duration_since(self.last_ack)
             .as_secs_f64()
-            .max(0.001);
+            .max(floor);
         self.last_ack = now;
+        self.rounds = self.rounds.saturating_add(1);
         let bandwidth = acked_bytes as f64 / elapsed;
-        self.max_bw = self.max_bw.max(bandwidth);
+        self.bw_samples[self.bw_cursor] = (self.rounds, bandwidth);
+        self.bw_cursor = (self.bw_cursor + 1) % BBR_BW_WINDOW;
+        self.max_bw = self
+            .bw_samples
+            .iter()
+            .filter(|(round, _)| {
+                *round > 0 && self.rounds.saturating_sub(*round) < BBR_BW_WINDOW as u32
+            })
+            .map(|(_, bw)| *bw)
+            .fold(0.0f64, f64::max);
         if let Some(rtt) = rtt
             && self.min_rtt.is_none_or(|minimum| rtt < minimum)
         {
             self.min_rtt = Some(rtt);
         }
-        self.rounds = self.rounds.saturating_add(1);
         if self.rounds >= 3 && matches!(self.state, BbrState::Startup) {
             self.state = BbrState::Drain;
             self.cwnd_gain = 1.0;
@@ -278,12 +333,19 @@ mod tests {
 
     #[test]
     fn new_reno_grows_and_reduces() {
+        let now = Instant::now();
         let mut state = NewReno::new();
         let start = state.cwnd;
-        state.on_ack(10 * MSS);
+        state.on_ack(10 * MSS, now, None);
         assert!(state.cwnd > start);
-        state.on_loss();
+        let before_loss = state.cwnd;
+        state.on_loss(now);
         assert!(state.cwnd < start * 2);
+        let after_first = state.cwnd;
+        // Repeated loss inside the same recovery epoch does not halve again.
+        state.on_loss(now + Duration::from_millis(1));
+        assert_eq!(state.cwnd, after_first);
+        assert!(after_first < before_loss);
     }
 
     #[test]
@@ -292,10 +354,12 @@ mod tests {
         let mut state = Cubic::new();
         state.cwnd = 20 * MSS;
         state.ssthresh = 10 * MSS;
-        state.on_ack(MSS, now);
+        state.on_ack(MSS, now, None);
         assert!(state.epoch.is_some());
+        // K is computed in MSS packets, not bytes: for W_max=20, beta=0.7, C=0.4 -> cbrt(15) ~= 2.47s.
+        assert!(state.k > 2.0 && state.k < 3.0, "unexpected K: {}", state.k);
         let before = state.cwnd;
-        state.on_ack(MSS, now + Duration::from_millis(100));
+        state.on_ack(MSS, now + Duration::from_millis(100), None);
         assert!(state.cwnd >= before);
     }
 

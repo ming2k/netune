@@ -111,17 +111,14 @@ impl PoolConfig {
     }
 }
 
-/// Which idle single-owner protocol a pooled socket speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocol {
-    Http1,
-}
-
-/// An idle HTTP/1.1 keep-alive socket.
-pub struct Http1Idle {
+/// An idle HTTP/1.1 keep-alive connection taken from the pool.
+#[non_exhaustive]
+pub struct IdleConnection {
+    /// Connected byte stream ready for the next HTTP/1.1 exchange.
     pub stream: Box<dyn Transport>,
     /// Bytes the peer sent after the last response, to be parsed as the next one.
     pub buffered: BytesMut,
+    /// Local ephemeral port, when available.
     pub local_port: Option<u16>,
     /// Duplicate socket handle for `TCP_INFO` sampling on the next use.
     pub socket: Option<std::net::TcpStream>,
@@ -129,64 +126,24 @@ pub struct Http1Idle {
     pub age: Duration,
 }
 
-/// A connection taken from the pool.
-pub enum IdleConnection {
-    /// An idle HTTP/1.1 keep-alive connection.
-    Http1(Http1Idle),
+struct IdleEntry {
+    stream: Box<dyn Transport>,
+    buffered: BytesMut,
+    local_port: Option<u16>,
+    socket: Option<std::net::TcpStream>,
+    since: Instant,
+    seq: u64,
+    runtime: Option<RuntimeId>,
 }
 
-enum Idle {
-    Http1 {
-        stream: Box<dyn Transport>,
-        buffered: BytesMut,
-        local_port: Option<u16>,
-        socket: Option<std::net::TcpStream>,
-        since: Instant,
-        seq: u64,
-        runtime: Option<RuntimeId>,
-    },
-}
-
-impl Idle {
-    const fn protocol(&self) -> Protocol {
-        match self {
-            Self::Http1 { .. } => Protocol::Http1,
-        }
-    }
-
-    const fn since(&self) -> Instant {
-        match self {
-            Self::Http1 { since, .. } => *since,
-        }
-    }
-
-    const fn seq(&self) -> u64 {
-        match self {
-            Self::Http1 { seq, .. } => *seq,
-        }
-    }
-
-    const fn runtime(&self) -> Option<RuntimeId> {
-        match self {
-            Self::Http1 { runtime, .. } => *runtime,
-        }
-    }
-
+impl IdleEntry {
     fn into_connection(self, age: Duration) -> IdleConnection {
-        match self {
-            Self::Http1 {
-                stream,
-                buffered,
-                local_port,
-                socket,
-                ..
-            } => IdleConnection::Http1(Http1Idle {
-                stream,
-                buffered,
-                local_port,
-                socket,
-                age,
-            }),
+        IdleConnection {
+            stream: self.stream,
+            buffered: self.buffered,
+            local_port: self.local_port,
+            socket: self.socket,
+            age,
         }
     }
 }
@@ -203,6 +160,7 @@ struct SharedH2Entry {
 /// Stream permit checked out on an active shared HTTP/2 session.
 #[cfg(feature = "http2")]
 pub(crate) struct CheckedOutHttp2 {
+    pub seq: u64,
     pub session: H2ClientSession,
     pub permit: H2StreamPermit,
     pub local_port: Option<u16>,
@@ -221,6 +179,7 @@ struct SharedH3Entry {
 /// Checked-out shared HTTP/3 session handle.
 #[cfg(feature = "http3")]
 pub(crate) struct CheckedOutHttp3 {
+    pub seq: u64,
     pub session: H3Session,
     pub local_port: Option<u16>,
     pub age: Duration,
@@ -314,7 +273,7 @@ impl PoolKey {
 
 #[derive(Default)]
 struct PoolState {
-    idle: HashMap<PoolKey, Vec<Idle>>,
+    idle: HashMap<PoolKey, Vec<IdleEntry>>,
     #[cfg(feature = "http2")]
     shared_h2: HashMap<PoolKey, Vec<SharedH2Entry>>,
     #[cfg(feature = "http3")]
@@ -323,16 +282,40 @@ struct PoolState {
 }
 
 impl PoolState {
+    fn is_empty(&self) -> bool {
+        let h2_empty = {
+            #[cfg(feature = "http2")]
+            {
+                self.shared_h2.is_empty()
+            }
+            #[cfg(not(feature = "http2"))]
+            {
+                true
+            }
+        };
+        let h3_empty = {
+            #[cfg(feature = "http3")]
+            {
+                self.shared_h3.is_empty()
+            }
+            #[cfg(not(feature = "http3"))]
+            {
+                true
+            }
+        };
+        self.idle.is_empty() && h2_empty && h3_empty
+    }
+
     fn bump_seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         seq
     }
 
-    fn count_h1(entries: &[Idle], now: Instant, idle_timeout: Duration) -> usize {
+    fn count_h1(entries: &[IdleEntry], now: Instant, idle_timeout: Duration) -> usize {
         entries
             .iter()
-            .filter(|entry| now.saturating_duration_since(entry.since()) <= idle_timeout)
+            .filter(|entry| now.saturating_duration_since(entry.since) <= idle_timeout)
             .count()
     }
 
@@ -416,7 +399,7 @@ impl PoolState {
 
         self.idle.retain(|_, entries| {
             let before = entries.len();
-            entries.retain(|entry| now.saturating_duration_since(entry.since()) <= idle_timeout);
+            entries.retain(|entry| now.saturating_duration_since(entry.since) <= idle_timeout);
             evicted += before - entries.len();
             !entries.is_empty()
         });
@@ -469,8 +452,8 @@ impl PoolState {
         for (key, entries) in self.idle.iter().filter(|(k, _)| matches(k)) {
             for (index, entry) in entries.iter().enumerate() {
                 let rank = (
-                    now.saturating_duration_since(entry.since()),
-                    Reverse(entry.seq()),
+                    now.saturating_duration_since(entry.since),
+                    Reverse(entry.seq),
                 );
                 if oldest.as_ref().is_none_or(|(best, _)| rank > *best) {
                     oldest = Some((rank, Victim::Http1(key.clone(), index)));
@@ -609,18 +592,53 @@ impl Pool {
     }
 
     /// Acquire one in-flight exchange slot for `authority`, waiting if
-    /// `max_in_flight_per_authority` is saturated.
+    /// `max_in_flight_per_authority` or `max_in_flight_total` is saturated.
+    ///
+    /// The per-authority permit is always acquired BEFORE the global permit so
+    /// requests queued behind one saturated authority cannot hold global slots
+    /// and starve unrelated authorities.
     pub(crate) async fn acquire_in_flight(
         &self,
         authority: &str,
     ) -> Result<Option<PoolInFlightPermit>, NetError> {
+        if self.inner.config.max_in_flight_total == Some(0) {
+            return Err(NetError::Protocol(
+                "pool max_in_flight_total cannot be 0".into(),
+            ));
+        }
+        let per_authority = match self.inner.config.max_in_flight_per_authority {
+            Some(0) => {
+                return Err(NetError::Protocol(
+                    "pool max_in_flight_per_authority cannot be 0".into(),
+                ));
+            }
+            Some(limit) => {
+                let (semaphore, inserted) = {
+                    let mut map = self
+                        .inner
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut inserted = false;
+                    let sem = Arc::clone(map.entry(authority.to_owned()).or_insert_with(|| {
+                        inserted = true;
+                        Arc::new(Semaphore::new(limit))
+                    }));
+                    (sem, inserted)
+                };
+                if inserted {
+                    self.ensure_reaper();
+                }
+                Some(
+                    semaphore.acquire_owned().await.map_err(|_| {
+                        NetError::Protocol("in-flight limiter semaphore closed".into())
+                    })?,
+                )
+            }
+            None => None,
+        };
         let global =
             match self.inner.config.max_in_flight_total {
-                Some(0) => {
-                    return Err(NetError::Protocol(
-                        "pool max_in_flight_total cannot be 0".into(),
-                    ));
-                }
                 Some(_) => {
                     let Some(semaphore) = self.inner.global_in_flight.as_ref() else {
                         return Err(NetError::Protocol(
@@ -629,31 +647,6 @@ impl Pool {
                     };
                     Some(Arc::clone(semaphore).acquire_owned().await.map_err(|_| {
                         NetError::Protocol("global in-flight limiter closed".into())
-                    })?)
-                }
-                None => None,
-            };
-        let per_authority =
-            match self.inner.config.max_in_flight_per_authority {
-                Some(0) => {
-                    return Err(NetError::Protocol(
-                        "pool max_in_flight_per_authority cannot be 0".into(),
-                    ));
-                }
-                Some(limit) => {
-                    let semaphore = {
-                        let mut map = self
-                            .inner
-                            .in_flight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        Arc::clone(
-                            map.entry(authority.to_owned())
-                                .or_insert_with(|| Arc::new(Semaphore::new(limit))),
-                        )
-                    };
-                    Some(semaphore.acquire_owned().await.map_err(|_| {
-                        NetError::Protocol("in-flight limiter semaphore closed".into())
                     })?)
                 }
                 None => None,
@@ -690,33 +683,19 @@ impl Pool {
         }))
     }
 
-    /// Take the newest live idle connection for `key`, whatever its protocol.
-    pub fn take(&self, key: &PoolKey) -> Option<IdleConnection> {
-        self.take_matching(key, |_| true)
-    }
-
-    /// Take the newest live idle HTTP/1.1 connection whose protocol `accept` approves.
+    /// Take the newest live idle HTTP/1.1 connection for `key`.
     ///
-    /// A candidate the caller cannot drive is left in place for a request that
-    /// can; only expired entries and sockets registered with another runtime are
-    /// discarded.
-    pub(crate) fn take_matching(
-        &self,
-        key: &PoolKey,
-        accept: impl Fn(Protocol) -> bool,
-    ) -> Option<IdleConnection> {
+    /// Expired entries and sockets registered with another runtime are discarded.
+    pub fn take(&self, key: &PoolKey) -> Option<IdleConnection> {
         let current = current_runtime_id();
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let entries = state.idle.get_mut(key)?;
         let now = Instant::now();
         let mut taken = None;
         for index in (0..entries.len()).rev() {
-            let age = now.saturating_duration_since(entries[index].since());
-            if age > self.inner.config.idle_timeout || entries[index].runtime() != current {
+            let age = now.saturating_duration_since(entries[index].since);
+            if age > self.inner.config.idle_timeout || entries[index].runtime != current {
                 entries.remove(index);
-                continue;
-            }
-            if !accept(entries[index].protocol()) {
                 continue;
             }
             let entry = entries.remove(index);
@@ -730,8 +709,15 @@ impl Pool {
     }
 
     /// Checkout a stream permit from a live shared HTTP/2 session for `key`.
+    ///
+    /// Only duplicates the underlying TCP descriptor for `TCP_INFO` sampling
+    /// when `need_socket` is `true` (traced attempts).
     #[cfg(feature = "http2")]
-    pub(crate) fn checkout_http2(&self, key: &PoolKey) -> Option<CheckedOutHttp2> {
+    pub(crate) fn checkout_http2(
+        &self,
+        key: &PoolKey,
+        need_socket: bool,
+    ) -> Option<CheckedOutHttp2> {
         let current = current_runtime_id();
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let entries = state.shared_h2.get_mut(key)?;
@@ -747,10 +733,15 @@ impl Pool {
             }
             if let Some(permit) = entry.session.try_reserve_stream() {
                 selected = Some(CheckedOutHttp2 {
+                    seq: entry.seq,
                     session: entry.session.clone(),
                     permit,
                     local_port: entry.local_port,
-                    socket: entry.socket.as_ref().and_then(crate::tcp_info::duplicate),
+                    socket: if need_socket {
+                        entry.socket.as_ref().and_then(crate::tcp_info::duplicate)
+                    } else {
+                        None
+                    },
                     age: idle_age.unwrap_or(Duration::ZERO),
                 });
                 break;
@@ -761,6 +752,19 @@ impl Pool {
             state.shared_h2.remove(key);
         }
         selected
+    }
+
+    /// Remove a specific shared HTTP/2 session entry by `seq` (for example after
+    /// `REFUSED_STREAM` or `GOAWAY`) so a replay does not pick the same session.
+    #[cfg(feature = "http2")]
+    pub(crate) fn evict_http2(&self, key: &PoolKey, seq: u64) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = state.shared_h2.get_mut(key) {
+            entries.retain(|entry| entry.seq != seq);
+            if entries.is_empty() {
+                state.shared_h2.remove(key);
+            }
+        }
     }
 
     /// Whether a live, non-expired HTTP/2 session already exists for `key` on
@@ -834,6 +838,7 @@ impl Pool {
                 continue;
             }
             selected = Some(CheckedOutHttp3 {
+                seq: entry.seq,
                 session: entry.session.clone(),
                 local_port: entry.local_port,
                 age: idle_age.unwrap_or(Duration::ZERO),
@@ -845,6 +850,19 @@ impl Pool {
             state.shared_h3.remove(key);
         }
         selected
+    }
+
+    /// Remove a specific shared HTTP/3 session entry by `seq` so a replay does
+    /// not pick the same session.
+    #[cfg(feature = "http3")]
+    pub(crate) fn evict_http3(&self, key: &PoolKey, seq: u64) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = state.shared_h3.get_mut(key) {
+            entries.retain(|entry| entry.seq != seq);
+            if entries.is_empty() {
+                state.shared_h3.remove(key);
+            }
+        }
     }
 
     /// Whether a live, non-expired HTTP/3 session already exists for `key` on
@@ -904,18 +922,6 @@ impl Pool {
         local_port: Option<u16>,
         socket: Option<std::net::TcpStream>,
     ) {
-        self.put_http1(key, stream, buffered, local_port, socket);
-    }
-
-    /// Return an HTTP/1.1 keep-alive socket to the pool.
-    pub fn put_http1(
-        &self,
-        key: &PoolKey,
-        stream: Box<dyn Transport>,
-        buffered: BytesMut,
-        local_port: Option<u16>,
-        socket: Option<std::net::TcpStream>,
-    ) {
         if !self.pooling_enabled() {
             return;
         }
@@ -923,19 +929,15 @@ impl Pool {
         let now = Instant::now();
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let seq = state.bump_seq();
-        state
-            .idle
-            .entry(key.clone())
-            .or_default()
-            .push(Idle::Http1 {
-                stream,
-                buffered,
-                local_port,
-                socket,
-                since: now,
-                seq,
-                runtime: current_runtime_id(),
-            });
+        state.idle.entry(key.clone()).or_default().push(IdleEntry {
+            stream,
+            buffered,
+            local_port,
+            socket,
+            since: now,
+            seq,
+            runtime: current_runtime_id(),
+        });
         state.enforce_caps(key, self.inner.config, now);
     }
 
@@ -1012,9 +1014,26 @@ impl Pool {
                     break;
                 };
                 reap_inner(&inner);
+                if pool_is_completely_idle(&inner) {
+                    break;
+                }
             }
         });
     }
+}
+
+fn pool_is_completely_idle(inner: &PoolInner) -> bool {
+    let state_empty = inner
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    let in_flight_empty = inner
+        .in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    state_empty && in_flight_empty
 }
 
 fn reap_inner(inner: &PoolInner) -> usize {

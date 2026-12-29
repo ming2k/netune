@@ -94,7 +94,6 @@ static RECORD_CTX: LazyLock<RecordContext> = LazyLock::new(|| {
         mac_key: mac20.to_vec(),
         write_key: key16.to_vec(),
         fixed_iv: cbc_iv,
-        algorithm: &aws_lc_rs::cipher::AES_128,
     };
 
     let p12_gcm = RecordProtector12::new(mk_gcm()).expect("p12 gcm");

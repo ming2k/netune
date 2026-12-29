@@ -1,8 +1,8 @@
 //! The privileged part: an `AF_PACKET` capture loop.
 //!
 //! Deliberately thin. All parsing lives in [`crate::packet`], which is pure and
-//! tested; this module only opens the socket, reads frames with their kernel
-//! timestamps, and filters by 4-tuple.
+//! tested; this module only opens the socket, reads frames, timestamps arrivals
+//! in user space with [`Instant::now`], and filters by 4-tuple.
 //!
 //! **Privileges**: `CAP_NET_RAW` (or root). That is why the probe is a separate
 //! binary: the daemon must never hold this authority.
@@ -15,7 +15,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::Segment;
 use crate::packet;
@@ -55,6 +55,8 @@ impl Capture {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
         // Bind to the interface so loopback and tunnels are visible.
+        // SAFETY: `libc::sockaddr_ll` is a C struct of integers where all-zero
+        // is a valid initial bit pattern.
         let mut sockaddr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         sockaddr.sll_family = libc::AF_PACKET as u16;
         sockaddr.sll_protocol = u16::to_be(libc::ETH_P_IP as u16);
@@ -86,38 +88,107 @@ impl Capture {
     /// single flow.
     pub fn next_segment(&mut self) -> io::Result<Segment> {
         loop {
-            // SAFETY: `buffer` is a live, writable slice of the declared length.
-            let read = unsafe {
-                libc::recv(
-                    self.fd.as_raw_fd(),
-                    self.buffer.as_mut_ptr().cast::<libc::c_void>(),
-                    self.buffer.len(),
-                    0,
-                )
+            if let Some(segment) = self.recv_matching_segment(0)? {
+                return Ok(segment);
+            }
+        }
+    }
+
+    /// Read one matching segment, blocking until it arrives or `timeout`
+    /// elapses.
+    ///
+    /// Returns `Ok(None)` when `timeout` expires without a matching segment.
+    /// Non-matching frames are consumed and ignored while remaining within the
+    /// overall deadline.
+    pub fn next_segment_timeout(&mut self, timeout: Duration) -> io::Result<Option<Segment>> {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            let timeout_ms = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        0
+                    } else {
+                        let clamped = remaining
+                            .as_millis()
+                            .max(1)
+                            .min(u128::from(libc::c_int::MAX as u32));
+                        clamped as libc::c_int
+                    }
+                }
+                None => -1,
             };
-            if read < 0 {
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `pollfd` struct for the
+            // duration of the call and `self.fd` is an open file descriptor.
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(error);
             }
-            let frame = &self.buffer[..read as usize];
-            let Some(segment) = packet::parse_ethernet_ipv4_tcp(frame) else {
+            if ready == 0 {
+                if let Some(deadline) = deadline
+                    && Instant::now() >= deadline
+                {
+                    return Ok(None);
+                }
                 continue;
-            };
-            let Some(outbound) = packet::matches_flow(&segment, self.local, self.remote) else {
-                continue;
-            };
-            return Ok(Segment {
-                at_ns: self.started.elapsed().as_nanos() as u64,
-                outbound,
-                payload_len: segment.payload_len,
-                flags: segment.flags,
-                seq: segment.seq,
-                ack: segment.ack,
-            });
+            }
+            match self.recv_matching_segment(libc::MSG_DONTWAIT)? {
+                Some(segment) => return Ok(Some(segment)),
+                None => {
+                    if let Some(deadline) = deadline
+                        && Instant::now() >= deadline
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
         }
+    }
+
+    fn recv_matching_segment(&mut self, flags: libc::c_int) -> io::Result<Option<Segment>> {
+        // SAFETY: `buffer` is a live, writable slice of the declared length.
+        let read = unsafe {
+            libc::recv(
+                self.fd.as_raw_fd(),
+                self.buffer.as_mut_ptr().cast::<libc::c_void>(),
+                self.buffer.len(),
+                flags,
+            )
+        };
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted
+                || (flags & libc::MSG_DONTWAIT != 0 && error.kind() == io::ErrorKind::WouldBlock)
+            {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let frame = &self.buffer[..read as usize];
+        let Some(segment) = packet::parse_ethernet_ipv4_tcp(frame) else {
+            return Ok(None);
+        };
+        let Some(outbound) = packet::matches_flow(&segment, self.local, self.remote) else {
+            return Ok(None);
+        };
+        let at_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Ok(Some(Segment {
+            at_ns,
+            outbound,
+            payload_len: segment.payload_len,
+            flags: segment.flags,
+            seq: segment.seq,
+            ack: segment.ack,
+        }))
     }
 
     /// The interface the capture is bound to, for reporting.
@@ -129,7 +200,12 @@ impl Capture {
         if index == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(index as i32)
+        i32::try_from(index).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "interface index exceeds i32::MAX",
+            )
+        })
     }
 }
 
@@ -150,19 +226,19 @@ pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
 /// and still needs the socket opened by [`Capture::open`] (raw sockets
 /// cannot `send` on a filter-only bind without the same capability).
 ///
-/// Deliberately unsophisticated: a blocking `sendto` of the exact bytes,
-/// with a retry only on `EINTR`. No queueing, no retransmit logic — the
-/// caller composes its own injection schedule (that is the point of the
-/// capability).
+/// Deliberately unsophisticated: a blocking `libc::send` on the bound
+/// `AF_PACKET` socket, with a retry only on `EINTR`. No queueing, no
+/// retransmit logic — the caller composes its own injection schedule (that is
+/// the point of the capability).
 #[cfg(all(target_os = "linux", feature = "inject"))]
 impl Capture {
     /// Send `frame` (e.g. from [`crate::packet::build_ethernet_ipv4_tcp`])
     /// on this capture's interface.
     pub fn send_frame(&self, frame: &[u8]) -> io::Result<usize> {
         loop {
-            // SAFETY: `fd` is an open AF_PACKET socket; `frame` is a live
-            // slice of the declared length; the address is an Ethernet
-            // link-level sockaddr for a raw send.
+            // SAFETY: `self.fd` is an open AF_PACKET socket bound to the target
+            // interface in `Capture::open`, and `frame` is a valid readable
+            // slice of `frame.len()` bytes.
             let sent = unsafe {
                 libc::send(
                     self.fd.as_raw_fd(),

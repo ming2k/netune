@@ -178,3 +178,55 @@ fn first_and_last_of_a_kind_are_order_correct() {
     );
     assert_eq!(log.last_of(EventKind::Payload).map(|e| e.a), Some(5));
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn malformed_event_log_deserialization_is_rejected() {
+    let ev = r#"{"stream":0,"dt_ns":0,"kind":"dispatch","a":0,"b":0}"#;
+
+    // capacity == 0 (would divide by zero in iter/store)
+    let zero_cap =
+        r#"{"capacity":0,"base_ns":0,"last_ns":0,"buf":[],"head":0,"len":0,"dropped":0}"#;
+    assert!(serde_json::from_str::<EventLog>(zero_cap).is_err());
+
+    // len > capacity
+    let len_over_cap = format!(
+        r#"{{"capacity":1,"base_ns":0,"last_ns":0,"buf":[{ev}],"head":0,"len":2,"dropped":0}}"#
+    );
+    assert!(serde_json::from_str::<EventLog>(&len_over_cap).is_err());
+
+    // buf.len() > capacity
+    let buf_over_cap = format!(
+        r#"{{"capacity":1,"base_ns":0,"last_ns":0,"buf":[{ev},{ev}],"head":0,"len":1,"dropped":0}}"#
+    );
+    assert!(serde_json::from_str::<EventLog>(&buf_over_cap).is_err());
+
+    // head >= buf.len() when non-empty
+    let head_oob = format!(
+        r#"{{"capacity":2,"base_ns":0,"last_ns":0,"buf":[{ev},{ev}],"head":2,"len":2,"dropped":0}}"#
+    );
+    assert!(serde_json::from_str::<EventLog>(&head_oob).is_err());
+
+    // head != 0 when buf is empty
+    let head_empty =
+        r#"{"capacity":2,"base_ns":0,"last_ns":0,"buf":[],"head":1,"len":0,"dropped":0}"#;
+    assert!(serde_json::from_str::<EventLog>(head_empty).is_err());
+
+    // len > buf.len() (would panic in raw_iter)
+    let len_over_buf = format!(
+        r#"{{"capacity":4,"base_ns":0,"last_ns":0,"buf":[{ev}],"head":0,"len":2,"dropped":0}}"#
+    );
+    assert!(serde_json::from_str::<EventLog>(&len_over_buf).is_err());
+
+    // Partially filled buffer with non-zero head (would panic on wrap in raw_iter)
+    let partial_bad_head = format!(
+        r#"{{"capacity":4,"base_ns":0,"last_ns":0,"buf":[{ev},{ev}],"head":1,"len":2,"dropped":0}}"#
+    );
+    assert!(serde_json::from_str::<EventLog>(&partial_bad_head).is_err());
+
+    // Partially filled buffer with len < buf.len()
+    let partial_bad_len = format!(
+        r#"{{"capacity":4,"base_ns":0,"last_ns":0,"buf":[{ev},{ev}],"head":0,"len":1,"dropped":0}}"#
+    );
+    assert!(serde_json::from_str::<EventLog>(&partial_bad_len).is_err());
+}

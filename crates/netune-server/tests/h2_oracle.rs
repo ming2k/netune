@@ -131,27 +131,15 @@ async fn h2_client_interoperates_with_server_over_plaintext_prior_knowledge() {
 #[tokio::test(flavor = "multi_thread")]
 async fn h2_client_interoperates_with_server_over_tls_alpn_h2() {
     use netune_server::TlsTermination;
-    use rcgen::{CertificateParams, KeyPair};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::pki_types::ServerName;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    let cert = params.self_signed(&key).unwrap();
-    let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-
-    let mut srv_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
-    srv_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let identity = test_support::tls::identity(&["localhost"], &[b"h2", b"http/1.1"]);
 
     let mut cfg = ServerConfig::default();
     cfg.protocols = Protocols::BOTH;
-    cfg = cfg.with_tls(TlsTermination::single(Arc::new(srv_tls)));
+    cfg = cfg.with_tls(TlsTermination::single(identity.server.clone()));
 
     let server = Server::bind("127.0.0.1:0", cfg, Arc::new(OracleEcho))
         .await
@@ -167,15 +155,10 @@ async fn h2_client_interoperates_with_server_over_tls_alpn_h2() {
             .await;
     });
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert_der).unwrap();
-    let mut cli_tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cli_tls.alpn_protocols = vec![b"h2".to_vec()];
+    let cli_tls = identity.verified_client(&[b"h2"]);
 
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(cli_tls));
+    let connector = tokio_rustls::TlsConnector::from(cli_tls);
     let tls_stream = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await

@@ -1,36 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! End-to-end integration test for HTTP/3 client.
 
 use std::sync::Arc;
 
-use crate::common::tls::AcceptAnyCert;
 use bytes::Bytes;
 use netune_http3::H3Client;
-use netune_quic::QuicConnector;
-use netune_quic::owned::{Endpoint, ServerConfigOwned};
 use netune_quic::profile::QuicProfile;
 use netune_quic::wire::transport_parameters::TransportParameters;
+use netune_quic::{Endpoint, QuicConnector, ServerConfig};
 use netune_trace::{EventKind, TraceCollector};
 
 async fn make_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("rcgen cert");
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let identity = test_support::tls::identity(&["localhost"], &[b"h3"]);
     let transport = TransportParameters {
         max_datagram_frame_size: Some(65_535),
         initial_max_data: Some(16 * 1024 * 1024),
@@ -44,8 +26,8 @@ async fn make_server_endpoint() -> (Endpoint, std::net::SocketAddr) {
     };
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
-            tls: Arc::new(tls),
+        ServerConfig {
+            tls: identity.server,
             transport,
             retry: true,
             congestion: netune_quic::CongestionAlgorithm::NewReno,
@@ -125,13 +107,7 @@ async fn test_http3_client_request_response_and_trace() {
         }
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
 
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
 
@@ -383,13 +359,7 @@ async fn http3_datagrams_are_routed_to_the_request_stream() {
         stream.finish().await.expect("finish");
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let mut client = H3Client::connect_with_settings(
         &connector,
@@ -442,13 +412,7 @@ async fn extended_connect_protocol_crosses_the_h3_boundary() {
         stream.finish().await.expect("finish");
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let mut client = H3Client::connect_with_settings(
         &connector,
@@ -510,13 +474,7 @@ async fn resumed_h3_session_sends_early_request() {
         }
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let request = || {
         http::Request::builder()
@@ -577,13 +535,7 @@ async fn capsule_protocol_round_trips_on_extended_connect() {
         stream.finish().await.expect("finish");
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let mut client = H3Client::connect_with_settings(
         &connector,
@@ -630,13 +582,7 @@ async fn goaway_refuses_new_requests_on_the_h3_client() {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let mut client = H3Client::connect(&connector, addr, "localhost", None)
         .await
@@ -675,13 +621,7 @@ async fn extended_connect_requires_only_the_server_setting() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     // The client deliberately does not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL:
     // RFC 9220 makes it a server capability, not a client requirement.
@@ -773,13 +713,7 @@ async fn unified_client_executes_http3_multiplexed_streaming_and_confinement() {
         }
     });
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("safe protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[], false)).clone();
     let quic = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
 
     // StrictPublic confinement inherited from TcpConnector refuses loopback before dialing UDP.

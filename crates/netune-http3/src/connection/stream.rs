@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::HeaderMap;
-use netune_quic::owned::{RecvStream, SendStream};
+use netune_quic::{RecvStream, SendStream};
 
 use crate::error::H3Error;
 use crate::proto::code::{error_code, frame_type};
@@ -412,10 +412,14 @@ impl H3Stream {
     }
 
     pub(crate) fn reject(&mut self) {
-        self.send.reset(error_code::H3_REQUEST_REJECTED);
+        self.reset_with(error_code::H3_REQUEST_REJECTED);
+    }
+
+    pub(crate) fn reset_with(&mut self, code: u64) {
+        self.send.reset(code);
         self.writer_done = true;
         if !self.reader_done {
-            self.recv.stop(error_code::H3_REQUEST_REJECTED);
+            self.recv.stop(code);
             self.reader_done = true;
             self.queue_cancellation();
         }
@@ -441,10 +445,12 @@ impl H3Stream {
         if matches!(error, frame::FrameError::Io(_)) {
             return H3Error::Frame(error);
         }
-        self.connection_error(
-            error_code::H3_FRAME_ERROR,
-            format!("request/response stream: {error}"),
-        )
+        let code = match error {
+            frame::FrameError::Settings(_) => error_code::H3_SETTINGS_ERROR,
+            frame::FrameError::ReservedFrame(_) => error_code::H3_FRAME_UNEXPECTED,
+            _ => error_code::H3_FRAME_ERROR,
+        };
+        self.connection_error(code, format!("request/response stream: {error}"))
     }
 
     fn queue_cancellation(&self) {
@@ -482,7 +488,7 @@ impl crate::proto::frame::FrameRead for H3Stream {
             self.prefix = self.prefix.slice(len..);
             return Ok(Some(len));
         }
-        match netune_quic::owned::RecvStream::read(&mut self.recv, buf.len()).await {
+        match netune_quic::RecvStream::read(&mut self.recv, buf.len()).await {
             Ok(Some(data)) => {
                 let len = data.len().min(buf.len());
                 buf[..len].copy_from_slice(&data[..len]);
@@ -494,20 +500,20 @@ impl crate::proto::frame::FrameRead for H3Stream {
     }
 }
 
-impl crate::proto::frame::FrameWrite for netune_quic::owned::SendStream {
+impl crate::proto::frame::FrameWrite for netune_quic::SendStream {
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), crate::proto::frame::FrameError> {
-        netune_quic::owned::SendStream::write_all(self, buf)
+        netune_quic::SendStream::write_all(self, buf)
             .await
             .map_err(|error| crate::proto::frame::FrameError::Io(error.to_string()))
     }
 }
 
-impl crate::proto::frame::FrameRead for netune_quic::owned::RecvStream {
+impl crate::proto::frame::FrameRead for netune_quic::RecvStream {
     async fn read(
         &mut self,
         buf: &mut [u8],
     ) -> Result<Option<usize>, crate::proto::frame::FrameError> {
-        match netune_quic::owned::RecvStream::read(self, buf.len()).await {
+        match netune_quic::RecvStream::read(self, buf.len()).await {
             Ok(Some(data)) => {
                 let len = data.len().min(buf.len());
                 buf[..len].copy_from_slice(&data[..len]);

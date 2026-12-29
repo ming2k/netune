@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Owned egress TLS engine: byte-exact ClientHello, TLS 1.2/1.3 handshake and record layer (ADR-0045)"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
 readme.workspace = true
 keywords = ["tls", "clienthello", "fingerprint", "ja3", "ja4"]
@@ -26,14 +26,14 @@ aws-lc-rs = { workspace = true }
 # The chain validator: a standalone X.509 path validator (a verifier, not a
 # TLS engine — [INV-TLS-04] does not forbid it) with the Mozilla root bundle.
 rustls-webpki = { workspace = true }
-rustls-pki-types = "1"
+rustls-pki-types = { workspace = true }
 webpki-root-certs = { workspace = true }
 # The async driver wraps the sans-IO machine in AsyncRead/AsyncWrite.
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["io-util"] }
 # The TLS 1.2 CBC path needs the EVP interface (caller-supplied IV, no
 # crate-managed padding) and the MD5+SHA1 dual PRF — the two primitives the
 # `aws-lc-rs` facade does not expose ([INV-TLS-05]).
-aws-lc-sys = "0.45"
+aws-lc-sys = { workspace = true }
 # RFC 8879 certificate decompression (zlib + brotli) so compress_certificate
 # offers satisfy [INV-TLS-06] without advertising unsupported algorithms.
 brotli = { workspace = true }
@@ -44,8 +44,8 @@ flate2 = { workspace = true }
 # and `netune-trace` (ClientHello parser, JA3/JA4) are test-only. Neither
 # ships ([INV-TLS-04]). `test-support` provides the self-signed
 # identity for the live loopback handshake.
-netune-trace = { path = "../netune-trace", version = "0.2.1" }
-test-support = { path = "../test-support", version = "0.2.1" }
+netune-trace = { path = "../netune-trace", version = "0.3.0" }
+test-support = { path = "../test-support", version = "0.3.0" }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 

@@ -43,6 +43,12 @@ impl From<rustls::Error> for CryptoError {
     }
 }
 
+impl From<crate::wire::varint::VarIntError> for CryptoError {
+    fn from(error: crate::wire::varint::VarIntError) -> Self {
+        Self::Wire(WireError::from(error))
+    }
+}
+
 /// Derive the Initial keys for `destination_connection_id`.
 pub fn initial_keys(
     destination_connection_id: &[u8],
@@ -166,34 +172,6 @@ pub fn unprotect_short(
     Ok((packet_number, packet_number_len, payload))
 }
 
-/// Protect a short-header packet with separately supplied packet and header keys.
-///
-/// Header-protection keys are stable across 1-RTT key updates; only the packet
-/// protection key changes.
-pub fn protect_short_with(
-    packet: &ShortPacket,
-    header_key: &dyn HeaderProtectionKey,
-    packet_key: &dyn PacketKey,
-) -> Result<bytes::Bytes, CryptoError> {
-    let tag_len = packet_key.tag_len();
-    let mut plaintext = packet.payload.to_vec();
-    pad_for_sample(
-        packet.packet_number_len,
-        tag_len,
-        header_key.sample_len(),
-        &mut plaintext,
-    );
-    let header = encode_short_header(packet)?;
-    protect(
-        header_key,
-        packet_key,
-        header,
-        packet.packet_number,
-        packet.packet_number_len,
-        plaintext,
-    )
-}
-
 /// Unprotect a short-header packet with separately supplied packet and header keys.
 pub fn unprotect_short_with(
     packet: &mut [u8],
@@ -273,6 +251,14 @@ fn unprotect(
     header_key
         .decrypt_in_place(&sample, &mut first, &mut pn_bytes[..available])
         .map_err(|error| CryptoError::PacketProtection(error.to_string()))?;
+    // RFC 9000 §17.2 / §17.3: reserved bits MUST be zero after removing header
+    // protection (0x0c for long headers, 0x18 for short headers).
+    let reserved_mask = if first & 0x80 != 0 { 0x0c } else { 0x18 };
+    if first & reserved_mask != 0 {
+        return Err(CryptoError::Wire(WireError::InvalidPacket(
+            "non-zero reserved bits after header protection removal".to_string(),
+        )));
+    }
     let packet_number_len = (first & 0x03) + 1;
     if available < packet_number_len as usize {
         return Err(CryptoError::PacketTooShort);
@@ -324,6 +310,9 @@ fn encode_long_header(packet: &LongPacket, length: u64) -> Result<Vec<u8>, Crypt
             "Retry packets are not protected here".to_string(),
         )));
     }
+    if !(1..=4).contains(&packet.packet_number_len) {
+        return Err(CryptoError::PacketNumber);
+    }
     let first = 0xc0 | packet.ty.bits_for(packet.version) | (packet.packet_number_len - 1);
     header.put_u8(first);
     header.put_u32(packet.version);
@@ -344,6 +333,9 @@ fn encode_long_header(packet: &LongPacket, length: u64) -> Result<Vec<u8>, Crypt
 fn encode_short_header(packet: &ShortPacket) -> Result<Vec<u8>, CryptoError> {
     use bytes::BufMut;
 
+    if !(1..=4).contains(&packet.packet_number_len) {
+        return Err(CryptoError::PacketNumber);
+    }
     let mut header = bytes::BytesMut::new();
     let first = 0x40
         | (u8::from(packet.spin) << 5)
@@ -354,11 +346,6 @@ fn encode_short_header(packet: &ShortPacket) -> Result<Vec<u8>, CryptoError> {
     let pn = packet.packet_number.to_be_bytes();
     header.put_slice(&pn[8 - packet.packet_number_len as usize..]);
     Ok(header.to_vec())
-}
-
-/// Find the packet-number offset in a protected long-header packet.
-pub fn long_packet_number_offset(packet: &[u8]) -> Result<usize, CryptoError> {
-    long_header_info(packet).map(|(offset, _)| offset)
 }
 
 /// Return `(packet_number_offset, packet_end)` for a protected long-header packet.

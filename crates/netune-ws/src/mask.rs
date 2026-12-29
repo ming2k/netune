@@ -1,25 +1,8 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
-
-static MASK_COUNTER: AtomicU64 = AtomicU64::new(0x2545f4914f6cdd1d);
-
 /// Generate an unpredictable 4-byte masking key for client-to-server frames.
 pub fn generate_mask() -> [u8; 4] {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let count = MASK_COUNTER.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
-    let mut state = (now as u64) ^ count ^ 0xbf58476d1ce4e5b9;
-
-    // SplitMix64 step
-    state = state.wrapping_add(0x9e3779b97f4a7c15);
-    let mut z = state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    let val = (z ^ (z >> 31)) as u32;
-
-    val.to_ne_bytes()
+    let mut mask = [0u8; 4];
+    crate::rng::fill_bytes(&mut mask);
+    mask
 }
 
 /// Apply in-place XOR masking to a payload slice (RFC 6455 §5.3).
@@ -85,8 +68,10 @@ mod tests {
 
     #[test]
     fn test_generate_mask_uniqueness() {
-        let m1 = generate_mask();
-        let m2 = generate_mask();
-        assert_ne!(m1, m2);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..128 {
+            seen.insert(generate_mask());
+        }
+        assert!(seen.len() >= 126, "mask generator should be high-entropy");
     }
 }

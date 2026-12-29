@@ -65,8 +65,9 @@ fn build_production_client() -> Client {
 Never enable unredacted trace sinks in multi-tenant production unless the
 output path is restricted to internal operators:
 
-- Use `netune_diagnostics::RedactionPolicy::production()` (the default) when
-  shipping failure bundles externally; it redacts secret headers and query values.
+- Use `netune_diagnostics::RedactionPolicy::public_only()` (the default,
+  `RedactionPolicy::default()`) when shipping failure bundles externally; it
+  keeps only public fields and text and removes secret and internal context.
 - Use `RedactionPolicy::internal()` only for local debugging and incident triage.
 - Bounded sinks drop excess events (`Flow::Drop`) rather than backpressuring
   I/O; monitor `TraceSummary::sink_dropped` and `dropped_events`.

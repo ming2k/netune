@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-/// A protocol, limit or transport failure while reading a response.
+/// A protocol, limit or transport failure while reading or writing an HTTP message.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum HttpError {
@@ -50,11 +50,11 @@ impl HttpError {
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Protocol(what) => write!(f, "invalid HTTP response: {what}"),
-            Self::LimitExceeded(what) => write!(f, "HTTP response exceeded {what}"),
+            Self::Protocol(what) => write!(f, "invalid HTTP message: {what}"),
+            Self::LimitExceeded(what) => write!(f, "HTTP message exceeded {what}"),
             Self::Incomplete(what) => write!(
                 f,
-                "connection closed before the response was complete: {what}"
+                "connection closed before the HTTP message was complete: {what}"
             ),
             Self::Io(error) => write!(f, "transport error: {error}"),
         }

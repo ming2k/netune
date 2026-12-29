@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::Method;
+#[cfg(feature = "http2")]
+use http::StatusCode;
 use netune::{
     Client, ClientConfig, HttpProtocol, Observation, Pool, PoolConfig, RequestBody, RequestHead,
     Target, TcpConnector,
@@ -305,6 +307,7 @@ async fn bench_tcp_split_mutex_vs_native() {
     let _ = echo.await;
 }
 
+#[cfg(feature = "http2")]
 async fn bench_h2_multiplexed_throughput() {
     let mut cfg = ServerConfig::default();
     cfg.protocols = Protocols::HTTP2;
@@ -371,72 +374,13 @@ async fn bench_h2_multiplexed_throughput() {
 }
 
 #[cfg(feature = "http3")]
-#[derive(Debug)]
-struct BenchAcceptAnyCert;
-
-#[cfg(feature = "http3")]
-impl rustls::client::danger::ServerCertVerifier for BenchAcceptAnyCert {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ED25519,
-        ]
-    }
-}
-
-#[cfg(feature = "http3")]
 async fn bench_h3_rtt_and_throughput() {
     use netune_http3::{H3Client, H3ServerConnection, H3SettingsProfile};
-    use netune_quic::QuicConnector;
-    use netune_quic::owned::{Endpoint, ServerConfigOwned};
     use netune_quic::profile::QuicProfile;
     use netune_quic::wire::transport_parameters::TransportParameters;
+    use netune_quic::{Endpoint, QuicConnector, ServerConfig};
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let id = test_support::tls::identity(&["localhost"], &[b"h3"]);
     let transport = TransportParameters {
         initial_max_data: Some(16 * 1024 * 1024),
         initial_max_stream_data_bidi_local: Some(1 << 20),
@@ -449,8 +393,8 @@ async fn bench_h3_rtt_and_throughput() {
     };
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
-            tls: Arc::new(tls),
+        ServerConfig {
+            tls: id.server,
             transport,
             retry: false,
             congestion: netune_quic::CongestionAlgorithm::NewReno,
@@ -487,12 +431,7 @@ async fn bench_h3_rtt_and_throughput() {
         }
     });
 
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(BenchAcceptAnyCert))
-        .with_no_client_auth();
+    let client_crypto = (*test_support::tls::dangerous_client_config(&[b"h3"], false)).clone();
     let connector = QuicConnector::new(QuicProfile::chrome_quic()).with_tls_config(client_crypto);
     let mut h3_client = H3Client::connect_with_settings(
         &connector,
@@ -571,6 +510,7 @@ fn main() {
         bench_h1_pool_hit(&rt).await;
         bench_h1_cold_dial().await;
         bench_h1_duplex_post_throughput().await;
+        #[cfg(feature = "http2")]
         bench_h2_multiplexed_throughput().await;
         #[cfg(feature = "http3")]
         bench_h3_rtt_and_throughput().await;

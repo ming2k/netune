@@ -3,12 +3,12 @@
 //! # Two roles, one connection machine
 //!
 //! ```text
-//!                    ┌───────────────────────────────┐
-//!   client::H2Client │ connection::H2Connection      │ server::ServerSession
-//!   (preface, odd    │  frame read/write, SETTINGS,  │ (stream table, receive
-//!    stream ids,     │  PING, GOAWAY, HPACK table,   │  window, dispatch)
-//!    fingerprint)    │  CONTINUATION reassembly      │
-//!                    └───────────────────────────────┘
+//!                                ┌───────────────────────────────┐
+//!   client::H2ClientConnection   │ connection::H2Connection      │ server::ServerSession
+//!   (preface, odd stream ids,    │  frame read/write, SETTINGS,  │ (stream table, receive
+//!    fingerprint, session)       │  PING, GOAWAY, HPACK table,   │  window, dispatch)
+//!                                │  CONTINUATION reassembly      │
+//!                                └───────────────────────────────┘
 //! ```
 //!
 //! The connection layer is direction-agnostic in every place where a bug is expensive — frame
@@ -73,7 +73,7 @@ mod huffman_table;
 pub mod server;
 
 pub use client::{
-    H2ClientConnection, H2ClientSession, H2HeadFuture, H2RequestSender, H2Response,
+    H2ClientConnection, H2ClientSession, H2HeadFuture, H2RequestHead, H2RequestSender, H2Response,
     H2ResponseEvent, H2ResponseHead, H2ResponseStream, H2StreamPermit, H2StreamReader,
 };
 pub use connection::{

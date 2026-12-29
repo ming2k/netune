@@ -39,7 +39,7 @@ not the recommended production posture.
 | **macOS / other Unix** | **Best-effort (untested in CI)** | Core sockets compile where POSIX `RawFd` applies, but `TCP_INFO` kernel metrics (`None`) and `netune-probe` are Linux-only. |
 | **Windows** | **Unsupported** | Workspace relies on Unix socket/fd inspection and is not tested or supported on Windows. |
 | **TLS engine (default)** | **rustls (`aws-lc-rs`)** | Default for `Client::builder()` and plain `Target::tls(...)` (`ADR-0016`, `ADR-0054`). ALPN automatically includes `h2` when `ClientConfig::enable_http2` is enabled via `ClientBuilder::http2(true)`. |
-| **Owned TLS (`netune-tls`)** | **Preview (opt-in)** | Selected only when a `Target` names a TLS fingerprint profile (e.g., `"chrome-current"`) or the caller wires `TlsProfile` explicitly. |
+| **Owned TLS (`netune-tls`)** | **Preview (opt-in)** | Selected only when a `Target` names a TLS fingerprint profile (e.g., `"chrome-current"`) or explicitly selects `Target::with_tls_engine("netune-tls")`. |
 
 The workspace requires **Rust 1.95**. The main build uses 1.95.0. Sanitizer jobs use nightly.
 
@@ -83,8 +83,9 @@ sets `None` owns the corresponding liveness/memory risk.
 - **WebSocket is never pooled.** An upgraded socket belongs to its `WsStream`;
   reconnection is a session policy, not a transport behavior.
 - **Direct HTTP/2 ALPN coupling.** Callers wiring `TlsRouterConnector` manually
-  instead of `Client::builder()` must pass `TlsRouterConnector::with_rustls_alpn(..., enable_http2)`
-  or include `"h2"` in `rustls::ClientConfig::alpn_protocols` so ALPN
+  instead of `Client::builder()` must configure
+  `TlsRouterConnector::platform_default(inner).with_rustls_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])`
+  or include `b"h2"` in `rustls::ClientConfig::alpn_protocols` so ALPN
   negotiates HTTP/2 on TLS connections.
 
 ---

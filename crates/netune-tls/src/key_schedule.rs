@@ -201,11 +201,14 @@ impl Secret {
     /// # Errors
     /// [`ScheduleError::Expand`] when the primitive refuses the length.
     pub fn traffic_keys(&self, key_len: usize) -> Result<TrafficKeys, ScheduleError> {
-        let key = self.hkdf_expand_label("key", &[], key_len)?;
-        let iv = self.hkdf_expand_label("iv", &[], 12)?;
+        let key = crate::zeroize::ZeroizingVec::new(self.hkdf_expand_label("key", &[], key_len)?);
+        let iv = crate::zeroize::ZeroizingVec::new(self.hkdf_expand_label("iv", &[], 12)?);
         let mut static_iv = [0u8; 12];
         static_iv.copy_from_slice(&iv);
-        Ok(TrafficKeys { key, iv: static_iv })
+        Ok(TrafficKeys {
+            key: key.into_inner(),
+            iv: static_iv,
+        })
     }
 
     /// The `tls13 finished` verify data base key for this traffic secret

@@ -12,7 +12,7 @@
 
 ## 2. Core Mental Model & Subsystem Boundaries
 
-- **Two orchestrators, dedicated leaf crates.** `netune` (egress) and `netune-server` (ingress) are peers that never depend on each other. Leaves (`netune-trace`, `netune-io`, `netune-http1`, `netune-http2`, `netune-http3`, `netune-quic`, `netune-ws`) do not depend on orchestrators, and `netune-probe` depends on no workspace crate.
+- **Two orchestrators, dedicated leaf crates.** `netune` (egress) and `netune-server` (ingress) are peers that never depend on each other. Leaves (`netune-trace`, `netune-io`, `netune-egress`, `netune-diagnostics`, `netune-http1`, `netune-http2`, `netune-http3`, `netune-quic`, `netune-tls`, `netune-ws`, `netune-webtransport`) do not depend on orchestrators, and `netune-probe` depends on no workspace crate.
 - **Codecs never own a socket.** They operate on caller-provided buffers or `AsyncRead`/`AsyncWrite` handles; DNS, TCP, TLS and policy belong to orchestrators.
 - **Observability is structural.** Transport steps emit events into the attempt's `Recorder`; timings are pure derivations of those events (`[INV-TRACE-01]`).
 - **WebSocket is not pooled.** An upgraded socket belongs to its `WsStream` for its lifetime; heartbeat liveness is explicit and reconnection is not a transport policy.
@@ -31,11 +31,11 @@
 Do not guess repository rules. Consult the authoritative specification when the task touches one of these areas:
 
 - Topology & structural red-lines: [`docs/dev/architecture.md`](docs/dev/architecture.md)
-- Invariant policy: [`docs/dev/invariants.md`](docs/dev/invariants.md)
+- Invariant policy: [`docs/dev/standards/invariants.md`](docs/dev/standards/invariants.md)
 - ADR authoring & lifecycle: [`docs/dev/standards/adr.md`](docs/dev/standards/adr.md)
-- Documentation taxonomy & firewall: [`docs/dev/standards/taxonomy.md`](docs/dev/standards/taxonomy.md)
+- Documentation contracts & firewall: [`docs/dev/standards/documentation.md`](docs/dev/standards/documentation.md)
 - Markdown & link style: [`docs/dev/standards/style.md`](docs/dev/standards/style.md)
-- Verification gates & code-doc sync: [`docs/dev/workflow.md`](docs/dev/workflow.md)
+- Verification gates & code-doc sync: [`docs/dev/guides/workflow.md`](docs/dev/guides/workflow.md)
 - Postmortems: [`docs/dev/standards/postmortems.md`](docs/dev/standards/postmortems.md)
-- Testing: [`docs/dev/testing.md`](docs/dev/testing.md)
-- Release & versioning: [`docs/dev/release-and-versioning.md`](docs/dev/release-and-versioning.md)
+- Testing: [`docs/dev/guides/testing.md`](docs/dev/guides/testing.md)
+- Release & versioning: [`docs/dev/guides/release-and-versioning.md`](docs/dev/guides/release-and-versioning.md)

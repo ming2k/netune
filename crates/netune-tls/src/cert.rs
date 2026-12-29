@@ -6,45 +6,58 @@
 //! verified against the key the certificate binds. Trust is the verifier's
 //! job (`[INV-TLS-08]`); this module only finds the bytes.
 
-/// The content of one DER TLV: everything after its header.
-fn tlv_value(tlv: &[u8]) -> Option<&[u8]> {
-    match tlv.get(1)? {
-        length if *length < 0x80 => tlv.get(2..),
-        0x81 => tlv.get(3..),
-        0x82 => tlv.get(4..),
-        0x83 => tlv.get(5..),
-        _ => None,
-    }
-}
+const TAG_INTEGER: u8 = 0x02;
+const TAG_BIT_STRING: u8 = 0x03;
+const TAG_SEQUENCE: u8 = 0x30;
+const TAG_CONTEXT_0_CONSTRUCTED: u8 = 0xa0;
 
-/// Read one DER tag-length-value from the front of `input`, returning the
-/// encoded TLV and the rest.
-fn take_tlv(input: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (_tag, rest) = input.split_first()?;
-    // Long-form lengths up to three bytes (16 MiB), bounded by the slice length.
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+/// Read one DER tag-length-value from the front of `input`, enforcing minimal
+/// DER length encoding (X.690 §10.1), and returning `(tag, encoded_tlv, value, rest)`.
+fn take_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let (&tag, rest) = input.split_first()?;
+    // Long-form lengths up to three bytes (16 MiB), strictly minimal per DER.
     let (length, rest) = match rest.first()? {
         length if *length < 0x80 => (*length as usize, &rest[1..]),
         0x81 => {
             let (&len, rest) = rest[1..].split_first()?;
+            if len < 0x80 {
+                return None;
+            }
             (len as usize, rest)
         }
         0x82 => {
             let (bytes, rest) = rest[1..].split_first_chunk::<2>()?;
-            (u16::from_be_bytes(*bytes) as usize, rest)
+            let len = u16::from_be_bytes(*bytes) as usize;
+            if len <= 0xff {
+                return None;
+            }
+            (len, rest)
         }
         0x83 => {
             let (bytes, rest) = rest[1..].split_first_chunk::<3>()?;
-            (
-                u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize,
-                rest,
-            )
+            let len = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize;
+            if len <= 0xffff {
+                return None;
+            }
+            (len, rest)
         }
         _ => return None,
     };
-    let (_value, rest) = rest.split_at_checked(length)?;
+    let (value, rest) = rest.split_at_checked(length)?;
     // The encoded TLV is everything before `rest`: header plus content.
     let encoded_len = input.len() - rest.len();
-    Some((&input[..encoded_len], rest))
+    Some((tag, &input[..encoded_len], value, rest))
+}
+
+/// Read one DER TLV asserting its expected ASN.1 tag.
+fn take_tagged(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8], &[u8])> {
+    let (tag, tlv, value, rest) = take_tlv(input)?;
+    if tag != expected_tag {
+        return None;
+    }
+    Some((tlv, value, rest))
 }
 
 /// The SubjectPublicKeyInfo DER of a certificate: the input for signature
@@ -56,28 +69,40 @@ fn take_tlv(input: &[u8]) -> Option<(&[u8], &[u8])> {
 pub fn subject_public_key_info(certificate: &[u8]) -> Option<&[u8]> {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
     //                            signatureValue }
-    let (outer, _) = take_tlv(certificate)?;
-    let outer_body = tlv_value(outer)?;
-    let (tbs, _) = take_tlv(outer_body)?;
-    // The body of the tbsCertificate SEQUENCE: the elements begin here.
-    let tbs = tlv_value(tbs)?;
+    let (_, outer_body, outer_rest) = take_tagged(certificate, TAG_SEQUENCE)?;
+    if !outer_rest.is_empty() {
+        return None;
+    }
+    let (_, tbs, cert_rest) = take_tagged(outer_body, TAG_SEQUENCE)?;
+    let (_, _, cert_rest) = take_tagged(cert_rest, TAG_SEQUENCE)?; // signatureAlgorithm
+    let (_, _, cert_rest) = take_tagged(cert_rest, TAG_BIT_STRING)?; // signatureValue
+    if !cert_rest.is_empty() {
+        return None;
+    }
+
     // tbsCertificate ::= SEQUENCE {
     //     [0] version OPTIONAL, serialNumber, signature, issuer, validity,
     //     subject, subjectPublicKeyInfo, ... }
-    let (first, rest) = take_tlv(tbs)?;
-    // The first element is the version only when it carries context tag 0.
-    let rest = if first.first() == Some(&0xa0) {
-        rest
+    let (first_tag, _, _, after_first) = take_tlv(tbs)?;
+    // The first element is the version only when it carries context tag [0].
+    let rest = if first_tag == TAG_CONTEXT_0_CONSTRUCTED {
+        after_first
     } else {
         tbs
     };
-    // Skip serialNumber, signature, issuer, validity, subject.
-    let mut rest = rest;
-    for _ in 0..5 {
-        let (_, tail) = take_tlv(rest)?;
-        rest = tail;
+    // Validate serialNumber (INTEGER), signature, issuer, validity, subject (SEQUENCEs).
+    let (_, _, rest) = take_tagged(rest, TAG_INTEGER)?;
+    let (_, _, rest) = take_tagged(rest, TAG_SEQUENCE)?;
+    let (_, _, rest) = take_tagged(rest, TAG_SEQUENCE)?;
+    let (_, _, rest) = take_tagged(rest, TAG_SEQUENCE)?;
+    let (_, _, rest) = take_tagged(rest, TAG_SEQUENCE)?;
+    let (spki, spki_body, _) = take_tagged(rest, TAG_SEQUENCE)?;
+    // SubjectPublicKeyInfo ::= SEQUENCE { algorithm SEQUENCE, subjectPublicKey BIT STRING }
+    let (_, _, spki_rest) = take_tagged(spki_body, TAG_SEQUENCE)?;
+    let (_, _, spki_rest) = take_tagged(spki_rest, TAG_BIT_STRING)?;
+    if !spki_rest.is_empty() {
+        return None;
     }
-    let (spki, _) = take_tlv(rest)?;
     Some(spki)
 }
 
@@ -159,5 +184,66 @@ mod tests {
 
         let extracted = subject_public_key_info(&certificate).expect("3-byte DER length parses");
         assert_eq!(extracted, spki);
+    }
+
+    #[test]
+    fn der_rejects_trailing_garbage_wrong_tags_and_non_minimal_ber_lengths() {
+        let spki = [
+            0x30, 0x0a, 0x30, 0x03, 0x02, 0x01, 0x00, 0x03, 0x03, 0x00, 0xaa, 0xbb,
+        ];
+        let build_cert = |version: &[u8], serial: &[u8], sig_val: &[u8]| {
+            let mut tbs_body = Vec::new();
+            tbs_body.extend_from_slice(version);
+            tbs_body.extend_from_slice(serial);
+            tbs_body.extend_from_slice(&[0x30, 0x00]); // signature
+            tbs_body.extend_from_slice(&[0x30, 0x00]); // issuer
+            tbs_body.extend_from_slice(&[0x30, 0x00]); // validity
+            tbs_body.extend_from_slice(&[0x30, 0x00]); // subject
+            tbs_body.extend_from_slice(&spki);
+            let tbs = der_tlv(0x30, &tbs_body);
+            let mut cert_body = Vec::new();
+            cert_body.extend_from_slice(&tbs);
+            cert_body.extend_from_slice(&[0x30, 0x00]);
+            cert_body.extend_from_slice(sig_val);
+            der_tlv(0x30, &cert_body)
+        };
+
+        // v1 certificate without optional [0] version parses cleanly.
+        let v1 = build_cert(&[], &[0x02, 0x01, 0x01], &[0x03, 0x00]);
+        assert_eq!(subject_public_key_info(&v1), Some(spki.as_slice()));
+
+        // Trailing garbage after outer Certificate SEQUENCE is rejected.
+        let mut trailing = v1.clone();
+        trailing.push(0x00);
+        assert!(subject_public_key_info(&trailing).is_none());
+
+        // Wrong outer tag (OCTET STRING instead of SEQUENCE) is rejected.
+        let mut wrong_outer = v1.clone();
+        wrong_outer[0] = 0x04;
+        assert!(subject_public_key_info(&wrong_outer).is_none());
+
+        // Wrong serialNumber tag (OCTET STRING instead of INTEGER) is rejected.
+        let wrong_serial = build_cert(&[], &[0x04, 0x01, 0x01], &[0x03, 0x00]);
+        assert!(subject_public_key_info(&wrong_serial).is_none());
+
+        // Wrong signatureValue tag (OCTET STRING instead of BIT STRING) is rejected.
+        let wrong_sig_val = build_cert(&[], &[0x02, 0x01, 0x01], &[0x04, 0x00]);
+        assert!(subject_public_key_info(&wrong_sig_val).is_none());
+
+        // Non-minimal BER length (0x81 0x01 for length 1 < 0x80) is rejected.
+        let non_minimal_81 = build_cert(&[], &[0x02, 0x81, 0x01, 0x01], &[0x03, 0x00]);
+        assert!(subject_public_key_info(&non_minimal_81).is_none());
+
+        // Non-minimal 2-byte BER length (0x82 0x00 0x80 for length 128 <= 0xff) is rejected.
+        let mut non_minimal_82_serial = vec![0x02, 0x82, 0x00, 0x80];
+        non_minimal_82_serial.extend_from_slice(&[0x01; 128]);
+        let non_minimal_82 = build_cert(&[], &non_minimal_82_serial, &[0x03, 0x00]);
+        assert!(subject_public_key_info(&non_minimal_82).is_none());
+
+        // Non-minimal 3-byte BER length (0x83 0x00 0x01 0x00 for length 256 <= 0xffff) is rejected.
+        let mut non_minimal_83_serial = vec![0x02, 0x83, 0x00, 0x01, 0x00];
+        non_minimal_83_serial.extend_from_slice(&[0x01; 256]);
+        let non_minimal_83 = build_cert(&[], &non_minimal_83_serial, &[0x03, 0x00]);
+        assert!(subject_public_key_info(&non_minimal_83).is_none());
     }
 }

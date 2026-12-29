@@ -116,23 +116,28 @@ pub fn decode_integer(prefix_bits: u8, src: &mut &[u8]) -> Result<usize, H2Error
 
 /// Encode a string literal (with optional Huffman compression).
 pub fn encode_string(s: &str, huffman: bool, dst: &mut Vec<u8>) {
+    encode_string_bytes(s.as_bytes(), huffman, dst);
+}
+
+/// Encode an arbitrary byte-string literal (with optional Huffman compression).
+pub fn encode_string_bytes(raw: &[u8], huffman: bool, dst: &mut Vec<u8>) {
     if huffman {
         let mut encoded = Vec::new();
-        huffman::encode(s.as_bytes(), &mut encoded);
+        huffman::encode(raw, &mut encoded);
         // Huffman is only a win when it is actually shorter. An already-random token (a
         // nonce, a base64 signature) would otherwise grow the block.
-        if encoded.len() < s.len() {
+        if encoded.len() < raw.len() {
             encode_integer(encoded.len(), 7, 0x80, dst);
             dst.extend_from_slice(&encoded);
             return;
         }
     }
-    encode_integer(s.len(), 7, 0x00, dst);
-    dst.extend_from_slice(s.as_bytes());
+    encode_integer(raw.len(), 7, 0x00, dst);
+    dst.extend_from_slice(raw);
 }
 
-/// Decode a string literal.
-pub fn decode_string(src: &mut &[u8]) -> Result<String, H2Error> {
+/// Decode a raw HPACK string literal (preserving RFC 9110 `obs-text` bytes `0x80..=0xFF`).
+pub fn decode_bytes(src: &mut &[u8]) -> Result<Vec<u8>, H2Error> {
     if src.is_empty() {
         return Err(H2Error::Hpack("unexpected end of string bytes".into()));
     }
@@ -145,33 +150,43 @@ pub fn decode_string(src: &mut &[u8]) -> Result<String, H2Error> {
     *src = &src[len..];
 
     if is_huffman {
-        // Decode Huffman bytes
-        decode_huffman_string(raw)
+        huffman::decode(raw).map_err(H2Error::Hpack)
     } else {
-        String::from_utf8(raw.to_vec())
-            .map_err(|e| H2Error::Hpack(format!("invalid utf-8 in header: {e}")))
+        Ok(raw.to_vec())
     }
 }
 
-fn decode_huffman_string(raw: &[u8]) -> Result<String, H2Error> {
-    // The tree walk lives in `huffman::decode`: one branch per input bit rather than a scan
-    // of all 257 symbols per emitted byte, which made a large block quadratic.
-    let bytes = huffman::decode(raw).map_err(H2Error::Hpack)?;
-    String::from_utf8(bytes)
-        .map_err(|error| H2Error::Hpack(format!("invalid utf-8 in huffman: {error}")))
+/// Decode a string literal.
+///
+/// Valid UTF-8 is returned directly; non-UTF-8 RFC 9110 `obs-text` octets
+/// (`0x80..=0xFF`) are mapped byte-for-byte via ISO-8859-1 so valid HTTP/2
+/// header values never abort the connection with a spurious `COMPRESSION_ERROR`.
+pub fn decode_string(src: &mut &[u8]) -> Result<String, H2Error> {
+    let bytes = decode_bytes(src)?;
+    Ok(bytes_to_header_string(bytes))
+}
+
+fn bytes_to_header_string(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => err.into_bytes().into_iter().map(char::from).collect(),
+    }
 }
 
 /// The dynamic table (RFC 7541 §2.3.2).
 ///
-/// Entries are newest-first, so index 62 is the most recent insertion: that makes eviction
-/// a pop from the back and a lookup an offset from the front.
+/// Entries are stored as raw octet strings (`Bytes`), newest-first, so index 62 is the most
+/// recent insertion and RFC 7541 §4.1 size accounting (`name.len() + value.len() + 32`) stays
+/// byte-exact even when values carry RFC 9110 `obs-text` (`0x80..=0xFF`).
 #[derive(Debug)]
 pub struct DynamicTable {
-    entries: std::collections::VecDeque<(String, String)>,
+    entries: std::collections::VecDeque<(Bytes, Bytes)>,
     /// Current size in the RFC's accounting: `sum(name.len() + value.len() + 32)`.
     size: usize,
-    /// The peer's declared maximum.
+    /// Current active maximum size (may be reduced and raised back up to `advertised_max_size`).
     max_size: usize,
+    /// The advertised protocol ceiling (`SETTINGS_HEADER_TABLE_SIZE`).
+    advertised_max_size: usize,
 }
 
 /// The entry-overhead constant (RFC 7541 §4.1).
@@ -194,6 +209,7 @@ impl DynamicTable {
             entries: std::collections::VecDeque::new(),
             size: 0,
             max_size,
+            advertised_max_size: max_size,
         }
     }
 
@@ -215,17 +231,25 @@ impl DynamicTable {
         self.size
     }
 
-    /// Configured maximum byte capacity of the table.
+    /// Current active maximum byte capacity of the table.
     #[must_use]
     pub const fn max_size(&self) -> usize {
         self.max_size
+    }
+
+    /// Advertised protocol ceiling (`SETTINGS_HEADER_TABLE_SIZE`) for this table.
+    #[must_use]
+    pub const fn advertised_max_size(&self) -> usize {
+        self.advertised_max_size
     }
 
     /// Inserts `(name, value)` as the newest entry, evicting oldest-first (§4.4).
     ///
     /// An entry larger than the table clears it and is not stored, which is what the RFC
     /// requires rather than an error.
-    pub fn insert(&mut self, name: String, value: String) {
+    pub fn insert(&mut self, name: impl Into<Bytes>, value: impl Into<Bytes>) {
+        let name = name.into();
+        let value = value.into();
         let cost = name.len() + value.len() + ENTRY_OVERHEAD;
         if cost > self.max_size {
             self.entries.clear();
@@ -244,12 +268,38 @@ impl DynamicTable {
         self.entries.push_front((name, value));
     }
 
-    /// Resizes the table, evicting as needed (§4.3), *without* a ceiling.
+    /// Resizes the table and its advertised ceiling, evicting as needed (§4.3).
     ///
     /// This is the encoder's path: the peer's `SETTINGS_HEADER_TABLE_SIZE` is a permission to use a
     /// table that large, so "growing past the current size" is precisely what it asks for.
     pub fn resize(&mut self, max_size: usize) {
+        self.advertised_max_size = max_size;
         self.max_size = max_size;
+        self.evict_to_max();
+    }
+
+    /// Resizes the table from a *decoded* size update, evicting as needed (§4.2, §4.3).
+    ///
+    /// Per RFC 7541 §4.2, an encoder may shrink its dynamic table (e.g. to `0` to flush
+    /// entries) and subsequently grow it back up to `advertised_max_size` within the same
+    /// or a later header block, but may never exceed `advertised_max_size`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `max_size` exceeds what this end advertised.
+    pub fn set_max_size(&mut self, max_size: usize) -> Result<(), H2Error> {
+        if max_size > self.advertised_max_size {
+            return Err(H2Error::Hpack(format!(
+                "dynamic table size update to {max_size} exceeds the advertised {}",
+                self.advertised_max_size
+            )));
+        }
+        self.max_size = max_size;
+        self.evict_to_max();
+        Ok(())
+    }
+
+    fn evict_to_max(&mut self) {
         while self.size > self.max_size {
             match self.entries.pop_back() {
                 Some((name, value)) => {
@@ -260,44 +310,36 @@ impl DynamicTable {
         }
     }
 
-    /// Resizes the table from a *decoded* size update, evicting as needed (§4.3).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `max_size` exceeds what this end advertised: a peer may shrink its
-    /// encoder's table, never grow it past the ceiling we published.
-    pub fn set_max_size(&mut self, max_size: usize) -> Result<(), H2Error> {
-        if max_size > self.max_size {
-            return Err(H2Error::Hpack(format!(
-                "dynamic table size update to {max_size} exceeds the advertised {}",
-                self.max_size
-            )));
-        }
-        self.resize(max_size);
-        Ok(())
-    }
-
     /// The entry at a dynamic index (1-based, newest first).
     #[must_use]
-    pub fn get(&self, index: usize) -> Option<&(String, String)> {
+    pub fn get(&self, index: usize) -> Option<&(Bytes, Bytes)> {
         index
             .checked_sub(1)
             .and_then(|offset| self.entries.get(offset))
     }
 
-    fn find(&self, name: &str, value: &str) -> Option<usize> {
+    fn find(&self, name: &[u8], value: &[u8]) -> Option<usize> {
         self.entries
             .iter()
-            .position(|(n, v)| n == name && v == value)
+            .position(|(n, v)| n.as_ref() == name && v.as_ref() == value)
             .map(|offset| offset + 1)
     }
 
-    fn find_name(&self, name: &str) -> Option<usize> {
+    fn find_name(&self, name: &[u8]) -> Option<usize> {
         self.entries
             .iter()
-            .position(|(n, _)| n == name)
+            .position(|(n, _)| n.as_ref() == name)
             .map(|offset| offset + 1)
     }
+}
+
+/// Whether a header carries credentials or session tokens that must never be
+/// indexed into the HPACK dynamic table (RFC 7541 §7.1.3).
+fn is_sensitive_header(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"authorization")
+        || name.eq_ignore_ascii_case(b"proxy-authorization")
+        || name.eq_ignore_ascii_case(b"cookie")
+        || name.eq_ignore_ascii_case(b"set-cookie")
 }
 
 /// An HPACK header compressor over a dynamic table.
@@ -327,13 +369,45 @@ impl HpackEncoder {
     /// Encode headers in the exact order given.
     ///
     /// Order is preserved because a fingerprint declares it; reordering would defeat the
-    /// point of impersonation even though the wire permits any order.
+    /// point of impersonation even though the wire permits any order. Sensitive credential
+    /// headers (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`) are encoded
+    /// with the RFC 7541 §6.2.3 never-indexed representation (`0x10`) and never inserted into
+    /// the dynamic table.
     pub fn encode<'a, I>(&mut self, headers: I) -> Bytes
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
+        self.encode_bytes(
+            headers
+                .into_iter()
+                .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
+        )
+    }
+
+    /// Encode raw `(name, value)` byte slices in the exact order given.
+    pub fn encode_bytes<'a, I>(&mut self, headers: I) -> Bytes
+    where
+        I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    {
         let mut out = Vec::new();
         for (name, value) in headers {
+            if is_sensitive_header(name) {
+                let name_index = static_name_match(name).or_else(|| {
+                    self.table
+                        .find_name(name)
+                        .map(|offset| STATIC_TABLE.len() + offset)
+                });
+                // Literal Header Field Never Indexed (`0001`, RFC 7541 §6.2.3 / §7.1.3).
+                match name_index {
+                    Some(index) => encode_integer(index, 4, 0x10, &mut out),
+                    None => {
+                        out.push(0x10);
+                        encode_string_bytes(name, self.use_huffman, &mut out);
+                    }
+                }
+                encode_string_bytes(value, self.use_huffman, &mut out);
+                continue;
+            }
             if let Some(index) = static_full_match(name, value) {
                 encode_integer(index, 7, 0x80, &mut out);
                 continue;
@@ -354,11 +428,12 @@ impl HpackEncoder {
                 Some(index) => encode_integer(index, 6, 0x40, &mut out),
                 None => {
                     out.push(0x40);
-                    encode_string(name, self.use_huffman, &mut out);
+                    encode_string_bytes(name, self.use_huffman, &mut out);
                 }
             }
-            encode_string(value, self.use_huffman, &mut out);
-            self.table.insert(name.to_owned(), value.to_owned());
+            encode_string_bytes(value, self.use_huffman, &mut out);
+            self.table
+                .insert(Bytes::copy_from_slice(name), Bytes::copy_from_slice(value));
         }
         Bytes::from(out)
     }
@@ -367,6 +442,15 @@ impl HpackEncoder {
     #[must_use]
     pub const fn table(&self) -> &DynamicTable {
         &self.table
+    }
+
+    /// Resize the encoder's dynamic table without emitting wire bytes yet.
+    ///
+    /// Used by the connection layer when coalescing multiple peer
+    /// `SETTINGS_HEADER_TABLE_SIZE` updates into at most two RFC 7541 §4.2
+    /// updates before the next header block.
+    pub fn resize(&mut self, max_size: usize) {
+        self.table.resize(max_size);
     }
 
     /// Resizes the encoder's table, emitting the §4.2 size update that must precede the next block.
@@ -379,17 +463,17 @@ impl HpackEncoder {
     }
 }
 
-fn static_full_match(name: &str, value: &str) -> Option<usize> {
+fn static_full_match(name: &[u8], value: &[u8]) -> Option<usize> {
     STATIC_TABLE
         .iter()
-        .position(|(n, v)| n.eq_ignore_ascii_case(name) && *v == value)
+        .position(|(n, v)| n.as_bytes().eq_ignore_ascii_case(name) && v.as_bytes() == value)
         .map(|index| index + 1)
 }
 
-fn static_name_match(name: &str) -> Option<usize> {
+fn static_name_match(name: &[u8]) -> Option<usize> {
     STATIC_TABLE
         .iter()
-        .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        .position(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
         .map(|index| index + 1)
 }
 
@@ -448,9 +532,34 @@ impl HpackDecoder {
     /// As [`Self::decode`], plus a header list whose accounted size exceeds `max_size`.
     pub fn decode_with_limit(
         &mut self,
-        mut payload: &[u8],
+        payload: &[u8],
         max_size: usize,
     ) -> Result<Vec<(String, String)>, H2Error> {
+        let raw = self.decode_bytes_with_limit(payload, max_size)?;
+        Ok(raw
+            .into_iter()
+            .map(|(name, value)| {
+                (
+                    bytes_to_header_string(name.to_vec()),
+                    bytes_to_header_string(value.to_vec()),
+                )
+            })
+            .collect())
+    }
+
+    /// Decode one header block into raw `(name, value)` byte slices, refusing a decoded
+    /// list larger than `max_size`.
+    ///
+    /// Preserves RFC 9110 `obs-text` (`0x80..=0xFF`) without re-encoding.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_with_limit`].
+    pub fn decode_bytes_with_limit(
+        &mut self,
+        mut payload: &[u8],
+        max_size: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, H2Error> {
         let mut headers = Vec::new();
         let mut saw_field = false;
         let mut list_size = 0usize;
@@ -466,7 +575,7 @@ impl HpackDecoder {
                 // Literal with incremental indexing: the entry enters the dynamic table.
                 let index = decode_integer(6, &mut payload)?;
                 let name = self.resolve_name(index, &mut payload)?;
-                let value = decode_string(&mut payload)?;
+                let value = Bytes::from(decode_bytes(&mut payload)?);
                 self.table.insert(name.clone(), value.clone());
                 (name, value)
             } else if first & 0x20 != 0 {
@@ -490,7 +599,7 @@ impl HpackDecoder {
                 // changes the table.
                 let index = decode_integer(4, &mut payload)?;
                 let name = self.resolve_name(index, &mut payload)?;
-                let value = decode_string(&mut payload)?;
+                let value = Bytes::from(decode_bytes(&mut payload)?);
                 (name, value)
             };
             saw_field = true;
@@ -509,20 +618,23 @@ impl HpackDecoder {
     }
 
     /// Resolve a literal's name from an index (static, dynamic, or inline).
-    fn resolve_name(&self, index: usize, payload: &mut &[u8]) -> Result<String, H2Error> {
+    fn resolve_name(&self, index: usize, payload: &mut &[u8]) -> Result<Bytes, H2Error> {
         if index == 0 {
-            return decode_string(payload);
+            return decode_bytes(payload).map(Bytes::from);
         }
         self.lookup(index).map(|(name, _)| name)
     }
 
-    fn lookup(&self, index: usize) -> Result<(String, String), H2Error> {
+    fn lookup(&self, index: usize) -> Result<(Bytes, Bytes), H2Error> {
         if index == 0 {
             return Err(H2Error::Hpack("index 0 is not a valid header index".into()));
         }
         if index <= STATIC_TABLE.len() {
             let (name, value) = STATIC_TABLE[index - 1];
-            return Ok((name.to_owned(), value.to_owned()));
+            return Ok((
+                Bytes::from_static(name.as_bytes()),
+                Bytes::from_static(value.as_bytes()),
+            ));
         }
         let dynamic_index = index - STATIC_TABLE.len();
         self.table.get(dynamic_index).cloned().ok_or_else(|| {
@@ -542,194 +654,4 @@ impl HpackDecoder {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn integer_encoding_and_decoding_round_trip() {
-        for value in [0, 1, 10, 127, 128, 255, 1337, 65535, 1_000_000] {
-            let mut buf = Vec::new();
-            encode_integer(value, 5, 0x20, &mut buf);
-            let mut slice = &buf[..];
-            let decoded = decode_integer(5, &mut slice).expect("decode integer");
-            assert_eq!(value, decoded);
-            assert!(slice.is_empty());
-        }
-    }
-
-    #[test]
-    fn an_integer_with_endless_continuation_is_refused() {
-        let mut bytes = vec![0xffu8];
-        bytes.extend_from_slice(&[0xff; 8]);
-        let mut slice = &bytes[..];
-        let error = decode_integer(7, &mut slice).expect_err("must refuse");
-        assert!(error.to_string().contains("overflow"), "{error}");
-    }
-
-    #[test]
-    fn header_block_round_trip() {
-        let mut encoder = HpackEncoder::new();
-        let mut decoder = HpackDecoder::new();
-        let original = [
-            (":method", "GET"),
-            (":scheme", "https"),
-            (":path", "/api/v1/chat"),
-            (":authority", "api.example.com"),
-            ("user-agent", "netune-h2/0.1"),
-            ("accept", "application/json"),
-        ];
-        let block = encoder.encode(original.iter().copied());
-        let decoded = decoder.decode(&block).expect("decode headers");
-        assert_eq!(original.len(), decoded.len());
-        for ((expected_name, expected_value), (name, value)) in original.iter().zip(decoded.iter())
-        {
-            assert_eq!(*expected_name, name.as_str());
-            assert_eq!(*expected_value, value.as_str());
-        }
-    }
-
-    #[test]
-    fn a_decoded_header_list_over_the_advertised_limit_is_refused() {
-        let mut encoder = HpackEncoder::new();
-        let mut decoder = HpackDecoder::new();
-        let block = encoder.encode([("x-custom", "0123456789")]);
-
-        // `x-custom` (8) + value (10) + the 32-byte per-field overhead = 50.
-        let error = decoder
-            .decode_with_limit(&block, 49)
-            .expect_err("must refuse an oversized header list");
-        assert!(error.to_string().contains("49 byte limit"), "{error}");
-
-        let mut decoder = HpackDecoder::new();
-        assert_eq!(
-            decoder.decode_with_limit(&block, 50).expect("exactly fits"),
-            vec![("x-custom".to_owned(), "0123456789".to_owned())]
-        );
-    }
-
-    #[test]
-    fn a_second_block_indexes_into_the_dynamic_table() {
-        // The property that made the old decoder unusable against a real server: the second
-        // block refers to entries the first block inserted.
-        let mut encoder = HpackEncoder::new();
-        let mut decoder = HpackDecoder::new();
-        let pair = [("x-custom", "a-value-not-in-the-static-table")];
-
-        let block = encoder.encode(pair.iter().copied());
-        let first = decoder.decode(&block).expect("first block");
-        assert_eq!(
-            first,
-            vec![(
-                "x-custom".to_owned(),
-                "a-value-not-in-the-static-table".to_owned()
-            )]
-        );
-        assert_eq!(decoder.table().len(), 1, "the entry was indexed");
-
-        let block = encoder.encode(pair.iter().copied());
-        assert_eq!(block.len(), 1, "a repeated pair costs one octet");
-        assert_eq!(decoder.decode(&block).expect("second block"), first);
-    }
-
-    #[test]
-    fn the_dynamic_table_evicts_oldest_first() {
-        // Each entry costs name + value + 32. With a 120-byte table, two 56-byte entries fit
-        // and a third does not.
-        let mut table = DynamicTable::new(120);
-        table.insert("a".repeat(16), "b".repeat(8));
-        table.insert("c".repeat(16), "d".repeat(8));
-        assert_eq!(table.len(), 2, "two entries fit in 120 bytes");
-        table.insert("e".repeat(16), "f".repeat(8));
-        assert_eq!(table.len(), 2, "the third evicts the oldest");
-        assert_eq!(table.get(1).expect("newest").0, "e".repeat(16));
-        assert_eq!(table.get(2).expect("older").0, "c".repeat(16));
-        assert_eq!(table.size(), 112);
-    }
-
-    #[test]
-    fn an_entry_that_exactly_fits_is_kept() {
-        let mut table = DynamicTable::new(56);
-        table.insert("a".repeat(16), "b".repeat(8));
-        assert_eq!(
-            table.len(),
-            1,
-            "cost == max_size must be stored, not dropped"
-        );
-        assert_eq!(table.size(), 56);
-    }
-
-    #[test]
-    fn an_entry_larger_than_the_table_clears_it() {
-        let mut table = DynamicTable::new(64);
-        table.insert("a".to_owned(), "b".to_owned());
-        assert_eq!(table.len(), 1);
-        table.insert("x".repeat(100), "y".repeat(100));
-        assert!(table.is_empty(), "an oversized entry empties the table");
-    }
-
-    #[test]
-    fn a_size_update_beyond_the_advertised_cap_is_refused() {
-        let mut decoder = HpackDecoder::with_max_table_size(2048);
-        let mut block = Vec::new();
-        encode_integer(8192, 5, 0x20, &mut block);
-        let error = decoder.decode(&block).expect_err("must refuse");
-        assert!(error.to_string().contains("exceeds"), "{error}");
-    }
-
-    #[test]
-    fn a_size_update_after_a_field_is_refused() {
-        let mut decoder = HpackDecoder::new();
-        let mut block = Vec::new();
-        encode_integer(2, 7, 0x80, &mut block);
-        encode_integer(1024, 5, 0x20, &mut block);
-        let error = decoder.decode(&block).expect_err("must refuse");
-        assert!(
-            error.to_string().contains("after a header field"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn an_index_beyond_both_tables_is_refused() {
-        let mut decoder = HpackDecoder::new();
-        let mut block = Vec::new();
-        encode_integer(200, 7, 0x80, &mut block);
-        let error = decoder.decode(&block).expect_err("must refuse");
-        assert!(error.to_string().contains("beyond both tables"), "{error}");
-    }
-
-    #[test]
-    fn index_zero_is_refused() {
-        let mut decoder = HpackDecoder::new();
-        let error = decoder.decode(&[0x80u8]).expect_err("must refuse");
-        assert!(error.to_string().contains("index 0"), "{error}");
-    }
-
-    #[test]
-    fn a_truncated_string_is_refused_rather_than_read_past() {
-        let mut slice = &[0x05u8, b'a'][..];
-        let error = decode_string(&mut slice).expect_err("must refuse");
-        assert!(error.to_string().contains("truncated"), "{error}");
-    }
-
-    #[test]
-    fn huffman_is_skipped_when_it_does_not_shrink() {
-        // "ab" Huffman-encodes to the same number of bytes as the raw form, so the encoder
-        // must choose the plain literal (high bit clear on the length prefix).
-        let mut dst = Vec::new();
-        encode_string("ab", true, &mut dst);
-        assert_eq!(dst[0] & 0x80, 0, "fell back to a plain literal");
-    }
-
-    #[test]
-    fn huffman_is_used_when_it_shrinks() {
-        // A repeated character compresses well, so the Huffman form must be chosen.
-        let mut dst = Vec::new();
-        encode_string(&"a".repeat(64), true, &mut dst);
-        assert_eq!(
-            dst[0] & 0x80,
-            0x80,
-            "a long repeated value must be Huffman-coded"
-        );
-    }
-}
+mod tests;

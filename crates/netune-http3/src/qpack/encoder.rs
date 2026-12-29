@@ -126,7 +126,14 @@ impl Encoder {
         let mut refs = Vec::new();
 
         for field in fields {
-            self.encode_field(field, base, &mut block, &mut instructions, &mut refs)?;
+            if let Err(error) =
+                self.encode_field(field, base, &mut block, &mut instructions, &mut refs)
+            {
+                for reference in refs {
+                    self.table.release(reference);
+                }
+                return Err(error);
+            }
         }
 
         let required = refs.iter().copied().max().map_or(0, |index| index + 1);
@@ -137,6 +144,9 @@ impl Encoder {
         } else {
             let max_entries = self.peer_max_capacity / 32;
             if max_entries == 0 {
+                for reference in refs {
+                    self.table.release(reference);
+                }
                 return Err(QpackError::InvalidRequiredInsertCount);
             }
             let encoded = required % (2 * max_entries as u64) + 1;
@@ -151,9 +161,6 @@ impl Encoder {
 
         if !refs.is_empty() {
             let largest = required - 1;
-            for reference in &refs {
-                self.table.retain(*reference)?;
-            }
             self.stream_refs
                 .entry(stream_id)
                 .or_default()
@@ -235,6 +242,9 @@ impl Encoder {
             let relative = base
                 .checked_sub(absolute + 1)
                 .ok_or(QpackError::InvalidDynamicIndex(absolute as usize))?;
+            // Retain immediately so later insertions in this same field section
+            // cannot evict an entry referenced by this field line.
+            self.table.retain(absolute)?;
             encode_int(block, 6, 0b10, relative);
             refs.push(absolute);
             return Ok(());
@@ -281,14 +291,18 @@ impl Encoder {
         }
 
         // The field line itself never references an unacknowledged insertion.
-        // It is a literal with the cheapest available name representation.
+        // Re-check liveness after any table.insert() above so an evicted
+        // `dynamic_name` is never referenced in the field line.
         if let Some(index) = static_name {
             encode_int(block, 4, 0b0101, index as u64);
             encode_string(block, 8, 0, &field.value);
-        } else if let Some(absolute) = dynamic_name.filter(|index| *index < self.known_received) {
+        } else if let Some(absolute) = dynamic_name.filter(|index| {
+            *index < self.known_received && self.table.get_absolute(*index).is_some()
+        }) {
             let relative = base
                 .checked_sub(absolute + 1)
                 .ok_or(QpackError::InvalidDynamicIndex(absolute as usize))?;
+            self.table.retain(absolute)?;
             encode_int(block, 4, 0b0100, relative);
             encode_string(block, 8, 0, &field.value);
             refs.push(absolute);
@@ -402,5 +416,28 @@ mod tests {
             .expect("encode");
         assert!(section.encoder_instructions.is_empty());
         assert_eq!(section.required_insert_count, 0);
+    }
+
+    #[test]
+    fn intra_section_insertion_cannot_evict_earlier_referenced_entry() {
+        // Capacity fits one ~48-byte entry; referencing entry 0 on field 1 must
+        // retain it immediately so field 2 cannot evict it inside the same section.
+        let mut encoder = Encoder::new();
+        encoder.apply_peer_settings(64, 1 << 20).expect("settings");
+        let _ = encoder
+            .encode_section(1, &[field(b"x-a", b"11111111")])
+            .expect("insert 0");
+        encoder
+            .apply_decoder_instruction(DecoderInstruction::InsertCountIncrement(1))
+            .expect("ack 0");
+
+        let section = encoder
+            .encode_section(3, &[field(b"x-a", b"11111111"), field(b"x-b", b"22222222")])
+            .expect("must not evict entry 0 referenced by field 1");
+        assert_eq!(section.required_insert_count, 1);
+        assert!(
+            section.encoder_instructions.is_empty(),
+            "field 2 insertion should be skipped rather than evicting live entry 0"
+        );
     }
 }

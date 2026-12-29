@@ -4,8 +4,6 @@
 //! being a measurement, and that the negotiated parameters land in the trace so
 //! a surface can say *what* was negotiated, not just how long it took.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use bytes::Bytes;
 use http::Method;
 use netune::{
@@ -121,7 +119,7 @@ async fn a_stalled_tls_handshake_is_bounded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tls_attempt_measures_the_handshake_and_records_negotiation() {
-    let identity = crate::common::tls::identity(&["localhost"], &[b"http/1.1"]);
+    let identity = test_support::tls::identity(&["localhost"], &[b"http/1.1"]);
     let acceptor = TlsAcceptor::from(identity.server);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -160,7 +158,7 @@ async fn a_tls_attempt_measures_the_handshake_and_records_negotiation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_tls_target_uses_the_rustls_production_engine() {
-    let identity = crate::common::tls::identity(&["localhost"], &[b"http/1.1"]);
+    let identity = test_support::tls::identity(&["localhost"], &[b"http/1.1"]);
     let acceptor = TlsAcceptor::from(identity.server);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -188,7 +186,7 @@ async fn a_plain_tls_target_uses_the_rustls_production_engine() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pooled_tls_reuse_has_no_handshake_to_charge() {
-    let identity = crate::common::tls::identity(&["localhost"], &[b"http/1.1"]);
+    let identity = test_support::tls::identity(&["localhost"], &[b"http/1.1"]);
     let acceptor = TlsAcceptor::from(identity.server);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -232,7 +230,7 @@ async fn a_pooled_tls_reuse_has_no_handshake_to_charge() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_established_tls_connection_carries_the_raw_alpn_name() {
-    let identity = crate::common::tls::identity(&["localhost"], &[b"daer-probe"]);
+    let identity = test_support::tls::identity(&["localhost"], &[b"daer-probe"]);
     let acceptor = TlsAcceptor::from(identity.server);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

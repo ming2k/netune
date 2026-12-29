@@ -15,6 +15,13 @@ superseded_by: null
 - Amends: [ADR-0004](0004-tls-fingerprint-profiles-pool-isolation.md)
 - Related: [ADR-0019](0019-connection-plan-and-wire-profile-registry.md), [ADR-0020](0020-split-multiplexed-profiles.md), [ADR-0045](0045-owned-egress-tls-engine.md)
 
+> **Amendment (2026-12-29, `agy` 1.5.12 & owned TLS).** Both presets now run on
+> the owned `netune-tls` engine (ADR-0045), so the full 13-suite Go offer
+> (including the four TLS 1.2 CBC suites) is emitted byte-for-byte without
+> rustls omissions. On the HTTP/1.1 unary path, `H1WireProfile::antigravity_cli()`
+> also pins Go's transport-stamped tail (`Accept-Encoding` after unnamed caller
+> headers) matching the 1.5.12 live capture.
+
 ---
 
 ## Context and Problem Statement

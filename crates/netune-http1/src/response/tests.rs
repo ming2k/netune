@@ -155,3 +155,92 @@ async fn an_interim_response_must_be_informational() {
     let text = String::from_utf8(out).expect("utf8");
     assert_eq!(text, "HTTP/1.1 100 Continue\r\n\r\n");
 }
+
+#[tokio::test]
+async fn reason_phrase_exact_rejects_crlf_and_nul() {
+    for bad in ["OK\r\nX-Injected: 1", "OK\nBad", "OK\rBad", "OK\0Bad"] {
+        let head = head(StatusCode::OK)
+            .with_body(b"hi")
+            .with_reason(crate::head::ReasonPhrase::Exact(bad.into()));
+        let mut out = Vec::new();
+        let err = ResponseWriter::start(&mut out, &Method::GET, &head)
+            .await
+            .expect_err("must reject CRLF/NUL in reason phrase");
+        assert_eq!(err.class(), "protocol", "case {bad:?}");
+        assert!(out.is_empty(), "must write zero bytes on error");
+    }
+}
+
+#[tokio::test]
+async fn transfer_encoding_on_1xx_or_204_and_conflicting_cl_te_are_refused() {
+    for status in [StatusCode::NO_CONTENT, StatusCode::CONTINUE] {
+        let head = head(status).with_header("transfer-encoding", "chunked");
+        let err = ResponseWriter::start(Vec::new(), &Method::GET, &head)
+            .await
+            .expect_err("1xx/204 with Transfer-Encoding must fail");
+        assert_eq!(err.class(), "protocol", "status {status}");
+    }
+
+    let head = head(StatusCode::OK)
+        .with_body(b"hello")
+        .with_header("transfer-encoding", "chunked");
+    let err = ResponseWriter::start(Vec::new(), &Method::GET, &head)
+        .await
+        .expect_err("conflicting CL + TE must fail");
+    assert_eq!(err.class(), "protocol");
+}
+
+#[tokio::test]
+async fn fixed_length_flushes_once_while_chunked_flushes_each_step() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct CountingWriter {
+        buf: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.buf.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // Fixed-length response: 1 flush total (in finish).
+    let fixed_head = head(StatusCode::OK).with_body(b"hello");
+    let mut fixed = ResponseWriter::start(CountingWriter::default(), &Method::GET, &fixed_head)
+        .await
+        .expect("start");
+    fixed.write(b"he").await.expect("write 1");
+    fixed.write(b"llo").await.expect("write 2");
+    let fixed_io = fixed.finish().await.expect("finish");
+    assert_eq!(fixed_io.flushes, 1);
+
+    // Chunked streaming response: flushed on start, each non-empty chunk, and finish.
+    let chunked_head = head(StatusCode::OK).with_chunked_body();
+    let mut chunked = ResponseWriter::start(CountingWriter::default(), &Method::GET, &chunked_head)
+        .await
+        .expect("start");
+    chunked.write(b"a").await.expect("chunk 1");
+    chunked.write(b"b").await.expect("chunk 2");
+    let chunked_io = chunked.finish().await.expect("finish");
+    assert_eq!(chunked_io.flushes, 4);
+}

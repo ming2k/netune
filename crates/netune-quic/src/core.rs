@@ -7,7 +7,7 @@
 //! It never opens a socket; `endpoint` feeds it datagrams and sends the bytes
 //! it emits.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -15,15 +15,14 @@ use rustls::pki_types::ServerName;
 use rustls::quic::{DirectionalKeys, KeyChange, Keys, PacketKey, Secrets};
 use rustls::{ClientConfig, Side};
 
+use crate::congestion::{Congestion, CongestionControllerFactory};
 use crate::crypto::{
     TlsSession, decode_retry, initial_keys_for_version, long_header_info, protect_long,
     protect_short, unprotect_long, unprotect_short_with,
 };
 use crate::error::QuicError;
 use crate::profile::CongestionAlgorithm;
-
-use super::congestion::{Congestion, CongestionControllerFactory};
-use super::session::SessionCache;
+use crate::session::SessionCache;
 use crate::wire::frame::{AckFrame, AckRange, Frame};
 use crate::wire::packet::{LongPacket, LongType, ShortPacket, VersionNegotiation};
 use crate::wire::transport_parameters::TransportParameters;
@@ -38,6 +37,12 @@ pub(crate) enum Level {
 
 const LEVELS: [Level; 3] = [Level::Initial, Level::Handshake, Level::OneRtt];
 const MAX_STREAM_BUFFER: usize = 16 * 1024 * 1024;
+/// Bound on out-of-order STREAM chunks per stream to prevent tiny-chunk OOM DoS.
+const MAX_STREAM_OOO_CHUNKS: usize = 2048;
+/// Maximum number of packets emitted per `poll_transmit` call per level.
+const MAX_PACKETS_PER_TRANSMIT: usize = 16;
+/// RFC 9002 §6.1.1 packet reordering threshold.
+const PACKET_LOSS_THRESHOLD: u64 = 3;
 /// Bound on out-of-order CRYPTO data retained for one packet space.
 ///
 /// CRYPTO frames are not flow-controlled, so a peer that sends ever-higher
@@ -84,10 +89,11 @@ struct Space {
     keys: Option<Keys>,
     next_pn: u64,
     received: BTreeSet<u64>,
+    evicted_up_to: Option<u64>,
     ack_pending: bool,
     crypto_send: Vec<u8>,
     crypto_sent: usize,
-    crypto_recv: BTreeMap<u64, Vec<u8>>,
+    crypto_recv: BTreeMap<u64, Bytes>,
     crypto_read: u64,
 }
 
@@ -97,6 +103,7 @@ impl Space {
             keys,
             next_pn: 0,
             received: BTreeSet::new(),
+            evicted_up_to: None,
             ack_pending: false,
             crypto_send: Vec::new(),
             crypto_sent: 0,
@@ -107,7 +114,9 @@ impl Space {
 }
 
 struct SendState {
-    data: Vec<u8>,
+    /// Absolute stream offset of `data[0]`.
+    base: u64,
+    data: VecDeque<u8>,
     sent: u64,
     fin: bool,
     fin_sent: bool,
@@ -117,9 +126,16 @@ struct SendState {
     max_data: u64,
 }
 
+impl SendState {
+    fn total_len(&self) -> u64 {
+        self.base.saturating_add(self.data.len() as u64)
+    }
+}
+
 struct RecvState {
     chunks: BTreeMap<u64, Bytes>,
     read: u64,
+    highest: u64,
     fin: Option<u64>,
     max_data: u64,
     window: u64,
@@ -127,6 +143,7 @@ struct RecvState {
     stopped: bool,
     reset: Option<u64>,
     reliable_size: Option<u64>,
+    counted_closed: bool,
 }
 
 struct Stream {
@@ -163,6 +180,16 @@ pub(crate) struct ClientOptions {
     pub session_key: String,
 }
 
+/// Server-side knobs that are not part of the QUIC wire parameters.
+pub(crate) struct ServerCoreOptions {
+    pub version: u32,
+    pub congestion: CongestionAlgorithm,
+    pub congestion_factory: Option<std::sync::Arc<dyn CongestionControllerFactory>>,
+    pub keep_alive: Option<Duration>,
+    /// `true` when the client's source address was already validated (e.g. via Retry).
+    pub address_validated: bool,
+}
+
 /// The owned QUIC connection state.
 pub(crate) struct Core {
     side: Side,
@@ -173,7 +200,9 @@ pub(crate) struct Core {
     peer_cid: Vec<u8>,
     local_tp: TransportParameters,
     peer_tp: Option<TransportParameters>,
+    peer_params_applied: bool,
     streams: HashMap<u64, Stream>,
+    closed_streams: HashSet<u64>,
     accept_bi: VecDeque<u64>,
     accept_uni: VecDeque<u64>,
     next_bidi: u64,
@@ -182,6 +211,10 @@ pub(crate) struct Core {
     opened_uni: u64,
     peer_max_bidi: u64,
     peer_max_uni: u64,
+    local_max_streams_bidi: u64,
+    local_max_streams_uni: u64,
+    peer_closed_bidi: u64,
+    peer_closed_uni: u64,
     send_max_data: u64,
     send_data: u64,
     recv_data: u64,
@@ -191,7 +224,6 @@ pub(crate) struct Core {
     read_level: Level,
     established: bool,
     handshake_done: bool,
-    server: bool,
     outgoing: Vec<Vec<u8>>,
     control_frames: Vec<Frame>,
     closed: Option<(u64, String)>,
@@ -201,6 +233,7 @@ pub(crate) struct Core {
     sent: Vec<SentPacket>,
     retransmit: [Vec<Frame>; 3],
     srtt: Option<Duration>,
+    min_rtt: Option<Duration>,
     rttvar: Duration,
     pto: Duration,
     peer_max_datagram: Option<u64>,
@@ -208,8 +241,6 @@ pub(crate) struct Core {
     recv_datagrams: VecDeque<Bytes>,
     congestion: Congestion,
     bytes_in_flight: u64,
-    peer_opened_bidi: u64,
-    peer_opened_uni: u64,
     peer_reset_token: Option<[u8; 16]>,
     one_rtt: Option<OneRttKeys>,
     one_rtt_packets: u64,
@@ -225,6 +256,10 @@ pub(crate) struct Core {
     migration_disabled: bool,
     path_challenge: Option<[u8; 8]>,
     path_validated: bool,
+    address_validated: bool,
+    bytes_received: u64,
+    bytes_sent: u64,
+    early_data_enabled: bool,
     early_keys: Option<DirectionalKeys>,
     early_frames: Vec<Frame>,
     early_data_accepted: bool,
@@ -241,8 +276,11 @@ pub(crate) struct Core {
 }
 
 impl Core {
+    fn is_server(&self) -> bool {
+        self.side == Side::Server
+    }
+
     /// Create a client core. The first ClientHello is queued by `poll_transmit`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn client(
         client_config: std::sync::Arc<ClientConfig>,
         server_name: ServerName<'static>,
@@ -258,6 +296,8 @@ impl Core {
         }
         let initial = initial_keys_for_version(&original_dcid, Side::Client, options.version)?;
         let local_max_data = local_tp.initial_max_data.unwrap_or(0);
+        let local_max_streams_bidi = local_tp.initial_max_streams_bidi.unwrap_or(0);
+        let local_max_streams_uni = local_tp.initial_max_streams_uni.unwrap_or(0);
         let client_tp = local_tp.clone();
         let migration_disabled = local_tp.disable_active_migration;
         let initial_odcid = original_dcid.clone();
@@ -294,7 +334,9 @@ impl Core {
             peer_cid: Vec::new(),
             local_tp,
             peer_tp: None,
+            peer_params_applied: false,
             streams: HashMap::new(),
+            closed_streams: HashSet::new(),
             accept_bi: VecDeque::new(),
             accept_uni: VecDeque::new(),
             next_bidi: 0,
@@ -303,6 +345,10 @@ impl Core {
             opened_uni: 0,
             peer_max_bidi: 0,
             peer_max_uni: 0,
+            local_max_streams_bidi,
+            local_max_streams_uni,
+            peer_closed_bidi: 0,
+            peer_closed_uni: 0,
             send_max_data: 0,
             send_data: 0,
             recv_data: 0,
@@ -312,7 +358,6 @@ impl Core {
             read_level: Level::Initial,
             established: false,
             handshake_done: false,
-            server: false,
             outgoing: Vec::new(),
             control_frames: Vec::new(),
             closed: None,
@@ -322,6 +367,7 @@ impl Core {
             sent: Vec::new(),
             retransmit: [Vec::new(), Vec::new(), Vec::new()],
             srtt: None,
+            min_rtt: None,
             rttvar: Duration::ZERO,
             pto: Duration::from_secs(1),
             peer_max_datagram: None,
@@ -333,8 +379,6 @@ impl Core {
                 Instant::now(),
             ),
             bytes_in_flight: 0,
-            peer_opened_bidi: 0,
-            peer_opened_uni: 0,
             peer_reset_token: None,
             one_rtt: None,
             one_rtt_packets: 0,
@@ -350,6 +394,10 @@ impl Core {
             migration_disabled,
             path_challenge: None,
             path_validated: false,
+            address_validated: true,
+            bytes_received: 0,
+            bytes_sent: 0,
+            early_data_enabled: options.early_data,
             early_keys,
             early_frames: Vec::new(),
             early_data_accepted: false,
@@ -372,20 +420,18 @@ impl Core {
     }
 
     /// Create a server core for an accepted Initial packet.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn server(
         tls: TlsSession,
         original_dcid: Vec<u8>,
         local_cid: Vec<u8>,
         peer_cid: Vec<u8>,
         local_tp: TransportParameters,
-        version: u32,
-        congestion: CongestionAlgorithm,
-        congestion_factory: Option<std::sync::Arc<dyn CongestionControllerFactory>>,
-        keep_alive: Option<Duration>,
+        options: ServerCoreOptions,
     ) -> Result<Self, QuicError> {
-        let initial = initial_keys_for_version(&original_dcid, Side::Server, version)?;
+        let initial = initial_keys_for_version(&original_dcid, Side::Server, options.version)?;
         let local_max_data = local_tp.initial_max_data.unwrap_or(0);
+        let local_max_streams_bidi = local_tp.initial_max_streams_bidi.unwrap_or(0);
+        let local_max_streams_uni = local_tp.initial_max_streams_uni.unwrap_or(0);
         let initial_odcid = original_dcid.clone();
         let migration_disabled = local_tp.disable_active_migration;
         Ok(Self {
@@ -401,7 +447,9 @@ impl Core {
             peer_cid,
             local_tp,
             peer_tp: None,
+            peer_params_applied: false,
             streams: HashMap::new(),
+            closed_streams: HashSet::new(),
             accept_bi: VecDeque::new(),
             accept_uni: VecDeque::new(),
             next_bidi: 1,
@@ -410,6 +458,10 @@ impl Core {
             opened_uni: 0,
             peer_max_bidi: 0,
             peer_max_uni: 0,
+            local_max_streams_bidi,
+            local_max_streams_uni,
+            peer_closed_bidi: 0,
+            peer_closed_uni: 0,
             send_max_data: 0,
             send_data: 0,
             recv_data: 0,
@@ -419,7 +471,6 @@ impl Core {
             read_level: Level::Initial,
             established: false,
             handshake_done: false,
-            server: true,
             outgoing: Vec::new(),
             control_frames: Vec::new(),
             closed: None,
@@ -429,19 +480,18 @@ impl Core {
             sent: Vec::new(),
             retransmit: [Vec::new(), Vec::new(), Vec::new()],
             srtt: None,
+            min_rtt: None,
             rttvar: Duration::ZERO,
             pto: Duration::from_secs(1),
             peer_max_datagram: None,
             send_datagrams: VecDeque::new(),
             recv_datagrams: VecDeque::new(),
             congestion: Congestion::new_with_factory(
-                congestion,
-                congestion_factory.as_ref(),
+                options.congestion,
+                options.congestion_factory.as_ref(),
                 Instant::now(),
             ),
             bytes_in_flight: 0,
-            peer_opened_bidi: 0,
-            peer_opened_uni: 0,
             peer_reset_token: None,
             one_rtt: None,
             one_rtt_packets: 0,
@@ -452,16 +502,20 @@ impl Core {
             initial_odcid,
             retried: false,
             retry_source_cid: None,
-            version,
-            supported_versions: vec![version],
+            version: options.version,
+            supported_versions: vec![options.version],
             migration_disabled,
             path_challenge: None,
             path_validated: false,
+            address_validated: options.address_validated,
+            bytes_received: 0,
+            bytes_sent: 0,
+            early_data_enabled: false,
             early_keys: None,
             early_frames: Vec::new(),
             early_data_accepted: false,
             early_data_available: false,
-            keep_alive,
+            keep_alive: options.keep_alive,
             validated_mtu: MIN_VALIDATED_MTU,
             probe_ceiling: MIN_VALIDATED_MTU,
             probe_target: None,
@@ -506,10 +560,48 @@ impl Core {
         self.migration_disabled
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_path_validation(&mut self, challenge: [u8; 8]) {
         self.path_challenge = Some(challenge);
         self.path_validated = false;
         self.control_frames.push(Frame::PathChallenge(challenge));
+    }
+
+    /// Build a standalone 1-RTT packet carrying only `PATH_CHALLENGE` (padded
+    /// to 1200 bytes per RFC 9000 §8.2.1) for probing an unvalidated candidate
+    /// peer address without redirecting application traffic to it.
+    pub(crate) fn build_path_challenge_packet(
+        &mut self,
+        challenge: [u8; 8],
+    ) -> Result<Option<Vec<u8>>, QuicError> {
+        self.path_challenge = Some(challenge);
+        self.path_validated = false;
+        if self.spaces[Level::OneRtt as usize].keys.is_none() {
+            return Ok(None);
+        }
+        let packet_number = self.spaces[Level::OneRtt as usize].next_pn;
+        let frames = vec![Frame::PathChallenge(challenge)];
+        let mut payload = BytesMut::new();
+        for frame in &frames {
+            frame
+                .encode(&mut payload)
+                .map_err(|error| QuicError::Protocol(error.to_string()))?;
+        }
+        let mut protected = self.protect(Level::OneRtt, packet_number, payload.freeze())?;
+        if protected.len() < MAX_DATAGRAM {
+            let padding = MAX_DATAGRAM - protected.len();
+            let mut padded_frames = frames.clone();
+            padded_frames.push(Frame::Padding { len: padding });
+            let mut padded_payload = BytesMut::new();
+            for frame in &padded_frames {
+                frame
+                    .encode(&mut padded_payload)
+                    .map_err(|error| QuicError::Protocol(error.to_string()))?;
+            }
+            protected = self.protect(Level::OneRtt, packet_number, padded_payload.freeze())?;
+        }
+        self.spaces[Level::OneRtt as usize].next_pn += 1;
+        Ok(Some(protected.to_vec()))
     }
 
     pub(crate) fn path_validated(&self) -> bool {
@@ -632,12 +724,12 @@ impl Core {
             return Ok(());
         }
         self.congestion.on_pto(now);
-        self.bytes_in_flight = 0;
         if let Some(probe) = self.probe_packet
-            && self
-                .sent
-                .iter()
-                .any(|packet| packet.level == Level::OneRtt && packet.packet_number == probe)
+            && self.sent.iter().any(|packet| {
+                packet.level == Level::OneRtt
+                    && packet.packet_number == probe
+                    && now.saturating_duration_since(packet.time) >= self.pto
+            })
         {
             self.probe_packet = None;
             let failed = self.probe_target.unwrap_or(self.validated_mtu);
@@ -645,10 +737,26 @@ impl Core {
             self.probe_target = None;
             self.probe_next_at = now + PROBE_INTERVAL;
         }
-        let packets = std::mem::take(&mut self.sent);
-        for packet in packets {
+        // Only retire packets whose PTO window has elapsed; preserve fresher
+        // in-flight packets and never retransmit unreliable DATAGRAM frames.
+        let pto = self.pto;
+        let mut expired = Vec::new();
+        let mut retained = Vec::with_capacity(self.sent.len());
+        for packet in std::mem::take(&mut self.sent) {
+            if now.saturating_duration_since(packet.time) >= pto {
+                expired.push(packet);
+            } else {
+                retained.push(packet);
+            }
+        }
+        self.sent = retained;
+        for packet in expired {
+            self.bytes_in_flight = self.bytes_in_flight.saturating_sub(packet.size);
             for frame in packet.frames {
-                if matches!(frame, Frame::Ack(_) | Frame::Padding { .. }) {
+                if matches!(
+                    frame,
+                    Frame::Ack(_) | Frame::Padding { .. } | Frame::Datagram { .. }
+                ) {
                     continue;
                 }
                 self.retransmit[packet.level as usize].push(frame);
@@ -698,7 +806,11 @@ impl Core {
         self.reset_for_version(version)
     }
 
-    fn reset_for_version(&mut self, version: u32) -> Result<(), QuicError> {
+    fn reset_handshake_state(
+        &mut self,
+        version: u32,
+        dcid_for_keys: &[u8],
+    ) -> Result<(), QuicError> {
         let config = self
             .client_config
             .clone()
@@ -714,19 +826,24 @@ impl Core {
             .to_vec();
         self.version = version;
         self.tls = TlsSession::client_with_version(config, server_name, encoded_tp, version)?;
-        self.early_keys = self.tls.zero_rtt_keys();
+        self.early_keys = if self.early_data_enabled {
+            self.tls.zero_rtt_keys()
+        } else {
+            None
+        };
         self.early_data_available = self.early_keys.is_some() && self.peer_tp.is_some();
         self.early_frames.clear();
+        self.peer_params_applied = false;
         self.send_data = 0;
         for stream in self.streams.values_mut() {
             if let Some(send) = stream.send.as_mut() {
-                send.sent = 0;
+                send.sent = send.base;
                 send.fin_sent = false;
             }
         }
         self.spaces = [
             Space::new(Some(initial_keys_for_version(
-                &self.original_dcid,
+                dcid_for_keys,
                 Side::Client,
                 version,
             )?)),
@@ -743,6 +860,7 @@ impl Core {
         self.handshake_done = false;
         self.peer_cid.clear();
         self.srtt = None;
+        self.min_rtt = None;
         self.rttvar = Duration::ZERO;
         self.pto = Duration::from_secs(1);
         self.bytes_in_flight = 0;
@@ -750,8 +868,13 @@ impl Core {
         Ok(())
     }
 
+    fn reset_for_version(&mut self, version: u32) -> Result<(), QuicError> {
+        let dcid = self.original_dcid.clone();
+        self.reset_handshake_state(version, &dcid)
+    }
+
     fn handle_retry(&mut self, bytes: &[u8]) -> Result<(), QuicError> {
-        if self.server || self.retried {
+        if self.is_server() || self.retried {
             return Err(QuicError::Protocol("unexpected Retry packet".to_string()));
         }
         let packet = decode_retry(bytes, &self.initial_odcid)
@@ -768,58 +891,12 @@ impl Core {
         if retry_source.is_empty() {
             return Err(QuicError::Protocol("Retry source CID is empty".to_string()));
         }
-        let config = self
-            .client_config
-            .clone()
-            .ok_or_else(|| QuicError::Protocol("missing client TLS config".to_string()))?;
-        let server_name = self
-            .server_name
-            .clone()
-            .ok_or_else(|| QuicError::Protocol("missing server name".to_string()))?;
-        let encoded_tp = self
-            .client_tp
-            .encode()
-            .map_err(|error| QuicError::Protocol(error.to_string()))?
-            .to_vec();
-        self.tls = TlsSession::client_with_version(config, server_name, encoded_tp, self.version)?;
-        self.early_keys = self.tls.zero_rtt_keys();
-        self.early_data_available = self.early_keys.is_some() && self.peer_tp.is_some();
-        self.early_frames.clear();
-        self.send_data = 0;
-        for stream in self.streams.values_mut() {
-            if let Some(send) = stream.send.as_mut() {
-                send.sent = 0;
-                send.fin_sent = false;
-            }
-        }
         self.original_dcid = retry_source.clone();
         self.initial_token = packet.token;
         self.retried = true;
         self.retry_source_cid = Some(retry_source.clone());
-        self.spaces = [
-            Space::new(Some(initial_keys_for_version(
-                &retry_source,
-                Side::Client,
-                self.version,
-            )?)),
-            Space::new(None),
-            Space::new(None),
-        ];
-        self.sent.clear();
-        self.retransmit = [Vec::new(), Vec::new(), Vec::new()];
-        self.one_rtt = None;
-        self.one_rtt_packets = 0;
-        self.send_level = Level::Initial;
-        self.read_level = Level::Initial;
-        self.established = false;
-        self.handshake_done = false;
-        self.peer_cid.clear();
-        self.srtt = None;
-        self.rttvar = Duration::ZERO;
-        self.pto = Duration::from_secs(1);
-        self.bytes_in_flight = 0;
-        self.drain_tls()?;
-        Ok(())
+        let version = self.version;
+        self.reset_handshake_state(version, &retry_source)
     }
 
     fn commit_key_update(&mut self, phase: bool) -> Result<(), QuicError> {
@@ -885,16 +962,42 @@ impl Core {
         if let Some(packet) = self.sent.iter().find(|packet| {
             packet.level == level && packet.packet_number == ack.largest_acknowledged
         }) {
-            let sample = now.saturating_duration_since(packet.time);
+            let latest_rtt = now.saturating_duration_since(packet.time);
+            self.min_rtt = Some(
+                self.min_rtt
+                    .map_or(latest_rtt, |min_rtt| min_rtt.min(latest_rtt)),
+            );
+            let min_rtt = self.min_rtt.unwrap_or(latest_rtt);
+            // RFC 9002 §5.3: adjust RTT sample by peer's ack_delay (capped by
+            // peer max_ack_delay once handshake is established).
+            let exponent = self
+                .peer_tp
+                .as_ref()
+                .map_or(3, TransportParameters::ack_delay_exponent_or_default)
+                .min(20);
+            let max_ack_delay_ms = self
+                .peer_tp
+                .as_ref()
+                .map_or(25, TransportParameters::max_ack_delay_or_default);
+            let raw_delay_us = ack.ack_delay.saturating_mul(1u64 << exponent);
+            let mut ack_delay = Duration::from_micros(raw_delay_us);
+            if self.established {
+                ack_delay = ack_delay.min(Duration::from_millis(max_ack_delay_ms));
+            }
+            let adjusted_rtt = if latest_rtt >= min_rtt.saturating_add(ack_delay) {
+                latest_rtt.saturating_sub(ack_delay)
+            } else {
+                latest_rtt
+            };
             match self.srtt {
                 None => {
-                    self.srtt = Some(sample);
-                    self.rttvar = sample / 2;
+                    self.srtt = Some(adjusted_rtt);
+                    self.rttvar = adjusted_rtt / 2;
                 }
                 Some(srtt) => {
-                    let difference = srtt.abs_diff(sample);
+                    let difference = srtt.abs_diff(adjusted_rtt);
                     self.rttvar = (self.rttvar * 3 + difference) / 4;
-                    self.srtt = Some((srtt * 7 + sample) / 8);
+                    self.srtt = Some((srtt * 7 + adjusted_rtt) / 8);
                 }
             }
             self.pto = self
@@ -923,9 +1026,11 @@ impl Core {
                 }
                 return false;
             }
-            if packet.packet_number < ack.largest_acknowledged
-                && now.saturating_duration_since(packet.time) > loss_delay
-            {
+            let packet_threshold_lost = packet.packet_number.saturating_add(PACKET_LOSS_THRESHOLD)
+                <= ack.largest_acknowledged;
+            let time_threshold_lost = packet.packet_number < ack.largest_acknowledged
+                && now.saturating_duration_since(packet.time) > loss_delay;
+            if packet_threshold_lost || time_threshold_lost {
                 if packet.probe {
                     probe_lost = true;
                 }
@@ -953,7 +1058,11 @@ impl Core {
             for (size, frames) in lost {
                 self.bytes_in_flight = self.bytes_in_flight.saturating_sub(size);
                 for frame in frames {
-                    if !matches!(frame, Frame::Ack(_) | Frame::Padding { .. }) {
+                    // RFC 9221: DATAGRAM frames are unreliable and never retransmitted.
+                    if !matches!(
+                        frame,
+                        Frame::Ack(_) | Frame::Padding { .. } | Frame::Datagram { .. }
+                    ) {
                         self.retransmit[level as usize].push(frame);
                     }
                 }
@@ -963,11 +1072,21 @@ impl Core {
         }
     }
 
-    pub(crate) fn receive(&mut self, datagram: &[u8]) -> Result<(), QuicError> {
+    /// Process an incoming UDP datagram.
+    ///
+    /// Returns `Ok(true)` if at least one packet in the datagram was
+    /// successfully authenticated and processed, `Ok(false)` if all packets
+    /// were undecryptable/duplicate and silently discarded (RFC 9000 §5.2.2),
+    /// or `Err` on a fatal protocol error or peer reset/close.
+    pub(crate) fn receive(&mut self, datagram: &[u8]) -> Result<bool, QuicError> {
         if self.closed.is_some() {
             return Err(QuicError::Closed("connection is closed".to_string()));
         }
+        if self.is_server() {
+            self.bytes_received = self.bytes_received.saturating_add(datagram.len() as u64);
+        }
         let mut cursor = datagram;
+        let mut authenticated = false;
         while !cursor.is_empty() {
             let first = cursor[0];
             if first & 0x80 == 0 {
@@ -975,13 +1094,7 @@ impl Core {
                 let largest = self.largest(Level::OneRtt);
                 let mut decrypted = None;
                 let mut used_next = false;
-                {
-                    let keys = self.spaces[Level::OneRtt as usize]
-                        .keys
-                        .as_ref()
-                        .ok_or_else(|| {
-                            QuicError::Protocol("short packet before 1-RTT keys".to_string())
-                        })?;
+                if let Some(keys) = self.spaces[Level::OneRtt as usize].keys.as_ref() {
                     let header = keys.remote.header.as_ref();
                     if let Some(value) = try_short(
                         cursor,
@@ -1001,7 +1114,7 @@ impl Core {
                         decrypted = Some(value);
                     }
                 }
-                if decrypted.is_none() {
+                if decrypted.is_none() && self.spaces[Level::OneRtt as usize].keys.is_some() {
                     self.ensure_next_one_rtt();
                     if let Some(keys) = self.spaces[Level::OneRtt as usize].keys.as_ref()
                         && let Some(state) = &self.one_rtt
@@ -1026,22 +1139,29 @@ impl Core {
                         self.closed = Some((0, "stateless reset".to_string()));
                         return Err(QuicError::Closed("stateless reset".to_string()));
                     }
-                    return Err(QuicError::Protocol(
-                        "short packet could not be decrypted".to_string(),
-                    ));
+                    // RFC 9000 §5.2.2 / §12.2: silently discard packets that fail
+                    // decryption so off-path spoofed UDP packets cannot kill the connection.
+                    cursor = &[];
+                    continue;
                 };
+                if self.is_duplicate(Level::OneRtt, pn) {
+                    cursor = &[];
+                    continue;
+                }
                 if used_next {
                     self.commit_key_update(phase)?;
                 }
                 let ack_eliciting = self.process_frames(Level::OneRtt, &payload)?;
                 self.record(Level::OneRtt, pn, ack_eliciting);
+                authenticated = true;
                 cursor = &[];
             } else {
                 if cursor.len() >= 5 {
                     let version = u32::from_be_bytes([cursor[1], cursor[2], cursor[3], cursor[4]]);
                     if version == 0 {
-                        if !self.server {
+                        if !self.is_server() {
                             self.handle_version_negotiation(cursor)?;
+                            authenticated = true;
                         }
                         cursor = &[];
                         continue;
@@ -1057,70 +1177,140 @@ impl Core {
                     first,
                 );
                 if ty == LongType::Retry {
-                    if !self.server {
+                    if !self.is_server() {
                         self.handle_retry(cursor)?;
+                        authenticated = true;
                     }
                     cursor = &[];
                     continue;
                 }
                 if ty == LongType::ZeroRtt {
-                    if !self.server {
-                        return Err(QuicError::Protocol(
-                            "client received a 0-RTT packet".to_string(),
-                        ));
+                    if !self.is_server() {
+                        cursor = &[];
+                        continue;
                     }
-                    let (_, packet_end) = long_header_info(cursor)?;
+                    let Ok((_, packet_end)) = long_header_info(cursor) else {
+                        cursor = &[];
+                        continue;
+                    };
                     let Some(keys) = &self.early_keys else {
                         cursor = &cursor[packet_end..];
                         continue;
                     };
                     let mut packet = cursor[..packet_end].to_vec();
-                    let (pn, _pn_len, payload) =
-                        unprotect_long(&mut packet, self.largest(Level::OneRtt), keys)?;
-                    self.process_early_frames(&payload)?;
-                    self.record(Level::OneRtt, pn, true);
+                    let Ok((pn, _pn_len, payload)) =
+                        unprotect_long(&mut packet, self.largest(Level::OneRtt), keys)
+                    else {
+                        cursor = &cursor[packet_end..];
+                        continue;
+                    };
+                    if !self.is_duplicate(Level::OneRtt, pn) {
+                        self.process_early_frames(&payload)?;
+                        self.record(Level::OneRtt, pn, true);
+                        authenticated = true;
+                    }
                     cursor = &cursor[packet_end..];
                     continue;
                 }
-                let (_, packet_end) = long_header_info(cursor)?;
+                let Ok((_, packet_end)) = long_header_info(cursor) else {
+                    cursor = &[];
+                    continue;
+                };
                 let mut packet = cursor[..packet_end].to_vec();
                 let level = match ty {
                     LongType::Initial => Level::Initial,
                     LongType::Handshake => Level::Handshake,
                     _ => {
-                        return Err(QuicError::Protocol(
-                            "unsupported long packet type".to_string(),
-                        ));
+                        cursor = &cursor[packet_end..];
+                        continue;
                     }
                 };
-                let keys = self.spaces[level as usize]
-                    .keys
-                    .as_ref()
-                    .ok_or_else(|| QuicError::Protocol("missing packet keys".to_string()))?;
-                let (pn, _pn_len, payload) =
-                    unprotect_long(&mut packet, self.largest(level), &keys.remote)?;
+                let Some(keys) = self.spaces[level as usize].keys.as_ref() else {
+                    cursor = &cursor[packet_end..];
+                    continue;
+                };
+                let Ok((pn, _pn_len, payload)) =
+                    unprotect_long(&mut packet, self.largest(level), &keys.remote)
+                else {
+                    // RFC 9000 §12.2: silently discard undecryptable long packets.
+                    cursor = &cursor[packet_end..];
+                    continue;
+                };
+                if self.is_duplicate(level, pn) {
+                    cursor = &cursor[packet_end..];
+                    continue;
+                }
+                if level == Level::Handshake && self.is_server() {
+                    // RFC 9000 §8.1: a successfully decrypted Handshake packet
+                    // from the client validates its address.
+                    self.address_validated = true;
+                }
                 if level == Level::Initial && self.peer_cid.is_empty() {
                     self.peer_cid = parse_scid(cursor, packet_end).unwrap_or_default();
                 }
                 let ack_eliciting = self.process_frames(level, &payload)?;
                 self.record(level, pn, ack_eliciting);
+                authenticated = true;
                 cursor = &cursor[packet_end..];
             }
         }
-        // RFC 9000 Section 10.1: the idle timer restarts only after a packet
-        // from the peer has been received and processed successfully.
-        self.last_activity = Instant::now();
-        self.last_keep_alive = self.last_activity;
-        self.ack_eliciting_since_receive = false;
-        self.update_established()?;
-        Ok(())
+        if authenticated {
+            // RFC 9000 Section 10.1: the idle timer restarts only after a packet
+            // from the peer has been received and processed successfully.
+            self.last_activity = Instant::now();
+            self.last_keep_alive = self.last_activity;
+            self.ack_eliciting_since_receive = false;
+            self.update_established()?;
+        }
+        Ok(authenticated)
     }
 
-    /// Build and queue one datagram if there is anything to send.
+    fn amplification_allows(&self, len: usize) -> bool {
+        if !self.is_server() || self.address_validated {
+            return true;
+        }
+        self.bytes_sent.saturating_add(len as u64) <= self.bytes_received.saturating_mul(3)
+    }
+
+    /// Build and queue outgoing datagrams if there is anything to send.
     pub(crate) fn poll_transmit(&mut self) -> Result<(), QuicError> {
         if self.closed.is_some() && self.control_frames.is_empty() {
             return Ok(());
         }
+        // If closed before 1-RTT keys exist, emit CONNECTION_CLOSE in the
+        // highest available handshake/initial level (converted to Transport
+        // close per RFC 9000 §12.4 Table 3).
+        if self.closed.is_some()
+            && self.spaces[Level::OneRtt as usize].keys.is_none()
+            && !self.control_frames.is_empty()
+        {
+            let target_level = if self.spaces[Level::Handshake as usize].keys.is_some() {
+                Level::Handshake
+            } else {
+                Level::Initial
+            };
+            let close_frames: Vec<Frame> = std::mem::take(&mut self.control_frames)
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    Frame::ConnectionCloseTransport { .. } => Some(frame),
+                    Frame::ConnectionCloseApplication { error_code, reason } => {
+                        Some(Frame::ConnectionCloseTransport {
+                            error_code,
+                            frame_type: 0,
+                            reason,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !close_frames.is_empty() && self.spaces[target_level as usize].keys.is_some() {
+                let pad_to =
+                    (!self.is_server() && target_level == Level::Initial).then_some(MAX_DATAGRAM);
+                let _ = self.queue_packet(target_level, close_frames, pad_to, false)?;
+            }
+            return Ok(());
+        }
+
         for level in LEVELS {
             if self.spaces[level as usize].keys.is_none() {
                 continue;
@@ -1134,94 +1324,105 @@ impl Core {
                 }
                 frames.push(Frame::Ping);
                 let packet_number = self.spaces[level as usize].next_pn;
-                self.queue_packet(level, frames, Some(target), true)?;
-                self.probe_packet = Some(packet_number);
-                self.probe_pending = false;
+                if self.queue_packet(level, frames, Some(target), true)? {
+                    self.probe_packet = Some(packet_number);
+                    self.probe_pending = false;
+                }
                 continue;
             }
-            let mut frames = Vec::new();
-            let mut budget = self.packet_budget(level);
-            if self.spaces[level as usize].ack_pending {
-                let ack = self.ack_frame(level);
-                let len = frame_len(&ack)?;
-                if len <= budget {
-                    budget -= len;
-                    frames.push(ack);
-                    self.spaces[level as usize].ack_pending = false;
+            for _ in 0..MAX_PACKETS_PER_TRANSMIT {
+                let mut frames = Vec::new();
+                let mut budget = self.packet_budget(level);
+                if self.spaces[level as usize].ack_pending {
+                    let ack = self.ack_frame(level);
+                    let len = frame_len(&ack)?;
+                    if len <= budget {
+                        budget -= len;
+                        frames.push(ack);
+                        self.spaces[level as usize].ack_pending = false;
+                    }
+                }
+                let crypto_pending = self.spaces[level as usize].crypto_sent
+                    < self.spaces[level as usize].crypto_send.len();
+                if crypto_pending {
+                    let space = &mut self.spaces[level as usize];
+                    let start = space.crypto_sent;
+                    let end = (start + 1000).min(space.crypto_send.len());
+                    let data = Bytes::copy_from_slice(&space.crypto_send[start..end]);
+                    let frame = Frame::Crypto {
+                        offset: start as u64,
+                        data,
+                    };
+                    let len = frame_len(&frame)?;
+                    if len <= budget {
+                        budget -= len;
+                        space.crypto_sent = end;
+                        frames.push(frame);
+                    }
+                }
+                Self::take_fitting(
+                    &mut self.retransmit[level as usize],
+                    &mut frames,
+                    &mut budget,
+                )?;
+                if level == Level::OneRtt {
+                    // Control frames (MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS,
+                    // PATH_RESPONSE, CONNECTION_CLOSE) bypass cwnd starvation.
+                    Self::take_fitting(&mut self.control_frames, &mut frames, &mut budget)?;
+                    let available = self
+                        .congestion
+                        .window()
+                        .saturating_sub(self.bytes_in_flight);
+                    let mut data_budget = usize::try_from(available)
+                        .unwrap_or(usize::MAX)
+                        .min(self.validated_mtu)
+                        .saturating_sub(PACKET_OVERHEAD)
+                        .min(budget);
+                    if data_budget > 0 {
+                        self.append_stream_frames(&mut frames, &mut data_budget)?;
+                        if let Some(data) = self.send_datagrams.front() {
+                            let frame = Frame::Datagram { data: data.clone() };
+                            let len = frame_len(&frame)?;
+                            if len <= data_budget {
+                                self.send_datagrams.pop_front();
+                                frames.push(frame);
+                            }
+                        }
+                    }
+                }
+                if frames.is_empty() {
+                    break;
+                }
+                // RFC 9000 §14.1: only client Initial packets must be padded to 1200 bytes.
+                let pad_to = (!self.is_server() && level == Level::Initial).then_some(MAX_DATAGRAM);
+                if !self.queue_packet(level, frames, pad_to, false)? {
+                    break;
                 }
             }
-            let crypto_pending = self.spaces[level as usize].crypto_sent
-                < self.spaces[level as usize].crypto_send.len();
-            if crypto_pending {
-                let space = &mut self.spaces[level as usize];
-                let start = space.crypto_sent;
-                let end = (start + 1000).min(space.crypto_send.len());
-                let data = Bytes::copy_from_slice(&space.crypto_send[start..end]);
-                let frame = Frame::Crypto {
-                    offset: start as u64,
-                    data,
-                };
-                let len = frame_len(&frame)?;
-                if len <= budget {
-                    budget -= len;
-                    space.crypto_sent = end;
-                    frames.push(frame);
-                }
-            }
-            Self::take_fitting(
-                &mut self.retransmit[level as usize],
-                &mut frames,
-                &mut budget,
-            )?;
-            if level == Level::OneRtt {
+        }
+        if self.early_data_available && self.early_keys.is_some() && !self.established {
+            for _ in 0..MAX_PACKETS_PER_TRANSMIT {
                 let available = self
                     .congestion
                     .window()
                     .saturating_sub(self.bytes_in_flight);
-                let mut data_budget = usize::try_from(available)
+                let mut budget = usize::try_from(available)
                     .unwrap_or(usize::MAX)
-                    .min(self.validated_mtu)
-                    .saturating_sub(PACKET_OVERHEAD)
-                    .min(budget);
-                if data_budget > 0 {
-                    Self::take_fitting(&mut self.control_frames, &mut frames, &mut data_budget)?;
-                    self.append_stream_frames(&mut frames, &mut data_budget)?;
-                    if let Some(data) = self.send_datagrams.front() {
-                        let frame = Frame::Datagram { data: data.clone() };
-                        let len = frame_len(&frame)?;
-                        if len <= data_budget {
-                            self.send_datagrams.pop_front();
-                            frames.push(frame);
-                        }
+                    .min(MAX_DATAGRAM)
+                    .saturating_sub(PACKET_OVERHEAD);
+                let mut frames = Vec::new();
+                self.append_stream_frames(&mut frames, &mut budget)?;
+                if let Some(data) = self.send_datagrams.front() {
+                    let frame = Frame::Datagram { data: data.clone() };
+                    let len = frame_len(&frame)?;
+                    if len <= budget {
+                        self.send_datagrams.pop_front();
+                        frames.push(frame);
                     }
                 }
-            }
-            if frames.is_empty() {
-                continue;
-            }
-            let pad_to = (level == Level::Initial).then_some(MAX_DATAGRAM);
-            self.queue_packet(level, frames, pad_to, false)?;
-        }
-        if self.early_data_available && self.early_keys.is_some() && !self.established {
-            let available = self
-                .congestion
-                .window()
-                .saturating_sub(self.bytes_in_flight);
-            let mut budget = usize::try_from(available)
-                .unwrap_or(usize::MAX)
-                .min(MAX_DATAGRAM)
-                .saturating_sub(PACKET_OVERHEAD);
-            let mut frames = Vec::new();
-            self.append_stream_frames(&mut frames, &mut budget)?;
-            if let Some(data) = self.send_datagrams.front() {
-                let frame = Frame::Datagram { data: data.clone() };
-                let len = frame_len(&frame)?;
-                if len <= budget {
-                    self.send_datagrams.pop_front();
-                    frames.push(frame);
+                if frames.is_empty() {
+                    break;
                 }
-            }
-            if !frames.is_empty() {
                 self.queue_zero_rtt(frames)?;
             }
         }
@@ -1237,30 +1438,34 @@ impl Core {
         let id = self.next_bidi;
         self.next_bidi += 4;
         self.opened_bidi += 1;
-        let window = self.peer_stream_window(true);
+        let send_window = self.peer_stream_window(true, true);
+        let recv_window = self.local_stream_window(true, true);
         self.streams.insert(
             id,
             Stream {
                 send: Some(SendState {
-                    data: Vec::new(),
+                    base: 0,
+                    data: VecDeque::new(),
                     sent: 0,
                     fin: false,
                     fin_sent: false,
                     reset: None,
                     reset_at: None,
                     reset_frame_sent: false,
-                    max_data: window,
+                    max_data: send_window,
                 }),
                 recv: Some(RecvState {
                     chunks: BTreeMap::new(),
                     read: 0,
+                    highest: 0,
                     fin: None,
-                    max_data: self.local_stream_window(true),
-                    window: self.local_stream_window(true),
+                    max_data: recv_window,
+                    window: recv_window,
                     consumed: 0,
                     stopped: false,
                     reset: None,
                     reliable_size: None,
+                    counted_closed: false,
                 }),
             },
         );
@@ -1276,12 +1481,13 @@ impl Core {
         let id = self.next_uni;
         self.next_uni += 4;
         self.opened_uni += 1;
-        let window = self.peer_stream_window(false);
+        let window = self.peer_stream_window(false, true);
         self.streams.insert(
             id,
             Stream {
                 send: Some(SendState {
-                    data: Vec::new(),
+                    base: 0,
+                    data: VecDeque::new(),
                     sent: 0,
                     fin: false,
                     fin_sent: false,
@@ -1305,10 +1511,15 @@ impl Core {
             .send
             .as_mut()
             .ok_or_else(|| QuicError::Stream("stream is receive-only".to_string()))?;
-        if send.data.len() + data.len() > MAX_STREAM_BUFFER {
+        if send.fin || send.reset.is_some() {
+            return Err(QuicError::Stream(
+                "cannot write to a finished or reset stream".to_string(),
+            ));
+        }
+        if send.data.len().saturating_add(data.len()) > MAX_STREAM_BUFFER {
             return Err(QuicError::Stream("stream send buffer exceeded".to_string()));
         }
-        send.data.extend_from_slice(data);
+        send.data.extend(data);
         Ok(())
     }
 
@@ -1325,7 +1536,65 @@ impl Core {
         Ok(())
     }
 
+    fn note_peer_stream_closed(&mut self, id: u64) {
+        if self.is_local_stream(id) {
+            return;
+        }
+        let bidi = id & 0x2 == 0;
+        if bidi {
+            self.peer_closed_bidi = self.peer_closed_bidi.saturating_add(1);
+            let initial = self.local_tp.initial_max_streams_bidi.unwrap_or(0);
+            if initial > 0
+                && self.peer_closed_bidi.saturating_add(initial / 2) >= self.local_max_streams_bidi
+            {
+                let next = self.peer_closed_bidi.saturating_add(initial).min(1 << 60);
+                if next > self.local_max_streams_bidi {
+                    self.local_max_streams_bidi = next;
+                    self.control_frames.push(Frame::MaxStreams {
+                        bidi: true,
+                        maximum: next,
+                    });
+                }
+            }
+        } else {
+            self.peer_closed_uni = self.peer_closed_uni.saturating_add(1);
+            let initial = self.local_tp.initial_max_streams_uni.unwrap_or(0);
+            if initial > 0
+                && self.peer_closed_uni.saturating_add(initial / 2) >= self.local_max_streams_uni
+            {
+                let next = self.peer_closed_uni.saturating_add(initial).min(1 << 60);
+                if next > self.local_max_streams_uni {
+                    self.local_max_streams_uni = next;
+                    self.control_frames.push(Frame::MaxStreams {
+                        bidi: false,
+                        maximum: next,
+                    });
+                }
+            }
+        }
+    }
+
+    fn maybe_evict_stream(&mut self, id: u64) {
+        let done = self.streams.get(&id).is_some_and(|stream| {
+            let send_done = stream
+                .send
+                .as_ref()
+                .is_none_or(|send| send.fin_sent || send.reset_frame_sent);
+            let recv_done = stream.recv.as_ref().is_none_or(|recv| recv.counted_closed);
+            send_done && recv_done
+        });
+        if done {
+            self.streams.remove(&id);
+            if self.closed_streams.len() < 16_384 {
+                self.closed_streams.insert(id);
+            }
+        }
+    }
+
     pub(crate) fn read(&mut self, id: u64, max: usize) -> Result<ReadResult, QuicError> {
+        if self.closed_streams.contains(&id) {
+            return Ok(ReadResult::Fin);
+        }
         let stream = self
             .streams
             .get_mut(&id)
@@ -1373,9 +1642,21 @@ impl Core {
                 .reliable_size
                 .is_none_or(|reliable| recv.read >= reliable)
         {
+            let first_close = !recv.counted_closed;
+            recv.counted_closed = true;
+            if first_close {
+                self.note_peer_stream_closed(id);
+            }
+            self.maybe_evict_stream(id);
             return Ok(ReadResult::Reset(code));
         }
         if recv.fin == Some(recv.read) {
+            let first_close = !recv.counted_closed;
+            recv.counted_closed = true;
+            if first_close {
+                self.note_peer_stream_closed(id);
+            }
+            self.maybe_evict_stream(id);
             return Ok(ReadResult::Fin);
         }
         Ok(ReadResult::Pending)
@@ -1394,11 +1675,13 @@ impl Core {
     }
 
     pub(crate) fn reset(&mut self, id: u64, code: u64) {
+        // RFC 9000 §19.4: final_size is the highest byte offset already sent on
+        // the stream (never unsent buffered bytes, which could exceed peer flow control).
         let final_size = self
             .streams
             .get(&id)
             .and_then(|stream| stream.send.as_ref())
-            .map(|send| send.data.len() as u64)
+            .map(|send| send.sent)
             .unwrap_or(0);
         self.control_frames.push(Frame::ResetStream {
             stream_id: id,
@@ -1411,7 +1694,9 @@ impl Core {
             send.reset = Some(code);
             send.reset_at = None;
             send.reset_frame_sent = true;
+            send.data.clear();
         }
+        self.maybe_evict_stream(id);
     }
 
     pub(crate) fn reset_at(
@@ -1420,6 +1705,11 @@ impl Core {
         code: u64,
         reliable_size: u64,
     ) -> Result<(), QuicError> {
+        if !self.peer_reset_stream_at() {
+            return Err(QuicError::Protocol(
+                "peer did not negotiate RESET_STREAM_AT".to_string(),
+            ));
+        }
         let stream = self
             .streams
             .get_mut(&id)
@@ -1428,7 +1718,7 @@ impl Core {
             .send
             .as_mut()
             .ok_or_else(|| QuicError::Stream("stream is receive-only".to_string()))?;
-        if reliable_size > send.data.len() as u64 {
+        if reliable_size > send.total_len() {
             return Err(QuicError::Stream(
                 "reliable reset exceeds buffered stream data".to_string(),
             ));
@@ -1448,9 +1738,15 @@ impl Core {
     }
 
     fn apply_peer_parameters(&mut self, parameters: TransportParameters) {
-        self.peer_max_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
-        self.peer_max_uni = parameters.initial_max_streams_uni.unwrap_or(0);
-        self.send_max_data = parameters.initial_max_data.unwrap_or(0);
+        self.peer_max_bidi = self
+            .peer_max_bidi
+            .max(parameters.initial_max_streams_bidi.unwrap_or(0));
+        self.peer_max_uni = self
+            .peer_max_uni
+            .max(parameters.initial_max_streams_uni.unwrap_or(0));
+        self.send_max_data = self
+            .send_max_data
+            .max(parameters.initial_max_data.unwrap_or(0));
         self.peer_max_datagram = parameters.max_datagram_frame_size;
         self.peer_reset_token = parameters.stateless_reset_token;
         self.peer_tp = Some(parameters);
@@ -1525,17 +1821,26 @@ impl Core {
                 break;
             }
         }
-        if let Some(peer) = self.tls.peer_transport_parameters() {
+        if !self.peer_params_applied
+            && let Some(peer) = self.tls.peer_transport_parameters()
+        {
             let parameters = TransportParameters::decode(&peer)
                 .map_err(|error| QuicError::Protocol(error.to_string()))?;
-            if self.server && self.early_keys.is_none() {
+            if self.is_server() && self.early_keys.is_none() {
                 self.early_keys = self.tls.zero_rtt_keys();
             }
-            let cacheable = !self.tls.is_handshaking();
             self.apply_peer_parameters(parameters.clone());
-            if cacheable && let Some(cache) = &self.session_cache {
-                cache.insert(&self.session_key, parameters.clone());
+            self.peer_params_applied = true;
+            if !self.tls.is_handshaking()
+                && let Some(cache) = &self.session_cache
+            {
+                cache.insert(&self.session_key, parameters);
             }
+        } else if !self.tls.is_handshaking()
+            && let Some(cache) = &self.session_cache
+            && let Some(parameters) = &self.peer_tp
+        {
+            cache.insert(&self.session_key, parameters.clone());
         }
         Ok(())
     }
@@ -1594,6 +1899,22 @@ impl Core {
         while !cursor.is_empty() {
             let frame = Frame::decode(&mut cursor)
                 .map_err(|error| QuicError::Protocol(error.to_string()))?;
+            // RFC 9000 §12.4 Table 3: Initial and Handshake packets may carry
+            // only PADDING, PING, ACK, CRYPTO, and transport CONNECTION_CLOSE.
+            if matches!(level, Level::Initial | Level::Handshake)
+                && !matches!(
+                    frame,
+                    Frame::Padding { .. }
+                        | Frame::Ping
+                        | Frame::Ack(_)
+                        | Frame::Crypto { .. }
+                        | Frame::ConnectionCloseTransport { .. }
+                )
+            {
+                return Err(QuicError::Protocol(format!(
+                    "frame is not permitted at {level:?} encryption level"
+                )));
+            }
             ack_eliciting |= !matches!(frame, Frame::Ack(_) | Frame::Padding { .. });
             match frame {
                 Frame::Crypto { offset, data } => {
@@ -1730,7 +2051,7 @@ impl Core {
     }
 
     fn ensure_peer_stream(&mut self, id: u64) -> Result<(), QuicError> {
-        if self.streams.contains_key(&id) {
+        if self.streams.contains_key(&id) || self.closed_streams.contains(&id) {
             return Ok(());
         }
         if self.is_local_stream(id) {
@@ -1740,32 +2061,31 @@ impl Core {
         }
         let bidi = id & 0x2 == 0;
         let limit = if bidi {
-            self.local_tp.initial_max_streams_bidi.unwrap_or(0)
+            self.local_max_streams_bidi
         } else {
-            self.local_tp.initial_max_streams_uni.unwrap_or(0)
+            self.local_max_streams_uni
         };
-        let opened = if bidi {
-            &mut self.peer_opened_bidi
-        } else {
-            &mut self.peer_opened_uni
-        };
-        if *opened >= limit {
+        // RFC 9000 §2.1: stream index is `id / 4` and must be below the
+        // advertised MAX_STREAMS limit (prevents skipping past stream quotas).
+        let stream_index = id / 4;
+        if stream_index >= limit {
             return Err(QuicError::Protocol(
                 "peer exceeded the stream limit".to_string(),
             ));
         }
-        *opened += 1;
+        let recv_window = self.local_stream_window(bidi, false);
         let stream = Stream {
             send: if bidi {
                 Some(SendState {
-                    data: Vec::new(),
+                    base: 0,
+                    data: VecDeque::new(),
                     sent: 0,
                     fin: false,
                     fin_sent: false,
                     reset: None,
                     reset_at: None,
                     reset_frame_sent: false,
-                    max_data: self.peer_stream_window(true),
+                    max_data: self.peer_stream_window(true, false),
                 })
             } else {
                 None
@@ -1773,13 +2093,15 @@ impl Core {
             recv: Some(RecvState {
                 chunks: BTreeMap::new(),
                 read: 0,
+                highest: 0,
                 fin: None,
-                max_data: self.local_stream_window(bidi),
-                window: self.local_stream_window(bidi),
+                max_data: recv_window,
+                window: recv_window,
                 consumed: 0,
                 stopped: false,
                 reset: None,
                 reliable_size: None,
+                counted_closed: false,
             }),
         };
         self.streams.insert(id, stream);
@@ -1799,6 +2121,9 @@ impl Core {
         data: &[u8],
     ) -> Result<(), QuicError> {
         self.ensure_peer_stream(id)?;
+        if self.closed_streams.contains(&id) {
+            return Ok(());
+        }
         let Some(stream) = self.streams.get_mut(&id) else {
             return Err(QuicError::Protocol("stream disappeared".to_string()));
         };
@@ -1806,28 +2131,64 @@ impl Core {
             .recv
             .as_mut()
             .ok_or_else(|| QuicError::Protocol("STREAM on a send-only stream".to_string()))?;
-        if offset + data.len() as u64 > recv.max_data {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| QuicError::Protocol("STREAM offset overflow".to_string()))?;
+        if end > recv.max_data {
             return Err(QuicError::Protocol(
                 "STREAM exceeds the receive window".to_string(),
             ));
         }
-        if recv.fin.is_some_and(|end| offset + data.len() as u64 > end) {
+        if recv.fin.is_some_and(|known_fin| end > known_fin) {
             return Err(QuicError::Protocol(
                 "STREAM exceeds its final size".to_string(),
             ));
         }
-        if !data.is_empty() {
-            let limit = self.local_max_data;
-            if self.recv_data.saturating_add(data.len() as u64) > limit {
+        if fin {
+            if let Some(known_fin) = recv.fin
+                && known_fin != end
+            {
+                return Err(QuicError::Protocol(
+                    "STREAM changed its final size".to_string(),
+                ));
+            }
+            if end < recv.highest {
+                return Err(QuicError::Protocol(
+                    "STREAM final size is below already received offset".to_string(),
+                ));
+            }
+        }
+        // RFC 9000 §4.1: connection-level flow control counts the sum of the
+        // highest offset received on each stream, never duplicate retransmits.
+        let newly_received = end.saturating_sub(recv.highest);
+        if newly_received > 0 {
+            let next_recv_data = self.recv_data.checked_add(newly_received).ok_or_else(|| {
+                QuicError::Protocol("connection receive data overflow".to_string())
+            })?;
+            if next_recv_data > self.local_max_data {
                 return Err(QuicError::Protocol(
                     "connection receive window exceeded".to_string(),
                 ));
             }
-            self.recv_data = self.recv_data.saturating_add(data.len() as u64);
-            recv.chunks.insert(offset, Bytes::copy_from_slice(data));
+            self.recv_data = next_recv_data;
+            recv.highest = end;
+        }
+        if !data.is_empty() {
+            let inserted = insert_reassembly_chunk(
+                &mut recv.chunks,
+                recv.read,
+                offset,
+                data,
+                MAX_STREAM_OOO_CHUNKS,
+            )?;
+            if !inserted {
+                return Err(QuicError::Protocol(
+                    "STREAM out-of-order chunk limit exceeded".to_string(),
+                ));
+            }
         }
         if fin {
-            recv.fin = Some(offset + data.len() as u64);
+            recv.fin = Some(end);
         }
         Ok(())
     }
@@ -1837,19 +2198,16 @@ impl Core {
             return Ok(());
         }
         let space = &mut self.spaces[level as usize];
-        if offset < space.crypto_read {
-            let skip = (space.crypto_read - offset) as usize;
-            if skip >= data.len() {
-                return Ok(());
-            }
-            space
-                .crypto_recv
-                .insert(space.crypto_read, data[skip..].to_vec());
-        } else {
-            space.crypto_recv.insert(offset, data.to_vec());
-        }
-        let buffered: usize = space.crypto_recv.values().map(Vec::len).sum();
-        if buffered > MAX_CRYPTO_BUFFER || space.crypto_recv.len() > MAX_CRYPTO_CHUNKS {
+        let inserted = insert_reassembly_chunk(
+            &mut space.crypto_recv,
+            space.crypto_read,
+            offset,
+            data,
+            MAX_CRYPTO_CHUNKS,
+        )?;
+        let buffered: usize = space.crypto_recv.values().map(Bytes::len).sum();
+        if !inserted || buffered > MAX_CRYPTO_BUFFER || space.crypto_recv.len() > MAX_CRYPTO_CHUNKS
+        {
             return Err(QuicError::Protocol(format!(
                 "CRYPTO reassembly exceeded its bound ({buffered} bytes in {} chunks)",
                 space.crypto_recv.len()
@@ -1916,18 +2274,24 @@ impl Core {
             && self.spaces[Level::OneRtt as usize].keys.is_some()
             && !self.tls.is_handshaking()
         {
-            if !self.server {
+            if !self.is_server() {
                 self.validate_retry_parameters()?;
             }
             self.established = true;
+            self.address_validated = true;
             self.early_data_accepted = self.tls.is_early_data_accepted();
-            if !self.server && !self.early_data_accepted && !self.early_frames.is_empty() {
-                self.retransmit[Level::OneRtt as usize].append(&mut self.early_frames);
+            if !self.is_server() && !self.early_data_accepted && !self.early_frames.is_empty() {
+                // RFC 9221: never replay unreliable DATAGRAM frames on 0-RTT rejection.
+                let replay: Vec<Frame> = std::mem::take(&mut self.early_frames)
+                    .into_iter()
+                    .filter(|frame| !matches!(frame, Frame::Datagram { .. }))
+                    .collect();
+                self.retransmit[Level::OneRtt as usize].extend(replay);
             } else {
                 self.early_frames.clear();
             }
             self.early_keys = None;
-            if self.server && !self.handshake_done {
+            if self.is_server() && !self.handshake_done {
                 self.control_frames.push(Frame::HandshakeDone);
                 self.handshake_done = true;
             }
@@ -1977,7 +2341,7 @@ impl Core {
         frames: Vec<Frame>,
         pad_to: Option<usize>,
         probe: bool,
-    ) -> Result<(), QuicError> {
+    ) -> Result<bool, QuicError> {
         let packet_number = self.spaces[level as usize].next_pn;
         let mut frames = frames;
         let mut payload = BytesMut::new();
@@ -2042,8 +2406,32 @@ impl Core {
                 protected.len()
             )));
         }
+        // RFC 9000 §8.1: enforce 3x anti-amplification budget on unvalidated
+        // server peers; defer sending and re-queue frames until more bytes arrive.
+        if !self.amplification_allows(protected.len()) {
+            for frame in frames {
+                match frame {
+                    Frame::Ack(_) => self.spaces[level as usize].ack_pending = true,
+                    Frame::Padding { .. } => {}
+                    Frame::Crypto { offset, data } => {
+                        let end = offset as usize + data.len();
+                        let space = &mut self.spaces[level as usize];
+                        if space.crypto_sent == end {
+                            space.crypto_sent = offset as usize;
+                        } else {
+                            self.retransmit[level as usize].push(Frame::Crypto { offset, data });
+                        }
+                    }
+                    other => self.retransmit[level as usize].push(other),
+                }
+            }
+            return Ok(false);
+        }
 
         self.spaces[level as usize].next_pn += 1;
+        if self.is_server() {
+            self.bytes_sent = self.bytes_sent.saturating_add(protected.len() as u64);
+        }
         if level == Level::OneRtt {
             self.one_rtt_packets = self.one_rtt_packets.saturating_add(1);
             if self.one_rtt_packets >= 1_000_000 {
@@ -2079,7 +2467,7 @@ impl Core {
             });
         }
         self.outgoing.push(protected.to_vec());
-        Ok(())
+        Ok(true)
     }
 
     fn protect(
@@ -2099,7 +2487,7 @@ impl Core {
                 } else {
                     LongType::Handshake
                 };
-                let dcid = if self.server {
+                let dcid = if self.is_server() {
                     // The server always addresses the client by the source CID
                     // from its Initial packet, including a legitimate
                     // zero-length CID.
@@ -2145,8 +2533,10 @@ impl Core {
         budget: &mut usize,
     ) -> Result<(), QuicError> {
         let send_max_data = self.send_max_data;
+        let can_drain_sent = self.established || !self.early_data_available;
         let mut ids: Vec<u64> = self.streams.keys().copied().collect();
         ids.sort_unstable();
+        let mut completed = Vec::new();
         for id in ids {
             let mut data_frame = None;
             let mut reset_frame = None;
@@ -2156,7 +2546,8 @@ impl Core {
                 if send.reset.is_some() && send.reset_at.is_none() {
                     continue;
                 }
-                let available = send.data.len() as u64 - send.sent;
+                let total = send.total_len();
+                let available = total.saturating_sub(send.sent);
                 let reliable = send.reset_at.unwrap_or(u64::MAX);
                 if available > 0 && send.sent < reliable {
                     let window = send
@@ -2167,15 +2558,27 @@ impl Core {
                         .min(available)
                         .min(reliable.saturating_sub(send.sent));
                     if window > 0 {
-                        let start = send.sent as usize;
-                        let end = start + window as usize;
-                        let data = Bytes::copy_from_slice(&send.data[start..end]);
-                        let fin = send.fin && end == send.data.len() && send.reset_at.is_none();
+                        let start_idx = (send.sent - send.base) as usize;
+                        let end_idx = start_idx + window as usize;
+                        let mut chunk = Vec::with_capacity(window as usize);
+                        let (front, back) = send.data.as_slices();
+                        if end_idx <= front.len() {
+                            chunk.extend_from_slice(&front[start_idx..end_idx]);
+                        } else if start_idx >= front.len() {
+                            chunk.extend_from_slice(
+                                &back[start_idx - front.len()..end_idx - front.len()],
+                            );
+                        } else {
+                            chunk.extend_from_slice(&front[start_idx..]);
+                            chunk.extend_from_slice(&back[..end_idx - front.len()]);
+                        }
+                        let offset = send.sent;
+                        let fin = send.fin && (offset + window) == total && send.reset_at.is_none();
                         let candidate = Frame::Stream {
                             stream_id: id,
-                            offset: start as u64,
+                            offset,
                             fin,
-                            data,
+                            data: Bytes::from(chunk),
                         };
                         let len = frame_len(&candidate)?;
                         if len > *budget {
@@ -2185,6 +2588,11 @@ impl Core {
                         send.fin_sent |= fin;
                         send.sent += window;
                         self.send_data += window;
+                        if can_drain_sent {
+                            let drain = (send.sent - send.base) as usize;
+                            send.data.drain(..drain);
+                            send.base = send.sent;
+                        }
                         data_frame = Some(candidate);
                     }
                 } else if send.fin && !send.fin_sent && send.reset.is_none() {
@@ -2209,7 +2617,7 @@ impl Core {
                     let candidate = Frame::ResetStreamAt {
                         stream_id: id,
                         error_code: send.reset.unwrap_or(0),
-                        final_size: send.data.len() as u64,
+                        final_size: send.sent.max(reliable),
                         reliable_size: reliable,
                     };
                     let len = frame_len(&candidate)?;
@@ -2218,7 +2626,11 @@ impl Core {
                     }
                     *budget -= len;
                     send.reset_frame_sent = true;
+                    send.data.clear();
                     reset_frame = Some(candidate);
+                }
+                if send.fin_sent || send.reset_frame_sent {
+                    completed.push(id);
                 }
             }
             if let Some(frame) = data_frame {
@@ -2227,6 +2639,9 @@ impl Core {
             if let Some(frame) = reset_frame {
                 frames.push(frame);
             }
+        }
+        for id in completed {
+            self.maybe_evict_stream(id);
         }
         Ok(())
     }
@@ -2296,11 +2711,22 @@ impl Core {
         })
     }
 
+    fn is_duplicate(&self, level: Level, pn: u64) -> bool {
+        let space = &self.spaces[level as usize];
+        space.received.contains(&pn) || space.evicted_up_to.is_some_and(|floor| pn <= floor)
+    }
+
     fn record(&mut self, level: Level, pn: u64, ack_eliciting: bool) {
         let space = &mut self.spaces[level as usize];
         space.received.insert(pn);
         while space.received.len() > MAX_RECEIVED_PACKETS {
-            space.received.pop_first();
+            if let Some(evicted) = space.received.pop_first() {
+                space.evicted_up_to = Some(
+                    space
+                        .evicted_up_to
+                        .map_or(evicted, |prev| prev.max(evicted)),
+                );
+            }
         }
         if ack_eliciting {
             space.ack_pending = true;
@@ -2319,28 +2745,96 @@ impl Core {
         }
     }
 
-    fn peer_stream_window(&self, bidi: bool) -> u64 {
+    /// RFC 9000 §18.2: peer's initial stream send window for a stream we write to.
+    /// Locally-initiated bidi streams use peer's `bidi_remote`; peer-initiated
+    /// bidi streams use peer's `bidi_local`; missing parameter defaults to `0`.
+    fn peer_stream_window(&self, bidi: bool, is_local: bool) -> u64 {
         let Some(parameters) = &self.peer_tp else {
-            return 1 << 20;
+            return 0;
         };
-        if bidi {
-            parameters
-                .initial_max_stream_data_bidi_local
-                .unwrap_or(1 << 20)
+        if !bidi {
+            parameters.initial_max_stream_data_uni.unwrap_or(0)
+        } else if is_local {
+            parameters.initial_max_stream_data_bidi_remote.unwrap_or(0)
         } else {
-            parameters.initial_max_stream_data_uni.unwrap_or(1 << 20)
+            parameters.initial_max_stream_data_bidi_local.unwrap_or(0)
         }
     }
 
-    fn local_stream_window(&self, bidi: bool) -> u64 {
-        if bidi {
+    /// RFC 9000 §18.2: our local initial stream receive window.
+    fn local_stream_window(&self, bidi: bool, is_local: bool) -> u64 {
+        if !bidi {
+            self.local_tp.initial_max_stream_data_uni.unwrap_or(0)
+        } else if is_local {
+            self.local_tp
+                .initial_max_stream_data_bidi_local
+                .unwrap_or(0)
+        } else {
             self.local_tp
                 .initial_max_stream_data_bidi_remote
-                .unwrap_or(1 << 20)
-        } else {
-            self.local_tp.initial_max_stream_data_uni.unwrap_or(1 << 20)
+                .unwrap_or(0)
         }
     }
+}
+
+/// Insert `(offset, data)` into a strictly non-overlapping `BTreeMap<u64, Bytes>`
+/// reassembly map, discarding bytes below `read_cursor` and merging/splitting
+/// overlaps so `read()` never stalls and shorter retransmits never overwrite
+/// longer chunks. Returns `Ok(false)` when `max_chunks` would be exceeded.
+fn insert_reassembly_chunk(
+    chunks: &mut BTreeMap<u64, Bytes>,
+    read_cursor: u64,
+    offset: u64,
+    data: &[u8],
+    max_chunks: usize,
+) -> Result<bool, QuicError> {
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or_else(|| QuicError::Protocol("reassembly offset overflow".to_string()))?;
+    if end <= read_cursor || data.is_empty() {
+        return Ok(true);
+    }
+    let mut cur_start = offset.max(read_cursor);
+    let mut cur_slice = &data[(cur_start - offset) as usize..];
+
+    // Collect existing ranges that overlap `[cur_start, end)`.
+    let mut existing: Vec<(u64, u64)> = Vec::new();
+    if let Some((&prev_start, prev_bytes)) = chunks.range(..=cur_start).next_back() {
+        let prev_end = prev_start.saturating_add(prev_bytes.len() as u64);
+        if prev_end > cur_start {
+            existing.push((prev_start, prev_end));
+        }
+    }
+    for (&next_start, next_bytes) in chunks.range((cur_start + 1)..end) {
+        let next_end = next_start.saturating_add(next_bytes.len() as u64);
+        existing.push((next_start, next_end));
+    }
+
+    // Insert only the uncovered gaps `[cur_start, end) \ existing`.
+    for (ex_start, ex_end) in existing {
+        if cur_start >= end {
+            break;
+        }
+        if ex_start > cur_start {
+            let gap_len = (ex_start - cur_start) as usize;
+            if chunks.len() >= max_chunks {
+                return Ok(false);
+            }
+            chunks.insert(cur_start, Bytes::copy_from_slice(&cur_slice[..gap_len]));
+        }
+        if ex_end > cur_start {
+            let advance = (ex_end.min(end) - cur_start) as usize;
+            cur_start = ex_end.min(end);
+            cur_slice = &cur_slice[advance..];
+        }
+    }
+    if cur_start < end && !cur_slice.is_empty() {
+        if chunks.len() >= max_chunks {
+            return Ok(false);
+        }
+        chunks.insert(cur_start, Bytes::copy_from_slice(cur_slice));
+    }
+    Ok(true)
 }
 
 fn try_short(
@@ -2584,6 +3078,7 @@ mod tests {
     fn reset_at_before_stream_data_opens_the_stream_and_keeps_the_prefix() {
         let mut core = core();
         core.local_tp.initial_max_streams_bidi = Some(10);
+        core.local_max_streams_bidi = 10;
         core.local_tp.initial_max_stream_data_bidi_remote = Some(1024);
         core.local_tp.initial_max_data = Some(1024);
         core.local_max_data = 1024;
@@ -2725,5 +3220,92 @@ mod tests {
         assert!(core.control_frames.iter().any(|frame| {
             matches!(frame, Frame::PathResponse(challenge) if *challenge == [9; 8])
         }));
+    }
+
+    #[test]
+    fn initial_level_rejects_stream_and_handshake_done_frames() {
+        let mut core = core();
+        let stream_frame = frame_bytes(Frame::Stream {
+            stream_id: 1,
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(b"bad"),
+        });
+        assert!(matches!(
+            core.process_frames(Level::Initial, &stream_frame),
+            Err(QuicError::Protocol(_))
+        ));
+        assert!(matches!(
+            core.process_frames(Level::Handshake, &frame_bytes(Frame::HandshakeDone)),
+            Err(QuicError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn undecryptable_short_packet_is_silently_discarded() {
+        let mut core = core();
+        core.spaces[Level::OneRtt as usize].keys = Some(
+            initial_keys_for_version(&[0; 8], Side::Client, crate::wire::packet::VERSION_1)
+                .expect("keys"),
+        );
+        // Garbage short-header datagram must NOT tear down the connection.
+        let spoofed = vec![0x40; 48];
+        let authenticated = core.receive(&spoofed).expect("spoofed packet ignored");
+        assert!(!authenticated);
+        assert!(!core.is_closed());
+    }
+
+    #[test]
+    fn overlapping_and_duplicate_stream_chunks_reassemble_cleanly() {
+        let mut core = core();
+        core.local_tp.initial_max_streams_bidi = Some(10);
+        core.local_max_streams_bidi = 10;
+        core.local_tp.initial_max_stream_data_bidi_remote = Some(1024);
+        core.local_tp.initial_max_data = Some(16);
+        core.local_max_data = 16;
+
+        // Out-of-order chunk at offset 4..10, then overlapping 0..7, then shorter duplicate at 0..2.
+        core.handle_stream(1, 4, false, b"efghij").expect("chunk 1");
+        core.handle_stream(1, 0, false, b"abcdefg")
+            .expect("chunk 2");
+        core.handle_stream(1, 0, false, b"ab").expect("dup chunk");
+        // Connection flow control counted only 10 unique bytes (not 6 + 7 + 2 = 15).
+        assert_eq!(core.recv_data, 10);
+
+        match core.read(1, 32).expect("read") {
+            ReadResult::Data(bytes) => assert_eq!(bytes.as_ref(), b"abcdefghij"),
+            _ => panic!("expected full reassembled payload"),
+        }
+    }
+
+    #[test]
+    fn duplicate_packet_number_is_detected_even_after_eviction() {
+        let mut core = core();
+        for pn in 0..(MAX_RECEIVED_PACKETS as u64 + 5) {
+            assert!(!core.is_duplicate(Level::OneRtt, pn));
+            core.record(Level::OneRtt, pn, false);
+            assert!(core.is_duplicate(Level::OneRtt, pn));
+        }
+        assert!(core.is_duplicate(Level::OneRtt, 0));
+    }
+
+    #[test]
+    fn post_handshake_peer_params_do_not_clobber_max_data() {
+        let mut core = core();
+        core.apply_peer_parameters(TransportParameters {
+            initial_max_data: Some(1000),
+            initial_max_streams_bidi: Some(4),
+            ..TransportParameters::default()
+        });
+        core.send_max_data = 50_000;
+        core.peer_max_bidi = 100;
+        // Applying lower initial values must not regress live flow-control limits.
+        core.apply_peer_parameters(TransportParameters {
+            initial_max_data: Some(1000),
+            initial_max_streams_bidi: Some(4),
+            ..TransportParameters::default()
+        });
+        assert_eq!(core.send_max_data, 50_000);
+        assert_eq!(core.peer_max_bidi, 100);
     }
 }

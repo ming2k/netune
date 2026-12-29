@@ -157,38 +157,62 @@ pub const SIG_RSA_PKCS1_SHA1: u16 = 0x0201;
 /// `ecdsa_sha1` — paired with [`SIG_RSA_PKCS1_SHA1`] in the same tail.
 pub const SIG_ECDSA_SHA1: u16 = 0x0203;
 
+use crate::hello::HelloError;
+
 /// Append a big-endian `u16`.
 pub(crate) fn put_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
 /// Append a big-endian `u24` (three bytes), the TLS handshake length form.
-pub(crate) fn put_u24(out: &mut Vec<u8>, value: u32) {
-    debug_assert!(value <= 0x00ff_ffff, "u24 overflow");
+pub(crate) fn put_u24(out: &mut Vec<u8>, value: usize) -> Result<(), HelloError> {
+    if value > 0x00ff_ffff {
+        return Err(HelloError::HelloTooLarge { len: value });
+    }
     out.push((value >> 16) as u8);
     out.push((value >> 8) as u8);
     out.push(value as u8);
+    Ok(())
 }
 
-/// Append a vector preceded by its `u16` byte length.
-pub(crate) fn put_u16_length_vector(out: &mut Vec<u8>, body: &[u8]) {
-    put_u16(out, body.len() as u16);
+/// Append a vector preceded by its `u16` byte length, refusing overflow rather
+/// than silently truncating (`[INV-TLS-07]`).
+pub(crate) fn put_u16_length_vector(out: &mut Vec<u8>, body: &[u8]) -> Result<(), HelloError> {
+    let len = u16::try_from(body.len()).map_err(|_| HelloError::VectorTooLarge {
+        len: body.len(),
+        max: usize::from(u16::MAX),
+    })?;
+    put_u16(out, len);
     out.extend_from_slice(body);
+    Ok(())
 }
 
-/// Append a vector preceded by its one-byte length.
-pub(crate) fn put_u8_length_vector(out: &mut Vec<u8>, body: &[u8]) {
-    debug_assert!(body.len() <= u8::MAX as usize, "u8 vector overflow");
-    out.push(body.len() as u8);
+/// Append a vector preceded by its one-byte length, refusing overflow rather
+/// than silently truncating (`[INV-TLS-07]`).
+pub(crate) fn put_u8_length_vector(out: &mut Vec<u8>, body: &[u8]) -> Result<(), HelloError> {
+    let len = u8::try_from(body.len()).map_err(|_| HelloError::VectorTooLarge {
+        len: body.len(),
+        max: usize::from(u8::MAX),
+    })?;
+    out.push(len);
     out.extend_from_slice(body);
+    Ok(())
 }
 
 /// Word pairs packed big-endian: the `supported_groups`,
 /// `signature_algorithms` and `signature_algorithms_cert` body shape.
-pub(crate) fn put_word_list(out: &mut Vec<u8>, words: &[u16]) {
-    let mut body = Vec::with_capacity(words.len() * 2);
+pub(crate) fn put_word_list(out: &mut Vec<u8>, words: &[u16]) -> Result<(), HelloError> {
+    let byte_len = words
+        .len()
+        .checked_mul(2)
+        .filter(|&len| len <= usize::from(u16::MAX))
+        .ok_or(HelloError::VectorTooLarge {
+            len: words.len().saturating_mul(2),
+            max: usize::from(u16::MAX),
+        })?;
+    let mut body = Vec::with_capacity(byte_len);
     for &word in words {
         put_u16(&mut body, word);
     }
-    put_u16_length_vector(out, &body);
+    put_u16_length_vector(out, &body)
 }

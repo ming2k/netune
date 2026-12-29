@@ -162,7 +162,14 @@ impl H3Error {
             Self::Qpack(QpackError::DecoderStream) => {
                 crate::proto::code::error_code::QPACK_DECODER_STREAM_ERROR
             }
-            Self::Header(_) | Self::Frame(_) | Self::Http(_) | Self::Capsule(_) => {
+            Self::Frame(FrameError::Settings(_)) => {
+                crate::proto::code::error_code::H3_SETTINGS_ERROR
+            }
+            Self::Frame(FrameError::ReservedFrame(_)) => {
+                crate::proto::code::error_code::H3_FRAME_UNEXPECTED
+            }
+            Self::Frame(_) => crate::proto::code::error_code::H3_FRAME_ERROR,
+            Self::Header(_) | Self::Http(_) | Self::Capsule(_) => {
                 crate::proto::code::error_code::H3_MESSAGE_ERROR
             }
             _ => crate::proto::code::error_code::H3_INTERNAL_ERROR,

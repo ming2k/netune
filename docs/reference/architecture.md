@@ -15,7 +15,7 @@ This reference document defines system boundaries, layering models, and behavior
 ┌───────────────────────────────────┐ ┌───────────────────────────────────┐
 │ netune: Egress Orchestrator       │ │ netune-server: Ingress Orchestrator│
 │  - Redirect & Credential Stripping│ │  - Accept Loop & Admission Control│
-│  - Pool (authority#profile slice) │ │  - Phase Timeouts & Ingress Traces│
+│  - Pool (authority, ConnIdentity) │ │  - Phase Timeouts & Ingress Traces│
 │  - Keep-Alive Stale Replay Safety │ │  - Unified Handler (H1/H2/H3)     │
 │  - WebSocket Client Upgrade       │ │  - ResponseWriter State Machine   │
 │  - QUIC / H3 Client Facade        │ │  - Self-Terminated Ingress TLS    │
@@ -30,9 +30,10 @@ This reference document defines system boundaries, layering models, and behavior
           │                         │                         │
           ▼                         ▼                         ▼
 ┌───────────────────────┐ ┌───────────────────────┐ ┌─────────────────────┐
-│ netune-quic / http3   │ │ netune-ws: RFC 6455   │ │ netune-probe: L2    │
-│  - RFC 9000 / 9221    │ │  - Role Masking Enforc│ │  - Pure Frame Math  │
-│  - RFC 9114 / 9204    │ │  - Bounded Reassembly │ │  - Opt-in Inject    │
+│ netune-quic / http3   │ │ netune-ws / netune-tls│ │ netune-egress       │
+│  - RFC 9000 / 9221    │ │  - RFC 6455 Masking   │ │  - is_public_ip     │
+│  - RFC 9114 / 9204    │ │  - Owned ClientHello  │ │  - Confinement      │
+│  - netune-webtransport│ │  - TLS 1.2/1.3 (opt)  │ │ netune-probe (L2)   │
 └───────────────────────┘ └───────────────────────┘ └─────────────────────┘
 ```
 
@@ -82,14 +83,27 @@ The architectural evolution is governed by the following decisions:
 | [ADR-0034](../adr/0034-quic-consumer-seams.md) | QUIC Consumer Seams | Per-connection socket and congestion factories, keep-alive/idle policy, verified peer certificates (`INV-QUIC-18..22`). |
 | [ADR-0035](../adr/0035-quic-ingress-handshake-observability.md) | QUIC Ingress Handshake Observability | `AcceptError` separates shutdown from failed handshakes; H3 ingress continues and publishes errors (`INV-QUIC-23`, `INV-SERVER-25`). |
 | [ADR-0036](../adr/0036-dplpmtud-probe-state-machine.md) | DPLPMTUD Probe State Machine | Validated path MTU grows only on an ACKed probe; probes carry no application frames (`INV-QUIC-24`). |
+| [ADR-0037](../adr/0037-webtransport-draft17-completion-gate.md) | WebTransport Completion Gate | Explicit gates for reliable reset, teardown, flow control, browser interop and security (`INV-WT-05..06`). |
+| [ADR-0038](../adr/0038-webtransport-external-interoperability.md) | WebTransport External Interop | Role-correct server CID, extended CONNECT framing, and dual draft-16/draft-17 SETTINGS (`INV-QUIC-25`, `INV-H3-15`, `INV-WT-07`). |
+| [ADR-0039](../adr/0039-webtransport-request-admission.md) | WebTransport Request Admission | Origin policy, client URI/status checks, extension session-ID validation, terminal teardown (`INV-WT-08..10`). |
+| [ADR-0040](../adr/0040-egress-handshakes-share-a-bound.md) | Shared Egress Handshake Bound | 10 s default bound across proxy, TLS, H2 preface, WS upgrade, and SOCKS5 UDP (`INV-TRANSPORT-05`). |
 | [ADR-0041](../adr/0041-diagnostic-spine-side-table.md) | Diagnostic Spine | Failure narration is a bounded side table on the trace; stable codes; evidence survives `Observation::Off` (`INV-DIAG-01..02`, `INV-DIAG-05..06`). |
 | [ADR-0042](../adr/0042-trace-identity-and-sink-context.md) | Trace Identity & Sink Context | Per-exchange correlation across directions, sink v2 carries the envelope; listener events share the control scope (`INV-DIAG-03..04`, `INV-DIAG-07`). |
+| [ADR-0043](../adr/0043-consumer-seams-for-alpn-quic-authority-and-head-only-http.md) | Consumer Seams | Raw ALPN exposure, QUIC authority resolution with confinement, and head-only HTTP/1.1 serialization. |
+| [ADR-0044](../adr/0044-test-architecture-nextest-and-tiered-entry-points.md) | Test Architecture & Nextest | Nextest owns execution, `test-support` is dev-only, and root harness exposes single integration/e2e entry points (`INV-TEST-01..04`). |
+| [ADR-0045](../adr/0045-owned-egress-tls-engine.md) | Owned Egress TLS Engine | `netune-tls` owns byte-exact ClientHello and TLS 1.2/1.3 state machine over `aws-lc` (`INV-TLS-04..09`). |
+| [ADR-0046](../adr/0046-h2-regular-header-order-policy.md) | H2 Regular-Header Order Policy | Per-request `RegularHeaderOrder` policy with seeded Go map rotation (`INV-CUSTOM-21..22`). |
+| [ADR-0047](../adr/0047-antigravity-cli-dual-identity.md) | Antigravity CLI Dual Identity | Splits unary (`http/1.1`) and stream (`h2, http/1.1`) profiles (`INV-TLS-10`). |
+| [ADR-0048](../adr/0048-declarative-clienthello-blueprints.md) | Declarative ClientHello Blueprints | Deterministic ClientHello materialization with GREASE, permutation, and certificate compression (`INV-TLS-11`). |
+| [ADR-0049](../adr/0049-in-workspace-fuzzing-and-differential-webtransport-gate.md) | In-Workspace Fuzzing & WT Gate | Mandatory in-workspace `tests/fuzz.rs` targets and pure-Rust WT differential gate (`INV-TEST-05..06`, `ARCH-014`). |
 | [ADR-0050](../adr/0050-request-level-exchange-seam-and-mock-transport.md) | Request-Level Exchange Seam | `Client` holds `Arc<dyn RoundTrip>`; `Wire` and `mock::Mock` share `Body`, decoding, redirects, and trace derivation (`INV-EXCHANGE-01..02`). |
 | [ADR-0051](../adr/0051-attempt-evidence-is-neutral-socket-level-and-always-reachable.md) | Neutral, Socket-Level Trace Evidence | Consumer-neutral trace vocabulary; socket tap beneath TLS; `Body::trace()` preserved across every terminal state (`INV-TRACE-10..12`). |
 | [ADR-0052](../adr/0052-replay-and-exchange-bounds.md) | Replay & Exchange Bounds | Stale-socket replay gated by `Request::is_replay_safe` and peer refusals; exchange timeouts return attempt evidence (`INV-TRANSPORT-06..08`). |
 | [ADR-0053](../adr/0053-unified-multiplexed-protocols-and-pool-governance.md) | Unified Multiplexed Protocols & Pool | `HttpProtocol` unifies HTTP/1.1, HTTP/2 (`H2ClientSession`), and HTTP/3 (`H3Session`) behind `RoundTrip`; removes `H2Client`; adds pool governance and `netune-tls` fuzzing (`INV-EXCHANGE-03`, `INV-TRANSPORT-09..10`, `INV-TEST-06`). |
 | [ADR-0054](../adr/0054-audited-tls-default-and-owned-fingerprint-opt-in.md) | Audited TLS Default & Owned Fingerprint Opt-In | Plain TLS targets use rustls + platform verifier; a profile or `netune-tls` selects the owned engine; no silent downgrade; engine choice remains pool identity (`INV-TLS-04`, `INV-TLS-12`). |
 | [ADR-0055](../adr/0055-http1-full-duplex-and-split-transport.md) | HTTP/1.1 Full-Duplex & Split Transport | H1 response head/body are readable during upload; early responses cancel the upload; half-written connections are never pooled; interim 1xx heads are skipped (`INV-TRANSPORT-11..13`). |
+| [ADR-0056](../adr/0056-transport-reachability-pool-flush-and-ws-session-liveness.md) | Reachability, Pool Flush & WS Liveness | Typed `NetError::is_unreachable()`, explicit `Pool::clear()`, `ws://`/`wss://`, and cancel-safe `WsSession` (`INV-TRANSPORT-14..15`, `INV-WS-09`). |
+| [ADR-0057](../adr/0057-peer-stream-resets-and-connection-specific-fields.md) | Peer Stream Resets & Hop Headers | Typed `NetError::StreamReset` (caller-retryable, never replayed) and connection-specific header stripping on H2/H3 (`INV-TRANSPORT-16..17`). |
 | [ADR-0058](../adr/0058-ingress-dispatch.md) | Shared Ingress Dispatch | One handler span, cumulative body accounting and an absolute request body deadline per exchange (`INV-SERVER-26..27`). |
 | [ADR-0059](../adr/0059-ingress-exchange-lifecycle.md) | Ingress Exchange Lifetime | Listener limits, stable connection identity and per-request outcomes independent of trace retention (`INV-SERVER-28..29`). |
 

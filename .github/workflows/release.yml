@@ -7,7 +7,7 @@ name: Release
 #   netune = { git = "https://github.com/ming2k/netune", tag = "v0.1.0" }
 #
 # No registry account, token, or upload participates in making a release.
-# See docs/dev/release-and-versioning.md.
+# See docs/dev/guides/release-and-versioning.md.
 
 on:
   push:
@@ -74,7 +74,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Generate CycloneDX SBOM for release tag
         run: |
-          cargo install cargo-cyclonedx --locked
+          cargo install cargo-cyclonedx --version 0.5.7 --locked
           cargo cyclonedx --format json --all --override-filename "netune-${{ needs.verify.outputs.tag }}-sbom"
       - name: Assemble the release body from CHANGELOG.md
         run: |
@@ -98,6 +98,9 @@ jobs:
             echo "| :--- | :--- |"
             workspace="$(awk '/^\[workspace\.package\]/{seen=1} seen && /^version *=/{gsub(/[" ]/,"",$3); print $3; exit}' Cargo.toml)"
             for manifest in crates/*/Cargo.toml; do
+              if grep -q '^publish *= *false' "$manifest"; then
+                continue
+              fi
               name="$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$manifest" | head -1)"
               member_version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$manifest" | head -1)"
               printf '| `%s` | %s |\n' "$name" "${member_version:-$workspace}"

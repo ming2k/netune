@@ -1,36 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! End-to-end: owned async endpoint against the owned server core.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use netune_quic::owned::{AcceptError, ClientConfigOwned, Endpoint, ServerConfigOwned};
 use netune_quic::wire::transport_parameters::TransportParameters;
-
-use crate::common::tls::AcceptAnyCert;
+use netune_quic::{AcceptError, ClientConfig, Endpoint, ServerConfig};
 
 fn server_tls_with_cert() -> (
     Arc<rustls::ServerConfig>,
     rustls::pki_types::CertificateDer<'static>,
 ) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let leaf = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
-    let cert_chain = vec![leaf.clone()];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("cert");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    (Arc::new(tls), leaf)
+    let identity = test_support::tls::identity(&["localhost"], &[b"h3"]);
+    (identity.server, identity.certificate)
 }
 
 fn server_tls() -> Arc<rustls::ServerConfig> {
@@ -40,29 +23,11 @@ fn server_tls() -> Arc<rustls::ServerConfig> {
 fn verified_client_tls(
     cert: rustls::pki_types::CertificateDer<'static>,
 ) -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert).expect("root");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    Arc::new(config)
+    test_support::tls::verified_client_config(cert, &[b"h3"])
 }
 
 fn client_tls() -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    config.enable_early_data = true;
-    Arc::new(config)
+    test_support::tls::dangerous_client_config(&[b"h3"], true)
 }
 
 fn client_tls_with_alpn(alpn: &[u8]) -> Arc<rustls::ClientConfig> {
@@ -88,7 +53,7 @@ fn transport() -> TransportParameters {
 async fn owned_server_exchanges_a_bidi_stream_with_owned_client() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: true,
@@ -115,7 +80,7 @@ async fn owned_server_exchanges_a_bidi_stream_with_owned_client() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -147,7 +112,7 @@ async fn owned_server_speaks_quic_v2_with_owned_client() {
 
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: true,
@@ -173,7 +138,7 @@ async fn owned_server_speaks_quic_v2_with_owned_client() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![VERSION_2],
@@ -202,7 +167,7 @@ async fn owned_server_speaks_quic_v2_with_owned_client() {
 async fn empty_stream_fin_is_delivered() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: true,
@@ -228,7 +193,7 @@ async fn empty_stream_fin_is_delivered() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -250,7 +215,7 @@ async fn empty_stream_fin_is_delivered() {
 async fn resumed_session_sends_early_data() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: true,
@@ -283,13 +248,13 @@ async fn resumed_session_sends_early_data() {
         }
     });
     let client_endpoint = Endpoint::client().await.expect("client endpoint");
-    let cache = std::sync::Arc::new(netune_quic::owned::SessionCache::new());
+    let cache = std::sync::Arc::new(netune_quic::SessionCache::new());
     let tls = client_tls();
     let first = client_endpoint
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: tls.clone(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -310,7 +275,7 @@ async fn resumed_session_sends_early_data() {
         .connect_early(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls,
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -483,7 +448,7 @@ fn connector() -> QuicConnector {
 async fn a_connector_factory_creates_one_socket_after_confinement() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -550,7 +515,7 @@ async fn a_refused_target_never_invokes_the_socket_factory() {
         .connect_early("127.0.0.1:9".parse().expect("address"), "localhost", None)
         .await
         .expect_err("loopback is refused");
-    assert!(matches!(error, QuicError::Connect(_)));
+    assert!(matches!(error, QuicError::Confinement(_)));
     assert_eq!(factory.calls.load(Ordering::Relaxed), 0);
 }
 
@@ -560,7 +525,7 @@ async fn an_obfuscated_socket_carries_a_session_in_both_directions() {
     let server_socket = Arc::new(RecordingSocket::new(server_udp, 0x5a));
     let server = Endpoint::server_with_socket(
         server_socket.clone(),
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -590,7 +555,7 @@ async fn an_obfuscated_socket_carries_a_session_in_both_directions() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -639,7 +604,7 @@ async fn many_streams_never_produce_an_oversized_datagram() {
     let server_socket = Arc::new(RecordingSocket::new(server_udp, 0));
     let server = Endpoint::server_with_socket(
         server_socket.clone(),
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -676,7 +641,7 @@ async fn many_streams_never_produce_an_oversized_datagram() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -728,7 +693,7 @@ async fn a_zero_keep_alive_is_rejected_before_any_socket_is_created() {
 async fn a_factory_is_invoked_once_for_each_connection() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -764,7 +729,7 @@ async fn peer_certificates_are_post_verification() {
     let (tls, cert) = server_tls_with_cert();
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls,
             transport: transport(),
             retry: false,
@@ -785,7 +750,7 @@ async fn peer_certificates_are_post_verification() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: verified_client_tls(cert),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -813,7 +778,7 @@ async fn an_untrusted_certificate_never_yields_a_connection() {
     let (_, wrong_cert) = server_tls_with_cert();
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls,
             transport: transport(),
             retry: false,
@@ -829,7 +794,7 @@ async fn an_untrusted_certificate_never_yields_a_connection() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: verified_client_tls(wrong_cert),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -859,7 +824,7 @@ async fn closing_an_endpoint_wakes_a_handshake_wait() {
         .connect_early(
             sink.local_addr().expect("sink address"),
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -907,7 +872,7 @@ async fn closing_an_endpoint_wakes_accept() {
 async fn dropping_the_listener_keeps_an_accepted_connection_alive() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -933,7 +898,7 @@ async fn dropping_the_listener_keeps_an_accepted_connection_alive() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -962,7 +927,7 @@ async fn dropping_the_listener_keeps_an_accepted_connection_alive() {
 async fn a_failed_handshake_is_observed_and_accept_continues() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -980,7 +945,7 @@ async fn a_failed_handshake_is_observed_and_accept_continues() {
             .connect(
                 addr,
                 "localhost",
-                ClientConfigOwned {
+                ClientConfig {
                     tls: client_tls_with_alpn(b"not-h3"),
                     transport: transport(),
                     versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -1009,7 +974,7 @@ async fn a_failed_handshake_is_observed_and_accept_continues() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -1035,7 +1000,7 @@ async fn a_failed_handshake_is_observed_and_accept_continues() {
 async fn soak_echoes_many_streams_under_keepalive() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,
@@ -1066,7 +1031,7 @@ async fn soak_echoes_many_streams_under_keepalive() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport(),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -1106,7 +1071,7 @@ fn transport_with_mtu(mtu: u16) -> TransportParameters {
     transport
 }
 
-async fn wait_for_path_mtu(connection: &netune_quic::owned::Connection, minimum: usize) -> usize {
+async fn wait_for_path_mtu(connection: &netune_quic::Connection, minimum: usize) -> usize {
     for _ in 0..100 {
         let mtu = connection.path_mtu();
         if mtu >= minimum {
@@ -1121,7 +1086,7 @@ async fn wait_for_path_mtu(connection: &netune_quic::owned::Connection, minimum:
 async fn dplpmtud_validates_a_larger_loopback_path() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport_with_mtu(1500),
             retry: false,
@@ -1143,7 +1108,7 @@ async fn dplpmtud_validates_a_larger_loopback_path() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport_with_mtu(1500),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -1174,7 +1139,7 @@ async fn dplpmtud_validates_a_larger_loopback_path() {
 async fn dplpmtud_never_exceeds_the_advertised_ceiling() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport_with_mtu(1280),
             retry: false,
@@ -1196,7 +1161,7 @@ async fn dplpmtud_never_exceeds_the_advertised_ceiling() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport_with_mtu(1280),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -1224,7 +1189,7 @@ async fn dplpmtud_can_be_disabled_by_the_consumer() {
     // floor must leave it there.
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport_with_mtu(1500),
             retry: false,
@@ -1302,7 +1267,7 @@ impl QuicUdpSocket for BlackholeSocket {
 async fn dplpmtud_does_not_validate_a_black_holed_size() {
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport_with_mtu(1500),
             retry: false,
@@ -1331,7 +1296,7 @@ async fn dplpmtud_does_not_validate_a_black_holed_size() {
         .connect(
             addr,
             "localhost",
-            ClientConfigOwned {
+            ClientConfig {
                 tls: client_tls(),
                 transport: transport_with_mtu(1500),
                 versions: vec![netune_quic::wire::packet::VERSION_1],
@@ -1362,7 +1327,7 @@ async fn server_addresses_a_client_with_a_zero_length_source_cid() {
 
     let server = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: server_tls(),
             transport: transport(),
             retry: false,

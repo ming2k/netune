@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 #![cfg(feature = "http3")]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! HTTP/3 ingress over a real QUIC handshake, with a netune HTTP/3 client.
 
 use std::sync::Arc;
@@ -17,35 +15,12 @@ use netune_server::{
     ServerConfig,
 };
 
-use crate::common::tls::AcceptAnyCert;
-
 fn server_tls() -> Arc<rustls::ServerConfig> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
-    let cert_chain = vec![rustls::pki_types::CertificateDer::from(
-        cert.cert.der().to_vec(),
-    )];
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.signing_key.serialize_der(),
-    ));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Arc::new(
-        rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, key)
-            .expect("cert"),
-    )
+    test_support::tls::identity(&["localhost"], &[]).server
 }
 
 fn client_crypto() -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth()
+    (*test_support::tls::dangerous_client_config(&[], false)).clone()
 }
 
 struct Echo;
@@ -270,7 +245,7 @@ async fn h3_ingress_serves_over_a_custom_socket_stack() {
         server_tls(),
         H3SettingsProfile::default(),
         Arc::new(Echo),
-        netune_quic::owned::ServerOptions {
+        netune_quic::ServerOptions {
             keep_alive: Some(Duration::from_millis(100)),
             congestion_factory: None,
         },

@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+See [Migrating to 0.3.0](docs/reference/migration-0.3.0.md) for the full list of
+breaking changes and migration steps.
+
+### Added
+
+- `netune-trace`: `Alpn::H3`, `TraceCollector::peek_snapshot`/`finish`,
+  `DiagnosticTable::map_records`, `TapLog::sink_dropped`, and
+  `TraceSummary::sink_dropped`.
+- `netune-quic`: typed `QuicError::Confinement(ConfinementRefused)` mapped to
+  `NET-E-EGRESS-SECURITY`, plus dedicated `VarIntError` shared with `netune-http3`.
+- `netune-tls`: `Established.resumed` / `OwnedTlsStream::resumed()`, volatile
+  key zeroization across TLS 1.2/1.3 cipher/handshake/stream drop paths, and
+  constant-time TLS 1.2 CBC padding/MAC verification.
+- `netune`: `ClientBuilder::accept_encoding_gzip` and
+  `ClientBuilder::proxy_handshake_timeout`, `Pool::evict_http2` / `evict_http3`,
+  multi-member gzip decoding, and `SegmentingIo::apply_policy`.
+- `netune-server`: `ServerConfig::with_keep_alive`, `with_trace_capacity`, and
+  `with_max_pending_h3_heads`; panic containment for streaming response chunks
+  and panicking future drops across HTTP/1.1, HTTP/2, and HTTP/3.
+
+### Changed
+
+- Flattened `netune_quic::owned::*` into the `netune_quic` crate root and
+  renamed `ClientConfigOwned`/`ServerConfigOwned` to `ClientConfig`/`ServerConfig`.
+- Unified `netune-http2` request opening into `H2RequestHead`, removed dead
+  `HuffmanCode`, and enforced RFC 9113 §8.5 `CONNECT` pseudo-header validation
+  on both client and server roles.
+- Made `netune_ws::FrameEncoder::encode` return `Result<(), WsError>`, marked
+  `WsError` `#[non_exhaustive]`, removed dead `WsError::InvalidUtf8`, and
+  narrowed internal WebSocket helpers.
+- Removed dead `netune_trace::forge` (`ClientHelloForge`, `RawExtension`) and
+  duplicate `netune_diagnostics::JsonLinesSink::with_policy` /
+  `netune_http3::varint`.
+- Collapsed `netune::IdleConnection` into a struct with unified `Pool::put`,
+  made `netune::Decoder` opaque, removed `WsStream::outstanding_ping_matches()`
+  and `#[cfg(not(feature = "ws"))]` `()` client stubs, and narrowed
+  `netune_server::body::AsyncIo` to `pub(crate)`.
+- Tightened workspace dependency edges (`netune-tls` has zero workspace
+  production dependencies; `netune-quic` dropped unused `netune-io`;
+  orchestrators dropped unused `netune-diagnostics`), unified test TLS/network
+  fixtures in `test-support`, and replaced the tautological CI `zero_cost`
+  instruction gate with deterministic Callgrind `hard_limits`.
+
+### Fixed
+
+- `netune-quic`: dropping an `Endpoint` listener no longer aborts live accepted
+  connections, and `SendStream::finish()` / `Connection::send_datagram()` flush
+  queued packets before returning so immediate drops do not lose final flights.
+- `netune`: prevented global in-flight permit starvation in `Pool`, bounded
+  pre-head stale replays (`MAX_STALE_REPLAYS = 2`), excluded `TimedOut` from
+  stale-socket classification, failed closed when TLS ALPN negotiates `h2`
+  under `Http2Mode::Off`, fast-pathed buffered HTTP/1.1 requests without
+  splitting/spawning, omitted `Content-Length: 0` on `GET`/`HEAD`/`DELETE`,
+  deferred `response_head_timeout` until streaming upload completion, enforced
+  confinement on SOCKS5 UDP relay peers, preserved coalesced bytes after proxy
+  tunnels, fixed case-insensitive URL/origin/redirect handling, and removed raw
+  `unsafe` `dup`/`setsockopt` calls in `tcp_info.rs` and `socket.rs`.
+- `netune-server`: rejected TLS ALPN protocols not offered in `protocols`,
+  rejected duplicate/malformed `Host` headers on HTTP/1.0 as well as HTTP/1.1,
+  preserved valid `content-length` on HTTP/2 and HTTP/3 responses, added
+  shutdown-aware backoff on non-transient `accept(2)` errors, and avoided
+  blocking DNS resolution in `H3Server::bind`.
+- `netune-trace`: validated `EventLog`, `DiagnosticTable`, and `TraceSnapshot`
+  invariants during serde deserialization.
+
 ## [0.2.1] - 2026-12-24
 
 ### Changed
@@ -1238,7 +1305,7 @@ Release pipeline validation tag (`0.0.x` RC line).
   silently ignoring the request. This is what a transparent proxy needs so its
   own outbound connections are not captured by its own routing rules.
 - **Datagram transport: `DatagramConnector`, `DatagramTransport`, `UdpConnector`
-  and `Socks5DatagramConnector`** ([ADR-0008](../docs/adr/0008-datagram-transport-and-socks5-udp-association.md)).
+  and `Socks5DatagramConnector`** ([ADR-0008](docs/adr/0008-datagram-transport-and-socks5-udp-association.md)).
   netune can now open and drive UDP sockets for the first time. Sessions are
   **connected to one peer**, decided when the session opens, so
   `EgressConfinement` remains a precondition of opening a socket

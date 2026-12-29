@@ -9,15 +9,13 @@
 //! report against a dependency. The oracle direction — `hyper` as the peer — stays in the
 //! codec's differential suite, where the oracle is already a dev-dependency.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use netune_http2::client::H2ClientConnection;
+use netune_http2::client::{H2ClientConnection, H2RequestHead};
 use netune_http2::server::{
-    H2Body, H2Handler, H2Request, H2Response, ResponseFuture, ServerSession, ServerSessionConfig,
+    H2Handler, H2Request, H2Response, ResponseFuture, ServerSession, ServerSessionConfig,
     SessionEnd,
 };
 use netune_http2::{H2Fingerprint, LocalSettings};
@@ -342,9 +340,6 @@ fn the_advertised_settings_are_the_ones_the_peer_is_told() {
     );
 }
 
-#[allow(dead_code)]
-fn unused(_: H2Body) {}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_protocol_error_ends_the_connection_with_a_goaway() {
     // RFC 9113 §6.8: a peer that is told nothing keeps waiting on streams it believes are open,
@@ -499,14 +494,9 @@ async fn a_paused_upload_does_not_block_another_stream_or_lose_credit() {
     let (sender, first, mut reader) = session
         .open_request(
             None,
-            "POST",
-            "probe.test",
-            "http",
-            "/paused",
-            &[],
+            H2RequestHead::<&str>::new("POST", "probe.test", "http", "/paused", profile),
             None,
             true,
-            profile,
         )
         .await
         .expect("upload");
@@ -520,14 +510,9 @@ async fn a_paused_upload_does_not_block_another_stream_or_lose_credit() {
     let (_, second, _second_reader) = session
         .open_request(
             None,
-            "GET",
-            "probe.test",
-            "http",
-            "/fast",
-            &[],
+            H2RequestHead::<&str>::new("GET", "probe.test", "http", "/fast", profile),
             None,
             false,
-            profile,
         )
         .await
         .expect("sibling");

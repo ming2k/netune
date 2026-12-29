@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "An owned, observable, intervention-capable network stack: DNS/TCP/TLS transport with a syscall tap, proxies, connection pool, and fault injection"
-repository = "https://github.com/ming2k/netune"
+repository.workspace = true
 license.workspace = true
 readme.workspace = true
 keywords = ["http", "tls", "network", "proxy", "observability"]
@@ -46,30 +46,24 @@ libc = { workspace = true }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 tokio-rustls = { workspace = true }
-netune-egress = { path = "../netune-egress", version = "0.2.1" }
-netune-http1 = { path = "../netune-http1", version = "0.2.1" }
-netune-http2 = { path = "../netune-http2", version = "0.2.1", optional = true }
-netune-http3 = { path = "../netune-http3", version = "0.2.1", optional = true }
-netune-io = { path = "../netune-io", version = "0.2.1" }
-netune-quic = { path = "../netune-quic", version = "0.2.1", optional = true }
-netune-trace = { path = "../netune-trace", version = "0.2.1" }
-netune-ws = { path = "../netune-ws", version = "0.2.1", optional = true }
-netune-tls = { path = "../netune-tls", version = "0.2.1" }
+netune-egress = { path = "../netune-egress", version = "0.3.0" }
+netune-http1 = { path = "../netune-http1", version = "0.3.0" }
+netune-http2 = { path = "../netune-http2", version = "0.3.0", optional = true }
+netune-http3 = { path = "../netune-http3", version = "0.3.0", optional = true }
+netune-io = { path = "../netune-io", version = "0.3.0" }
+netune-quic = { path = "../netune-quic", version = "0.3.0", optional = true }
+netune-trace = { path = "../netune-trace", version = "0.3.0" }
+netune-ws = { path = "../netune-ws", version = "0.3.0", optional = true }
+netune-tls = { path = "../netune-tls", version = "0.3.0" }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "io-util", "time", "sync", "rt"] }
 
 [dev-dependencies]
-netune-diagnostics = { path = "../netune-diagnostics", version = "0.2.1" }
-base64 = { workspace = true }
-# The documentation examples are compiled and run by `tests/doc_examples.rs`,
+netune-diagnostics = { path = "../netune-diagnostics", version = "0.3.0" }
+# The documentation examples are compiled and run by `src/doc_examples.rs`,
 # so a guide that drifts from the API fails CI. `netune-ws` is named here
-# because one guide imports `CloseCode` directly.
-netune-ws = { path = "../netune-ws", version = "0.2.1" }
-brotli = { workspace = true }
-flate2 = { workspace = true }
-http = { workspace = true }
-netune-trace = { path = "../netune-trace", version = "0.2.1" }
-rcgen = { workspace = true }
+# because the WebSocket guide imports `CloseCode` directly.
+netune-ws = { path = "../netune-ws", version = "0.3.0" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 # Keep in lockstep with the gungraun-runner version installed in CI; the
 # runner and the benchmark harness speak one protocol.

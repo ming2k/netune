@@ -17,10 +17,7 @@ use tokio::io::AsyncRead;
 
 use crate::error::HttpError;
 use crate::head::{BodyKind, IncomingResponse};
-use crate::stream::{Stream, framing_headers};
-
-/// Bounds on what a peer may make us allocate or scan.
-pub use crate::stream::Limits;
+use crate::stream::{Limits, Stream, TransferEncoding, framing_headers};
 
 /// Decodes one HTTP/1.x response from `io`.
 #[derive(Debug)]
@@ -84,6 +81,9 @@ impl<R: AsyncRead + Unpin> Http1Reader<R> {
             let code = parts
                 .next()
                 .ok_or(HttpError::Protocol("status line has no status code"))?;
+            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpError::Protocol("invalid status code"));
+            }
             let status = code
                 .parse::<u16>()
                 .ok()
@@ -118,21 +118,29 @@ impl<R: AsyncRead + Unpin> Http1Reader<R> {
         {
             return Ok(BodyKind::Empty);
         }
-        let (chunked, length) = framing_headers(headers)?;
-        if chunked {
-            if length.is_some() {
-                // RFC 9112 §6.1 lets transfer-encoding win, but a message with
-                // both is the classic smuggling shape: refuse it.
-                return Err(HttpError::Protocol(
-                    "both transfer-encoding and content-length",
-                ));
-            }
-            return Ok(BodyKind::Chunked);
+        let (te, length) = framing_headers(headers)?;
+        if te != TransferEncoding::None && length.is_some() {
+            // RFC 9112 §6.3 lets transfer-encoding win, but a message with
+            // both is the classic smuggling shape: refuse it.
+            return Err(HttpError::Protocol(
+                "both transfer-encoding and content-length",
+            ));
         }
-        if let Some(length) = length {
-            return Ok(BodyKind::Length(length));
+        match te {
+            TransferEncoding::Chunked | TransferEncoding::OtherThenChunked => Ok(BodyKind::Chunked),
+            // RFC 9112 §6.3: when Transfer-Encoding is present in a response and
+            // `chunked` is not the final coding, the body is close-delimited.
+            TransferEncoding::NotChunkedFinal => Ok(BodyKind::UntilClose),
+            TransferEncoding::None => match length {
+                Some(length) => Ok(BodyKind::Length(length)),
+                None => Ok(BodyKind::UntilClose),
+            },
         }
-        Ok(BodyKind::UntilClose)
+    }
+
+    /// Take decoded trailing fields once the body ends.
+    pub fn take_trailers(&mut self) -> Option<HeaderMap> {
+        self.io.trailers.take()
     }
 
     /// Read the next body bytes, or `None` at the end of the body.

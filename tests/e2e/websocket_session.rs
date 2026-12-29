@@ -1,6 +1,4 @@
 #![cfg(feature = "ws")]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +46,7 @@ async fn serve_scripted(listener: TcpListener, script: Vec<ServerCmd>) {
         match cmd {
             ServerCmd::Send(frame) => {
                 let mut out = BytesMut::new();
-                FrameEncoder::encode(&frame, None, &mut out);
+                FrameEncoder::encode(&frame, None, &mut out).expect("encode frame");
                 socket.write_all(&out).await.expect("write frame");
                 socket.flush().await.expect("flush frame");
             }
@@ -645,7 +643,8 @@ async fn inv_ws_09_session_survives_multiple_ping_pong_cycles_and_interleaved_se
                             "session heartbeat pings must carry a non-empty probe payload"
                         );
                         write_buf.clear();
-                        FrameEncoder::encode(&Frame::pong(frame.payload), None, &mut write_buf);
+                        FrameEncoder::encode(&Frame::pong(frame.payload), None, &mut write_buf)
+                            .expect("encode pong");
                         socket.write_all(&write_buf).await.expect("pong");
                     }
                     Opcode::Text => {
@@ -656,7 +655,8 @@ async fn inv_ws_09_session_survives_multiple_ping_pong_cycles_and_interleaved_se
                             &Frame::text(Bytes::from(reply)),
                             None,
                             &mut write_buf,
-                        );
+                        )
+                        .expect("encode text");
                         socket.write_all(&write_buf).await.expect("text reply");
                     }
                     Opcode::Close => return (pings_seen, texts_seen),

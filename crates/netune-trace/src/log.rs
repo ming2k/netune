@@ -39,6 +39,7 @@ pub struct EncodedEvent {
 /// [`crate::TraceCollector`] / [`crate::Ring`], which read the clock once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawEventLog"))]
 pub struct EventLog {
     /// Maximum number of events retained.
     capacity: usize,
@@ -56,6 +57,54 @@ pub struct EventLog {
     len: usize,
     /// Events evicted because the ring was full.
     dropped: u32,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RawEventLog {
+    capacity: usize,
+    base_ns: u64,
+    last_ns: u64,
+    buf: Vec<EncodedEvent>,
+    head: usize,
+    len: usize,
+    dropped: u32,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawEventLog> for EventLog {
+    type Error = &'static str;
+
+    fn try_from(raw: RawEventLog) -> Result<Self, Self::Error> {
+        if raw.capacity == 0 {
+            return Err("EventLog capacity must be greater than 0");
+        }
+        if raw.buf.len() > raw.capacity {
+            return Err("EventLog buffer length exceeds capacity");
+        }
+        if raw.len > raw.buf.len() {
+            return Err("EventLog len exceeds buffer length");
+        }
+        if raw.buf.is_empty() {
+            if raw.head != 0 {
+                return Err("EventLog head must be 0 when buffer is empty");
+            }
+        } else if raw.head >= raw.buf.len() {
+            return Err("EventLog head out of bounds");
+        }
+        if raw.buf.len() < raw.capacity && (raw.head != 0 || raw.len != raw.buf.len()) {
+            return Err("EventLog partially filled buffer has invalid head or len");
+        }
+        Ok(Self {
+            capacity: raw.capacity,
+            base_ns: raw.base_ns,
+            last_ns: raw.last_ns,
+            buf: raw.buf,
+            head: raw.head,
+            len: raw.len,
+            dropped: raw.dropped,
+        })
+    }
 }
 
 impl EventLog {

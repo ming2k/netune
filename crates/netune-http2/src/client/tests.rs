@@ -594,14 +594,9 @@ async fn session_multiplexes_interleaved_concurrent_streams() {
     let (sender1, head1, mut reader1) = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/1",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/1", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .expect("open 1");
@@ -609,14 +604,9 @@ async fn session_multiplexes_interleaved_concurrent_streams() {
     let (sender2, head2, mut reader2) = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/2",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/2", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .expect("open 2");
@@ -713,14 +703,9 @@ async fn session_answers_idle_ping_and_settings_then_stops_on_goaway() {
     let err = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .err()
@@ -786,28 +771,18 @@ async fn session_goaway_keeps_lower_stream_alive_and_fails_higher_stream() {
     let (_, h1, mut r1) = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/1",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/1", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .expect("open 1");
     let (_, h2, _r2) = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/2",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/2", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .expect("open 2");
@@ -944,14 +919,9 @@ async fn session_early_body_drop_sends_cancel_drains_credit_and_reuses_connectio
     let (_, h1, mut r1) = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/abort",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/abort", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .expect("open 1");
@@ -966,14 +936,9 @@ async fn session_early_body_drop_sends_cancel_drains_credit_and_reuses_connectio
     let (_, h2, mut r2) = session
         .open_request(
             None,
-            "GET",
-            "example.com",
-            "https",
-            "/next",
-            &[],
+            H2RequestHead::new("GET", "example.com", "https", "/next", &profile),
             None,
             false,
-            &profile,
         )
         .await
         .expect("open 2");
@@ -1097,14 +1062,9 @@ async fn session_streams_request_body_across_peer_flow_control_window_and_respec
     let (sender, head, mut reader) = session
         .open_request(
             Some(permit),
-            "POST",
-            "example.com",
-            "https",
-            "/upload",
-            &[],
+            H2RequestHead::new("POST", "example.com", "https", "/upload", &profile),
             None,
             true,
-            &profile,
         )
         .await
         .expect("open upload");
@@ -1179,14 +1139,9 @@ async fn reset_first_of_two(code: u32) -> (H2Error, u16, H2ClientSession) {
             session
                 .open_request(
                     None,
-                    "GET",
-                    "example.com",
-                    "https",
-                    path,
-                    &[],
+                    H2RequestHead::new("GET", "example.com", "https", path, &profile),
                     None,
                     false,
-                    &profile,
                 )
                 .await
                 .expect("open")
@@ -1230,5 +1185,368 @@ async fn any_other_reset_leaves_the_session_usable() {
     assert!(
         session.is_usable(),
         "a stream-scoped reset keeps the connection"
+    );
+}
+
+#[test]
+fn split_response_rejects_missing_invalid_duplicate_status_and_bad_pseudos() {
+    // Missing :status must return Err, never status 0.
+    assert!(split_response(vec![("content-type".into(), "text/plain".into())]).is_err());
+    // Invalid :status values.
+    for bad in ["", "0", "99", "1000", "abc", "20a"] {
+        assert!(
+            split_response(vec![(":status".into(), bad.into())]).is_err(),
+            ":status={bad:?} must fail"
+        );
+    }
+    // Duplicate :status.
+    assert!(
+        split_response(vec![
+            (":status".into(), "200".into()),
+            (":status".into(), "201".into()),
+        ])
+        .is_err()
+    );
+    // Unexpected pseudo-header in response.
+    assert!(
+        split_response(vec![
+            (":status".into(), "200".into()),
+            (":method".into(), "GET".into()),
+        ])
+        .is_err()
+    );
+    // Pseudo-header after regular header.
+    assert!(
+        split_response(vec![
+            ("content-type".into(), "text/plain".into()),
+            (":status".into(), "200".into()),
+        ])
+        .is_err()
+    );
+    // Valid response succeeds.
+    let (status, headers) = split_response(vec![
+        (":status".into(), "204".into()),
+        ("x-ok".into(), "1".into()),
+    ])
+    .expect("valid response");
+    assert_eq!(status, 204);
+    assert_eq!(headers, vec![("x-ok".to_owned(), "1".to_owned())]);
+}
+
+#[tokio::test]
+async fn client_connection_skips_1xx_and_rejects_excessive_1xx_responses() {
+    // 1. Two 1xx interim responses followed by final 200 succeed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_MAX_CONCURRENT_STREAMS, 16)]).await;
+        let Frame::Headers { stream_id, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected request HEADERS");
+        };
+        let mut enc = HpackEncoder::new();
+        for status in ["100", "103"] {
+            socket
+                .write_all(
+                    &Frame::headers(stream_id, false, true, enc.encode([(":status", status)]))
+                        .encode(),
+                )
+                .await
+                .expect("1xx");
+        }
+        socket
+            .write_all(
+                &Frame::headers(stream_id, true, true, enc.encode([(":status", "200")])).encode(),
+            )
+            .await
+            .expect("200");
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let mut client = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake");
+    let resp = client
+        .request("GET", "example.com", "https", "/interim", &[], None)
+        .await
+        .expect("200 after 1xx");
+    assert_eq!(resp.status, 200);
+    server.await.expect("server");
+
+    // 2. Exceeding MAX_INTERIM_RESPONSES (16) fails cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_MAX_CONCURRENT_STREAMS, 16)]).await;
+        let Frame::Headers { stream_id, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected request HEADERS");
+        };
+        let mut enc = HpackEncoder::new();
+        for _ in 0..=MAX_INTERIM_RESPONSES {
+            socket
+                .write_all(
+                    &Frame::headers(stream_id, false, true, enc.encode([(":status", "103")]))
+                        .encode(),
+                )
+                .await
+                .expect("103");
+        }
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let mut client = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake");
+    let err = client
+        .request("GET", "example.com", "https", "/flood-1xx", &[], None)
+        .await
+        .expect_err("excessive 1xx must fail");
+    assert!(err.to_string().contains("informational 1xx"), "{err}");
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn session_rejects_empty_non_final_continuation_flood_and_excessive_1xx() {
+    // 1. Empty non-final CONTINUATION (CVE-2024-27316) fails the session.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_MAX_CONCURRENT_STREAMS, 16)]).await;
+        let Frame::Headers { stream_id, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected HEADERS");
+        };
+        socket
+            .write_all(
+                &Frame::headers(stream_id, false, false, Bytes::from_static(&[0x88])).encode(),
+            )
+            .await
+            .expect("headers");
+        socket
+            .write_all(
+                &Frame::Continuation {
+                    stream_id,
+                    end_headers: false,
+                    header_block: Bytes::new(),
+                }
+                .encode(),
+            )
+            .await
+            .expect("empty continuation");
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let session = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake")
+        .into_session();
+    let profile = *session.request_profile();
+    let (_, head, _reader) = session
+        .open_request(
+            None,
+            H2RequestHead::new("GET", "example.com", "https", "/cont", &profile),
+            None,
+            false,
+        )
+        .await
+        .expect("open");
+    let err = head
+        .await_head()
+        .await
+        .expect_err("empty non-final CONTINUATION must fail");
+    assert!(
+        err.to_string().contains("empty non-final CONTINUATION"),
+        "{err}"
+    );
+    server.await.expect("server");
+
+    // 2. Excessive 1xx interim responses reset only that stream cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_MAX_CONCURRENT_STREAMS, 16)]).await;
+        let Frame::Headers { stream_id, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected HEADERS");
+        };
+        let mut enc = HpackEncoder::new();
+        for _ in 0..=MAX_INTERIM_RESPONSES {
+            socket
+                .write_all(
+                    &Frame::headers(stream_id, false, true, enc.encode([(":status", "103")]))
+                        .encode(),
+                )
+                .await
+                .expect("103");
+        }
+        let rst = read_server_frame(&mut socket).await;
+        assert_eq!(
+            rst,
+            Frame::RstStream {
+                stream_id,
+                error_code: crate::connection::error_code::PROTOCOL_ERROR,
+            }
+        );
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let session = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake")
+        .into_session();
+    let profile = *session.request_profile();
+    let (_, head, _reader) = session
+        .open_request(
+            None,
+            H2RequestHead::new("GET", "example.com", "https", "/1xx", &profile),
+            None,
+            false,
+        )
+        .await
+        .expect("open");
+    let err = head.await_head().await.expect_err("too many 1xx must fail");
+    assert!(err.to_string().contains("informational 1xx"), "{err}");
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn session_fails_connection_with_flow_control_error_on_settings_window_overflow() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_INITIAL_WINDOW_SIZE, 65_535)]).await;
+        let Frame::Headers { stream_id, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected HEADERS");
+        };
+        // Raise stream window via WINDOW_UPDATE to near 2^31 - 1, then increase
+        // SETTINGS_INITIAL_WINDOW_SIZE to overflow the stream's send window.
+        socket
+            .write_all(
+                &Frame::WindowUpdate {
+                    stream_id,
+                    increment: 0x7FFF_0000,
+                }
+                .encode(),
+            )
+            .await
+            .expect("window update");
+        socket
+            .write_all(
+                &Frame::Settings {
+                    ack: false,
+                    settings: vec![(SETTING_INITIAL_WINDOW_SIZE, 131_072)],
+                }
+                .encode(),
+            )
+            .await
+            .expect("overflow settings");
+
+        // Client MUST respond with GOAWAY(FLOW_CONTROL_ERROR), not just RST_STREAM.
+        let frame = read_server_frame(&mut socket).await;
+        assert!(
+            matches!(
+                frame,
+                Frame::GoAway {
+                    error_code,
+                    ..
+                } if error_code == crate::connection::error_code::FLOW_CONTROL_ERROR
+            ),
+            "expected GOAWAY(FLOW_CONTROL_ERROR), got {frame:?}"
+        );
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let session = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake")
+        .into_session();
+    let profile = *session.request_profile();
+    let (_, head, _reader) = session
+        .open_request(
+            None,
+            H2RequestHead::new("GET", "example.com", "https", "/overflow", &profile),
+            None,
+            false,
+        )
+        .await
+        .expect("open");
+    let err = head
+        .await_head()
+        .await
+        .expect_err("SETTINGS window overflow must fail open streams");
+    assert!(
+        err.to_string().contains("overflow"),
+        "expected overflow error, got {err}"
+    );
+    assert!(
+        !session.is_usable(),
+        "connection must close after SETTINGS window overflow"
+    );
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn session_ignores_unknown_extension_frame_and_marks_unusable_on_credit_write_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        server_handshake(&mut socket, vec![(SETTING_MAX_CONCURRENT_STREAMS, 16)]).await;
+        let Frame::Headers { stream_id, .. } = read_server_frame(&mut socket).await else {
+            panic!("expected HEADERS");
+        };
+        // Send an unknown extension frame (0x0c ORIGIN) before the response HEADERS.
+        socket
+            .write_all(&FrameHeader::new(3, 0x0c, 0, 0).encode())
+            .await
+            .expect("unknown hdr");
+        socket.write_all(b"ext").await.expect("unknown payload");
+
+        let mut enc = HpackEncoder::new();
+        socket
+            .write_all(
+                &Frame::headers(stream_id, false, true, enc.encode([(":status", "200")])).encode(),
+            )
+            .await
+            .expect("head");
+        socket
+            .write_all(&Frame::data(stream_id, true, Bytes::from_static(b"done")).encode())
+            .await
+            .expect("data");
+        // Immediately close the socket so end-of-stream WINDOW_UPDATE replenishment fails.
+        drop(socket);
+    });
+
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let session = H2ClientConnection::handshake(stream, H2Fingerprint::chrome())
+        .await
+        .expect("handshake")
+        .into_session();
+    let profile = *session.request_profile();
+    let (_, head, mut reader) = session
+        .open_request(
+            None,
+            H2RequestHead::new("GET", "example.com", "https", "/ext", &profile),
+            None,
+            false,
+        )
+        .await
+        .expect("open");
+    assert_eq!(head.await_head().await.expect("200").status, 200);
+    match reader.next_event().await.expect("data") {
+        H2ResponseEvent::Data {
+            payload,
+            end_stream: true,
+        } => assert_eq!(payload.as_ref(), b"done"),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    server.await.expect("server");
+    // Give driver loop a moment to process the closed socket / credit flush failure.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !session.is_usable(),
+        "session must become unusable once socket / credit replenishment fails"
     );
 }

@@ -40,7 +40,7 @@
 //! - **No priority scheduling.** `PRIORITY` frames are accepted and ignored (§5.3.1 permits it); a
 //!   scheduler is policy and this is a transport.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -54,6 +54,16 @@ use tokio::task::JoinHandle;
 use crate::connection::{CLIENT_PREFACE, H2Connection, LocalSettings, error_code};
 use crate::error::H2Error;
 use crate::frame::Frame;
+
+const MAX_RECENTLY_RESET: usize = 1024;
+
+fn protocol_error_code(error: &H2Error) -> u32 {
+    match error {
+        H2Error::Hpack(_) => error_code::COMPRESSION_ERROR,
+        H2Error::FrameSize(_) => error_code::FRAME_SIZE_ERROR,
+        _ => error_code::PROTOCOL_ERROR,
+    }
+}
 
 /// The bounds and advertised values one HTTP/2 session uses.
 ///
@@ -626,8 +636,16 @@ where
 /// One connection's stream bookkeeping.
 struct SessionState {
     streams: BTreeMap<u32, StreamState>,
-    /// The highest stream id the peer has opened.
+    /// The highest peer stream id admitted for processing (reported in `GOAWAY`).
     highest: u32,
+    /// The highest peer stream id seen on the wire (for §5.1.1 monotonicity and idle checks).
+    highest_seen: u32,
+    /// Client `GOAWAY` error code when draining after a graceful peer `GOAWAY(NO_ERROR)`.
+    peer_goaway: Option<u32>,
+    /// Streams we recently reset (e.g. RFC 9113 §8.1 early response `RST_STREAM(NO_ERROR)`),
+    /// so in-flight client `DATA` or trailers do not provoke spurious `STREAM_CLOSED` resets.
+    recently_reset: HashSet<u32>,
+    recently_reset_order: VecDeque<u32>,
     remaining: u32,
     /// First stream to poll on the next pass.
     cursor: u32,
@@ -772,9 +790,24 @@ impl SessionState {
         Self {
             streams: BTreeMap::new(),
             highest: 0,
+            highest_seen: 0,
+            peer_goaway: None,
+            recently_reset: HashSet::new(),
+            recently_reset_order: VecDeque::new(),
             remaining: config.max_requests.max(1),
             cursor: 0,
             body_capacity: config.body_channel_capacity.max(1),
+        }
+    }
+
+    fn mark_recently_reset(&mut self, stream_id: u32) {
+        if self.recently_reset.insert(stream_id) {
+            self.recently_reset_order.push_back(stream_id);
+            while self.recently_reset_order.len() > MAX_RECENTLY_RESET {
+                if let Some(oldest) = self.recently_reset_order.pop_front() {
+                    self.recently_reset.remove(&oldest);
+                }
+            }
         }
     }
 
@@ -795,15 +828,46 @@ impl SessionState {
         .await
     }
 
+    /// Remove a stream from active tracking and return its uncredited connection
+    /// window. Returns `true` if the stream was active.
     async fn retire<T: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        connection: &mut H2Connection<T>,
+        id: u32,
+        track_if_open: bool,
+    ) -> bool {
+        if let Some(state) = self.streams.remove(&id) {
+            let outstanding = state.upload.outstanding;
+            let remote_open = !state.upload.remote.closed();
+            drop(state);
+            if track_if_open && remote_open {
+                self.mark_recently_reset(id);
+            }
+            let _ = connection.replenish_connection(outstanding).await;
+            return true;
+        }
+        false
+    }
+
+    /// Finish a stream whose response has ended normally.
+    ///
+    /// Per RFC 9113 §8.1, if the client has not yet sent `END_STREAM` on the
+    /// request, send `RST_STREAM(NO_ERROR)` so the client stops uploading and
+    /// in-flight request `DATA` frames are drained without `STREAM_CLOSED`.
+    async fn complete_stream<T: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         connection: &mut H2Connection<T>,
         id: u32,
     ) {
         if let Some(state) = self.streams.remove(&id) {
             let outstanding = state.upload.outstanding;
+            let remote_open = !state.upload.remote.closed();
             drop(state);
             let _ = connection.replenish_connection(outstanding).await;
+            if remote_open {
+                let _ = connection.reset_stream(id, error_code::NO_ERROR).await;
+                self.mark_recently_reset(id);
+            }
         }
     }
 
@@ -816,7 +880,7 @@ impl SessionState {
     ) {
         let _ = connection.reset_stream(id, code).await;
         session.mark(id, StreamEvent::Failed { code });
-        self.retire(connection, id).await;
+        self.retire(connection, id, true).await;
     }
 
     /// One iteration: write what is owed, then wait for the socket or a handler.
@@ -836,7 +900,10 @@ impl SessionState {
         let credit = connection.connection_send_credit() > 0;
         let idle = self.streams.is_empty();
         if idle && self.remaining == 0 {
-            return Some(SessionEnd::Drained);
+            return Some(match self.peer_goaway {
+                Some(code) => SessionEnd::PeerGoAway(code),
+                None => SessionEnd::Drained,
+            });
         }
         // Select only at a frame boundary. Shutdown must never cancel a
         // partially written frame or interrupt a CONTINUATION sequence.
@@ -857,7 +924,10 @@ impl SessionState {
             frame = connection.read_frame() => match frame {
                 Ok(frame) => frame,
                 Err(H2Error::UnexpectedEof) => return Some(SessionEnd::PeerClosed),
-                Err(error) => return Some(SessionEnd::Protocol(error, error_code::PROTOCOL_ERROR)),
+                Err(error) => {
+                    let code = protocol_error_code(&error);
+                    return Some(SessionEnd::Protocol(error, code));
+                }
             },
         };
 
@@ -939,14 +1009,33 @@ impl SessionState {
                         }
                     }
                     None => {
-                        // §5.1: DATA on a stream that is not open. Replenish the connection window
-                        // so one hostile stream cannot stall every other stream on the connection;
-                        // there is no stream window left to credit.
+                        if stream_id == 0
+                            || stream_id.is_multiple_of(2)
+                            || stream_id > self.highest_seen
+                        {
+                            return Some(SessionEnd::Protocol(
+                                H2Error::Protocol(format!(
+                                    "DATA received on idle stream {stream_id}"
+                                )),
+                                error_code::PROTOCOL_ERROR,
+                            ));
+                        }
+                        // §5.1: replenish the connection window so closed-stream DATA
+                        // cannot stall sibling streams. If we recently reset this stream
+                        // (e.g. RFC 9113 §8.1 early response), absorb in-flight DATA
+                        // silently rather than sending STREAM_CLOSED.
                         let _ = connection.replenish_connection(len).await;
-                        let _ = connection
-                            .reset_stream(stream_id, error_code::STREAM_CLOSED)
-                            .await;
-                        let _ = connection.flush().await;
+                        if self.recently_reset.contains(&stream_id) {
+                            if end_stream {
+                                self.recently_reset.remove(&stream_id);
+                            }
+                            let _ = connection.flush().await;
+                        } else {
+                            let _ = connection
+                                .reset_stream(stream_id, error_code::STREAM_CLOSED)
+                                .await;
+                            let _ = connection.flush().await;
+                        }
                     }
                 }
             }
@@ -954,27 +1043,62 @@ impl SessionState {
                 stream_id,
                 error_code,
             } => {
-                self.retire(connection, stream_id).await;
-                // A cancellation is the peer saying the work is unwanted. Recorded rather than
-                // swallowed: it is the difference between "the handler was slow" and "nobody was
-                // waiting".
-                session.mark(stream_id, StreamEvent::Failed { code: error_code });
+                // RFC 9113 §6.4: RST_STREAM on stream 0 or an idle stream is a
+                // connection error of type PROTOCOL_ERROR.
+                if stream_id == 0 || stream_id.is_multiple_of(2) || stream_id > self.highest_seen {
+                    return Some(SessionEnd::Protocol(
+                        H2Error::Protocol(format!(
+                            "RST_STREAM received on idle or invalid stream {stream_id}"
+                        )),
+                        error_code::PROTOCOL_ERROR,
+                    ));
+                }
+                self.recently_reset.remove(&stream_id);
+                if self.retire(connection, stream_id, false).await {
+                    // A cancellation is the peer saying the work is unwanted. Recorded
+                    // only for active streams, never for already-closed streams.
+                    session.mark(stream_id, StreamEvent::Failed { code: error_code });
+                }
             }
             Frame::WindowUpdate {
                 stream_id,
                 increment,
             } => {
                 if stream_id == 0 {
-                    if let Err(error) = connection.apply_connection_window_update(increment) {
-                        return Some(SessionEnd::Protocol(error, error_code::FLOW_CONTROL_ERROR));
-                    }
-                } else if let Some(state) = self.streams.get_mut(&stream_id) {
                     if increment == 0 {
                         return Some(SessionEnd::Protocol(
-                            H2Error::Protocol("a zero WINDOW_UPDATE increment".into()),
+                            H2Error::Protocol(
+                                "a zero WINDOW_UPDATE increment is a connection error".into(),
+                            ),
                             error_code::PROTOCOL_ERROR,
                         ));
                     }
+                    if let Err(error) = connection.apply_connection_window_update(increment) {
+                        return Some(SessionEnd::Protocol(error, error_code::FLOW_CONTROL_ERROR));
+                    }
+                } else if stream_id.is_multiple_of(2) || stream_id > self.highest_seen {
+                    return Some(SessionEnd::Protocol(
+                        H2Error::Protocol(format!(
+                            "WINDOW_UPDATE received on idle stream {stream_id}"
+                        )),
+                        error_code::PROTOCOL_ERROR,
+                    ));
+                } else if increment == 0 {
+                    if self.streams.contains_key(&stream_id) {
+                        self.reject_stream(
+                            connection,
+                            session,
+                            stream_id,
+                            error_code::PROTOCOL_ERROR,
+                        )
+                        .await;
+                    } else {
+                        let _ = connection
+                            .reset_stream(stream_id, error_code::PROTOCOL_ERROR)
+                            .await;
+                        let _ = connection.flush().await;
+                    }
+                } else if let Some(state) = self.streams.get_mut(&stream_id) {
                     state.send_window += i64::from(increment);
                     if state.send_window > 0x7FFF_FFFF {
                         self.reject_stream(
@@ -1020,18 +1144,31 @@ impl SessionState {
                 let _ = connection.flush().await;
             }
             Frame::GoAway {
-                last_stream_id,
-                error_code: code,
-                ..
+                error_code: code, ..
             } => {
-                let _ = connection
-                    .send_goaway(last_stream_id.min(self.highest), code, b"")
-                    .await;
-                return Some(SessionEnd::PeerGoAway(code));
+                if code == error_code::NO_ERROR {
+                    // Graceful client GOAWAY: stop admitting new streams and report our
+                    // highest admitted client stream id, while letting in-flight streams
+                    // finish cleanly before closing.
+                    if self.remaining > 0 {
+                        self.remaining = 0;
+                        let _ = connection
+                            .send_goaway(self.highest, error_code::NO_ERROR, b"")
+                            .await;
+                    }
+                    self.peer_goaway = Some(code);
+                    if self.streams.is_empty() {
+                        return Some(SessionEnd::PeerGoAway(code));
+                    }
+                } else {
+                    let _ = connection.send_goaway(self.highest, code, b"").await;
+                    return Some(SessionEnd::PeerGoAway(code));
+                }
             }
             other => {
                 if let Err(error) = connection.handle_housekeeping(other).await {
-                    return Some(SessionEnd::Protocol(error, error_code::PROTOCOL_ERROR));
+                    let code = protocol_error_code(&error);
+                    return Some(SessionEnd::Protocol(error, code));
                 }
             }
         }
@@ -1059,7 +1196,9 @@ impl SessionState {
                 error_code::PROTOCOL_ERROR,
             ));
         }
-        if stream_id <= self.highest && !self.streams.contains_key(&stream_id) {
+        let is_live = self.streams.contains_key(&stream_id);
+        let is_recently_reset = self.recently_reset.contains(&stream_id);
+        if stream_id <= self.highest_seen && !is_live && !is_recently_reset {
             return Some(SessionEnd::Protocol(
                 H2Error::Protocol("a stream id was reused or went backwards".into()),
                 error_code::PROTOCOL_ERROR,
@@ -1069,24 +1208,38 @@ impl SessionState {
         // the entire block before applying admission policy.
         let block = match tokio::time::timeout(
             session.config.idle_timeout,
-            connection.read_header_block(header_block, end_headers),
+            connection.read_header_block(stream_id, header_block, end_headers),
         )
         .await
         {
             Ok(Ok(block)) => block,
             Ok(Err(error)) => {
-                return Some(SessionEnd::Protocol(error, error_code::COMPRESSION_ERROR));
+                let code = protocol_error_code(&error);
+                return Some(SessionEnd::Protocol(error, code));
             }
             // A peer that starts a header block and stops is idle in every way that
             // matters; the size bound alone does not bound time.
             Err(_) => return Some(SessionEnd::Timeout),
         };
 
+        if is_recently_reset && !is_live {
+            // In-flight trailers after an early response reset: still decode HPACK so
+            // the dynamic table stays synchronized, then discard.
+            let limit = connection.local.max_header_list_size as usize;
+            if let Err(error) = connection.decoder().decode_bytes_with_limit(&block, limit) {
+                return Some(SessionEnd::Protocol(error, error_code::COMPRESSION_ERROR));
+            }
+            if end_stream {
+                self.recently_reset.remove(&stream_id);
+            }
+            return None;
+        }
+
         if let Some(state) = self.streams.get_mut(&stream_id) {
             // Subsequent HEADERS on a live stream are trailers. They cannot
             // start a second request or consume another admission.
             let limit = connection.local.max_header_list_size as usize;
-            let fields = match connection.decoder().decode_with_limit(&block, limit) {
+            let fields = match connection.decoder().decode_bytes_with_limit(&block, limit) {
                 Ok(fields) => fields,
                 Err(error) => {
                     return Some(SessionEnd::Protocol(error, error_code::COMPRESSION_ERROR));
@@ -1104,13 +1257,24 @@ impl SessionState {
             }
             return None;
         }
+
+        self.highest_seen = self.highest_seen.max(stream_id);
         let request = match decode_request(connection, stream_id, &block) {
             Ok(request) => request,
+            Err(error @ H2Error::Hpack(_)) => {
+                // RFC 9113 §4.3: an HPACK decompression failure leaves the shared
+                // dynamic table in an undefined state and MUST fail the connection
+                // with COMPRESSION_ERROR.
+                return Some(SessionEnd::Protocol(error, error_code::COMPRESSION_ERROR));
+            }
             Err(_) => {
                 let _ = connection
                     .reset_stream(stream_id, error_code::PROTOCOL_ERROR)
                     .await;
                 let _ = connection.flush().await;
+                if !end_stream {
+                    self.mark_recently_reset(stream_id);
+                }
                 session.mark(
                     stream_id,
                     StreamEvent::Failed {
@@ -1120,9 +1284,6 @@ impl SessionState {
                 return None;
             }
         };
-        if self.remaining > 0 {
-            self.highest = self.highest.max(stream_id);
-        }
 
         let max = connection.local.max_concurrent_streams;
         let full = self.remaining == 0 || self.streams.len() as u32 >= max;
@@ -1132,9 +1293,13 @@ impl SessionState {
                 .reset_stream(stream_id, error_code::REFUSED_STREAM)
                 .await;
             let _ = connection.flush().await;
+            if !end_stream {
+                self.mark_recently_reset(stream_id);
+            }
             return None;
         }
 
+        self.highest = self.highest.max(stream_id);
         self.remaining -= 1;
         if self.remaining == 0 {
             // Keep driving DATA and WINDOW_UPDATE for every admitted stream.
@@ -1237,7 +1402,7 @@ impl SessionState {
                 session.mark(id, StreamEvent::ResponseHeadSent);
                 if empty {
                     session.mark(id, StreamEvent::ResponseEnd { payload: 0 });
-                    self.retire(connection, id).await;
+                    self.complete_stream(connection, id).await;
                 } else if let Some(state) = self.streams.get_mut(&id) {
                     if let H2ResponseBody::Bytes(bytes) = response.body {
                         state.pending = bytes;
@@ -1284,7 +1449,7 @@ impl SessionState {
                             payload: state.sent,
                         },
                     );
-                    self.retire(connection, id).await;
+                    self.complete_stream(connection, id).await;
                 }
             }
             Ready::End(id) => {
@@ -1298,7 +1463,7 @@ impl SessionState {
                             payload: state.sent,
                         },
                     );
-                    self.retire(connection, id).await;
+                    self.complete_stream(connection, id).await;
                 }
             }
             Ready::Failed(id) => {
@@ -1311,7 +1476,7 @@ impl SessionState {
                         code: error_code::INTERNAL_ERROR,
                     },
                 );
-                self.retire(connection, id).await;
+                self.retire(connection, id, true).await;
             }
         }
         Ok(())
@@ -1329,22 +1494,18 @@ async fn write_head<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut fields: Vec<(String, String)> = Vec::with_capacity(headers.len() + 1);
-    fields.push((":status".to_owned(), status.as_str().to_owned()));
+    let status_str = status.as_str();
+    let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len() + 1);
+    fields.push((b":status", status_str.as_bytes()));
     for (name, value) in headers {
         // A connection-specific header has no meaning in HTTP/2 (§8.2.2) and a peer must reject a
         // message that carries one, so they are dropped rather than forwarded.
         if is_connection_specific(name.as_str()) {
             continue;
         }
-        let Ok(value) = value.to_str() else { continue };
-        fields.push((name.as_str().to_owned(), value.to_owned()));
+        fields.push((name.as_str().as_bytes(), value.as_bytes()));
     }
-    let block = connection.encode_header_block(
-        fields
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
-    );
+    let block = connection.encode_header_block_bytes(fields);
     connection
         .write_header_block(stream_id, &block, end_stream)
         .await
@@ -1358,16 +1519,19 @@ fn is_connection_specific(name: &str) -> bool {
     )
 }
 
-fn trailer_fields(fields: Vec<(String, String)>) -> Option<http::HeaderMap> {
+fn trailer_fields(fields: Vec<(Bytes, Bytes)>) -> Option<http::HeaderMap> {
     let mut trailers = http::HeaderMap::new();
     for (name, value) in fields {
-        if is_connection_specific(&name)
-            || matches!(name.as_str(), "content-length" | "host" | "te" | "trailer")
+        let header_name = http::HeaderName::from_lowercase(&name).ok()?;
+        if is_connection_specific(header_name.as_str())
+            || matches!(
+                header_name.as_str(),
+                "content-length" | "host" | "te" | "trailer"
+            )
         {
             return None;
         }
-        let name = http::HeaderName::from_lowercase(name.as_bytes()).ok()?;
-        trailers.append(name, http::HeaderValue::from_str(&value).ok()?);
+        trailers.append(header_name, http::HeaderValue::from_bytes(&value).ok()?);
     }
     Some(trailers)
 }
@@ -1382,16 +1546,16 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let limit = connection.local.max_header_list_size as usize;
-    let fields = connection.decoder().decode_with_limit(block, limit)?;
+    let fields = connection.decoder().decode_bytes_with_limit(block, limit)?;
     let mut method: Option<String> = None;
-    let mut scheme = String::new();
-    let mut authority = String::new();
+    let mut scheme: Option<String> = None;
+    let mut authority: Option<String> = None;
     let mut path: Option<Bytes> = None;
     let mut headers = http::HeaderMap::new();
     let mut saw_regular = false;
 
     for (name, value) in fields {
-        if let Some(pseudo) = name.strip_prefix(':') {
+        if let Some(pseudo) = name.strip_prefix(b":") {
             // §8.3.1: pseudo-headers must precede regular fields, because a decoder that allowed
             // them after would accept a request whose meaning depends on field order.
             if saw_regular {
@@ -1400,63 +1564,137 @@ where
                 ));
             }
             match pseudo {
-                "method" => method = Some(value),
-                "scheme" => scheme = value,
-                "authority" => authority = value,
-                "path" => path = Some(Bytes::from(value.into_bytes())),
+                b"method" => {
+                    let val = std::str::from_utf8(&value)
+                        .map_err(|_| H2Error::Protocol("invalid :method encoding".into()))?;
+                    if method.replace(val.to_owned()).is_some() {
+                        return Err(H2Error::Protocol("duplicate :method pseudo-header".into()));
+                    }
+                }
+                b"scheme" => {
+                    let val = std::str::from_utf8(&value)
+                        .map_err(|_| H2Error::Protocol("invalid :scheme encoding".into()))?;
+                    if scheme.replace(val.to_owned()).is_some() {
+                        return Err(H2Error::Protocol("duplicate :scheme pseudo-header".into()));
+                    }
+                }
+                b"authority" => {
+                    let val = std::str::from_utf8(&value)
+                        .map_err(|_| H2Error::Protocol("invalid :authority encoding".into()))?;
+                    if authority.replace(val.to_owned()).is_some() {
+                        return Err(H2Error::Protocol(
+                            "duplicate :authority pseudo-header".into(),
+                        ));
+                    }
+                }
+                b"path" => {
+                    if path.replace(value).is_some() {
+                        return Err(H2Error::Protocol("duplicate :path pseudo-header".into()));
+                    }
+                }
                 other => {
                     return Err(H2Error::Protocol(format!(
-                        "unknown pseudo-header `:{other}` in a request"
+                        "unknown pseudo-header `:{}` in a request",
+                        String::from_utf8_lossy(other)
                     )));
                 }
             }
             continue;
         }
         saw_regular = true;
-        if is_connection_specific(&name) {
+        // RFC 9113 §8.2.1: reject uppercase and non-token header field names BEFORE
+        // checking connection-specific headers, preventing uppercase smuggling bypasses.
+        let Ok(header_name) = http::header::HeaderName::from_lowercase(&name) else {
             return Err(H2Error::Protocol(format!(
-                "HTTP/2 forbids the connection-specific header `{name}`"
+                "invalid or uppercase header field name `{}`",
+                String::from_utf8_lossy(&name)
+            )));
+        };
+        if is_connection_specific(header_name.as_str()) {
+            return Err(H2Error::Protocol(format!(
+                "HTTP/2 forbids the connection-specific header `{header_name}`"
             )));
         }
-        // A field name that is not a token cannot be represented at all; refusing it keeps the
-        // `HeaderMap` from silently dropping a header the peer believes it sent.
-        let Ok(name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+        // RFC 9113 §8.2.2: TE MUST NOT contain any value other than lowercase "trailers".
+        if header_name == http::header::TE && value.as_ref() != b"trailers" {
             return Err(H2Error::Protocol(format!(
-                "invalid header field name `{name}`"
+                "HTTP/2 forbids TE value `{}` (only `trailers` is permitted)",
+                String::from_utf8_lossy(&value)
             )));
-        };
-        let Ok(value) = http::header::HeaderValue::from_str(&value) else {
+        }
+        let Ok(header_value) = http::header::HeaderValue::from_bytes(&value) else {
             return Err(H2Error::Protocol("invalid header field value".into()));
         };
-        headers.append(name, value);
+        headers.append(header_name, header_value);
     }
 
     let method = method.ok_or_else(|| H2Error::Protocol("a request has no :method".into()))?;
     let method = http::Method::from_bytes(method.as_bytes())
         .map_err(|_| H2Error::Protocol("invalid :method".into()))?;
-    let path = match path {
-        Some(path) => path,
-        // §8.3.1: `CONNECT` omits `:scheme` and `:path`; every other method requires `:path`.
-        None if method == http::Method::CONNECT => Bytes::new(),
-        None => return Err(H2Error::Protocol("a request has no :path".into())),
+
+    let (scheme, authority, path) = if method == http::Method::CONNECT {
+        // RFC 9113 §8.5: plain CONNECT (without :protocol) MUST carry :authority and
+        // MUST NOT carry :scheme or :path.
+        if scheme.is_some() {
+            return Err(H2Error::Protocol(
+                "CONNECT request must not include :scheme".into(),
+            ));
+        }
+        if path.is_some() {
+            return Err(H2Error::Protocol(
+                "CONNECT request must not include :path".into(),
+            ));
+        }
+        let authority = authority
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| H2Error::Protocol("CONNECT request must include :authority".into()))?;
+        (String::new(), authority, Bytes::new())
+    } else {
+        let path = path
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| H2Error::Protocol("a request must carry a non-empty :path".into()))?;
+        let scheme = scheme
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| H2Error::Protocol("a request must carry :scheme".into()))?;
+        let authority = authority
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| H2Error::Protocol("a request must carry :authority".into()))?;
+        (scheme, authority, path)
     };
-    if method != http::Method::CONNECT && path.is_empty() {
-        return Err(H2Error::Protocol("an empty :path".into()));
-    }
-    // §8.3.1: every request *except* `CONNECT` carries `:scheme` and `:authority`. A request without
-    // them cannot be routed at all, and a proxy that filled them in from the connection would be
-    // inventing an origin the peer never named.
-    if method != http::Method::CONNECT && (scheme.is_empty() || authority.is_empty()) {
+
+    // Validate :authority as a HeaderValue so an invalid :authority is never silently dropped.
+    if authority.bytes().any(|b| b == b' ' || b == b'\t') {
         return Err(H2Error::Protocol(
-            "a request must carry :scheme and :authority".into(),
+            "invalid whitespace in :authority pseudo-header".into(),
         ));
     }
-    // Synthesise `host` from `:authority` so one handler reads one field for both protocols.
-    if !authority.is_empty()
-        && !headers.contains_key(http::header::HOST)
-        && let Ok(value) = http::header::HeaderValue::from_str(&authority)
-    {
-        headers.insert(http::header::HOST, value);
+    let authority_value = http::header::HeaderValue::from_str(&authority)
+        .map_err(|_| H2Error::Protocol("invalid :authority pseudo-header".into()))?;
+
+    // Enforce :authority vs Host agreement: if Host is present, every Host value must
+    // match :authority case-insensitively; otherwise synthesize Host from :authority.
+    let mut host_values = headers.get_all(http::header::HOST).iter();
+    if let Some(first_host) = host_values.next() {
+        let first_str = first_host
+            .to_str()
+            .map_err(|_| H2Error::Protocol("invalid Host header value".into()))?;
+        if !first_str.eq_ignore_ascii_case(&authority) {
+            return Err(H2Error::Protocol(
+                "Host header does not match :authority".into(),
+            ));
+        }
+        for extra_host in host_values {
+            let extra_str = extra_host
+                .to_str()
+                .map_err(|_| H2Error::Protocol("invalid Host header value".into()))?;
+            if !extra_str.eq_ignore_ascii_case(&authority) {
+                return Err(H2Error::Protocol(
+                    "conflicting Host headers do not match :authority".into(),
+                ));
+            }
+        }
+    } else {
+        headers.insert(http::header::HOST, authority_value);
     }
 
     Ok(H2Request {
@@ -1471,54 +1709,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_connection_specific_header_is_never_forwarded() {
-        for name in [
-            "connection",
-            "keep-alive",
-            "transfer-encoding",
-            "upgrade",
-            "proxy-connection",
-        ] {
-            assert!(is_connection_specific(name), "{name} must not be forwarded");
-        }
-        assert!(!is_connection_specific("content-type"));
-    }
-
-    #[test]
-    fn an_absolute_target_is_rebuilt_for_an_http11_shaped_handler() {
-        let request = H2Request {
-            stream_id: 1,
-            method: http::Method::GET,
-            path: Bytes::from_static(b"/v1/models?x=1"),
-            authority: "example.com".to_owned(),
-            scheme: "https".to_owned(),
-            headers: http::HeaderMap::new(),
-            body: H2Body::empty(),
-        };
-        assert_eq!(
-            &request.absolute_target()[..],
-            b"https://example.com/v1/models?x=1",
-            "the path bytes are untouched"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_complete_body_is_delivered_then_end() {
-        let mut body = H2Body::complete(Bytes::from_static(b"hello"));
-        assert_eq!(body.next_chunk().await.expect("chunk").as_ref(), b"hello");
-        assert!(body.next_chunk().await.is_none());
-        assert!(body.is_finished());
-        assert_eq!(body.bytes_read(), 5);
-    }
-
-    #[tokio::test]
-    async fn an_empty_body_ends_immediately() {
-        let mut body = H2Body::empty();
-        assert!(body.next_chunk().await.is_none());
-        assert!(body.is_finished());
-    }
-}
+mod tests;

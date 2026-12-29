@@ -4,8 +4,6 @@
 //! Each one names a property an operator depends on, and each one would pass trivially
 //! against a server that only ever handled one well-formed request.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -325,10 +323,9 @@ async fn a_chunked_response_from_the_orchestrator_is_correctly_framed() {
         );
 
         // The honest proof: our own client-role decoder accepts it.
-        let mut reader =
-            netune_http1::Http1Reader::new(crate::common::server::ScriptedIo::from_slices(&[
-                collected.as_slice(),
-            ]));
+        let mut reader = netune_http1::Http1Reader::new(test_support::ScriptedIo::from_slices(&[
+            collected.as_slice(),
+        ]));
         let head = reader
             .read_response_head(&http::Method::GET)
             .await

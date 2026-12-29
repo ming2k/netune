@@ -1,6 +1,4 @@
 #![cfg(feature = "ws")]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -73,14 +71,14 @@ async fn test_ws_handshake_and_bidirectional_data() {
         // 4. Send unmasked text frame back
         let reply_frame = Frame::text(Bytes::from_static(b"Hello from server!"));
         let mut out = BytesMut::new();
-        FrameEncoder::encode(&reply_frame, None, &mut out);
+        FrameEncoder::encode(&reply_frame, None, &mut out).expect("encode reply");
         socket.write_all(&out).await.expect("write reply");
         socket.flush().await.expect("flush reply");
 
         // 5. Send Ping to client
         let ping_frame = Frame::ping(Bytes::from_static(b"heartbeat-token"));
         out.clear();
-        FrameEncoder::encode(&ping_frame, None, &mut out);
+        FrameEncoder::encode(&ping_frame, None, &mut out).expect("encode ping");
         socket.write_all(&out).await.expect("write ping");
         socket.flush().await.expect("flush ping");
 
@@ -143,7 +141,7 @@ async fn test_ws_handshake_and_bidirectional_data() {
 /// `[INV-WS-05]`: an upgraded socket is never returned to the keep-alive pool.
 ///
 /// The invariant is stated in ADR-0007 and indexed in
-/// `docs/dev/invariants.md`, and until this test existed nothing
+/// `docs/dev/standards/invariants.md`, and until this test existed nothing
 /// failed if an upgrade path started handing its socket back: a WS connection's
 /// state lives on the wire, so a pooled upgrade would hand the next request a
 /// stream mid-frame. The assertion is on the pool the client actually owns, not
@@ -188,7 +186,8 @@ async fn inv_ws_05_an_upgraded_socket_never_enters_the_pool() {
                         &Frame::close(Some(CloseCode::NORMAL), "bye"),
                         None,
                         &mut out,
-                    );
+                    )
+                    .expect("encode close");
                     socket.write_all(&out).await.expect("close reply");
                     return;
                 }

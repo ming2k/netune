@@ -2,6 +2,8 @@
 
 //! HTTP/3 SETTINGS frame payload (RFC 9114 Section 7.2.4).
 
+use std::collections::HashSet;
+
 use bytes::{BufMut, BytesMut};
 
 use super::code::{frame_type, setting_id};
@@ -42,32 +44,43 @@ pub enum SettingsError {
     /// `SETTINGS_QPACK_BLOCKED_STREAMS` exceeded `65535`.
     #[error("QPACK blocked streams {0} exceeds 2^16-1")]
     TooManyBlockedStreams(u64),
+    /// An HTTP/2-reserved setting identifier (`0x02..=0x05`) was received (RFC 9114 §7.2.4.1).
+    #[error("HTTP/2-reserved SETTINGS identifier 0x{0:x} is forbidden in HTTP/3")]
+    Reserved(u64),
 }
 
 impl Settings {
     /// Encode the SETTINGS frame, including its type and length.
     pub fn encode(&self, out: &mut BytesMut) {
+        let _ = self.try_encode(out);
+    }
+
+    /// Fallibly encode the SETTINGS frame, rejecting varint values above `2^62 - 1`.
+    pub fn try_encode(&self, out: &mut BytesMut) -> Result<(), VarIntError> {
         let mut payload = BytesMut::new();
         for (id, value) in self.entries() {
-            let _ = varint::encode(&mut payload, id);
-            let _ = varint::encode(&mut payload, value);
+            varint::encode(&mut payload, id)?;
+            varint::encode(&mut payload, value)?;
         }
-        let _ = varint::encode(out, frame_type::SETTINGS);
-        let _ = varint::encode(out, payload.len() as u64);
+        varint::encode(out, frame_type::SETTINGS)?;
+        varint::encode(out, payload.len() as u64)?;
         out.put_slice(&payload);
+        Ok(())
     }
 
     /// Decode a SETTINGS frame payload (without the frame type and length).
     pub fn decode(mut payload: &[u8]) -> Result<Self, SettingsError> {
         let mut settings = Self::default();
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         while !payload.is_empty() {
             let id = varint::decode(&mut payload).map_err(|_| SettingsError::Truncated)?;
             let value = varint::decode(&mut payload).map_err(|_| SettingsError::Truncated)?;
-            if seen.contains(&id) {
+            if !seen.insert(id) {
                 return Err(SettingsError::Duplicate(id));
             }
-            seen.push(id);
+            if matches!(id, 0x02..=0x05) {
+                return Err(SettingsError::Reserved(id));
+            }
             match id {
                 setting_id::QPACK_MAX_TABLE_CAPACITY => {
                     if value > 1_073_741_823 {
@@ -193,5 +206,18 @@ mod tests {
             Settings::decode(&payload),
             Err(SettingsError::CapacityTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn reserved_http2_settings_are_rejected() {
+        for reserved in 0x02..=0x05u64 {
+            let mut payload = BytesMut::new();
+            varint::encode(&mut payload, reserved).expect("id");
+            varint::encode(&mut payload, 0).expect("value");
+            assert_eq!(
+                Settings::decode(&payload),
+                Err(SettingsError::Reserved(reserved))
+            );
+        }
     }
 }

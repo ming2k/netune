@@ -12,26 +12,32 @@
 //!    asked for another,
 //! 5. an unknown engine name fails loudly ([`INV-TLS-09`]).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http::Method;
 use netune::{
-    Client, ClientConfig, Pool, Preset, RequestHead, Target, TcpConnector, TlsRouterConnector,
+    Client, ClientConfig, HttpProtocol, Pool, Preset, RequestHead, Target, TcpConnector,
+    TlsRouterConnector,
+};
+use netune_http2::server::{
+    H2Handler, H2Request, H2Response, ResponseFuture, ServerSession, ServerSessionConfig,
 };
 use netune_trace::TraceCollector;
-use rcgen::generate_simple_self_signed;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-/// An HTTP/1.1 server that echoes the ALPN the client *negotiated*, so the
-/// test can tell which identity handshook. One request per connection; the
-/// response carries `connection: close` so every request is a fresh
-/// handshake and the pool assertions stay unambiguous.
+struct AlpnH2Handler;
+
+impl H2Handler for AlpnH2Handler {
+    fn handle(&self, _request: H2Request) -> ResponseFuture<'_> {
+        Box::pin(async { H2Response::ok(Bytes::from_static(b"alpn=h2")) })
+    }
+}
+
+/// A TLS server that echoes the ALPN the client *negotiated*, speaking real
+/// HTTP/2 when ALPN selects `h2` and HTTP/1.1 otherwise.
 async fn serve(listener: TcpListener, acceptor: TlsAcceptor) {
     loop {
         let Ok((socket, _)) = listener.accept().await else {
@@ -39,13 +45,26 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor) {
         };
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            let mut stream = match acceptor.accept(socket).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    eprintln!("DBG srv accept error: {error}");
-                    return;
-                }
+            let Ok(mut stream) = acceptor.accept(socket).await else {
+                return;
             };
+            let alpn = stream
+                .get_ref()
+                .1
+                .alpn_protocol()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_default();
+            if alpn == "h2" {
+                let session = ServerSession::new(
+                    Arc::new(AlpnH2Handler),
+                    ServerSessionConfig::for_tests(),
+                    Arc::new(netune_http2::NoObserver),
+                );
+                let _ = session
+                    .run(stream, false, std::future::pending::<()>())
+                    .await;
+                return;
+            }
             let mut request = Vec::new();
             let mut buffer = [0u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -57,12 +76,6 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor) {
                 }
                 request.extend_from_slice(&buffer[..read]);
             }
-            let alpn = stream
-                .get_ref()
-                .1
-                .alpn_protocol()
-                .map(|p| String::from_utf8_lossy(p).into_owned())
-                .unwrap_or_default();
             let body = format!("alpn={alpn}");
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
@@ -85,17 +98,9 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let certified = generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
-    let cert_der: CertificateDer<'static> = certified.cert.der().clone();
-    let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
-        certified.signing_key.serialize_der(),
-    ));
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .expect("server config");
-    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let identity = test_support::tls::identity(&["localhost"], &[b"h2", b"http/1.1", b"probe-alt"]);
+    let acceptor = TlsAcceptor::from(identity.server);
+    let cert_der = identity.certificate;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
@@ -125,11 +130,17 @@ fn pinned_client(fixture: &Fixture) -> Client {
 fn pinned_client_on(fixture: &Fixture, pool: Pool) -> Client {
     let default_profile = Preset::NetuneDefault.profile();
     let stream_profile = Preset::AntigravityCliStream.profile();
+    let alt_profile = Preset::NetuneDefault
+        .profile()
+        .with_alpn(&[b"probe-alt".as_slice()]);
     let connector = TlsRouterConnector::new(TcpConnector::new())
         .with_verifier(netune_tls::Verifier::Pinned(fixture.certificate.clone()))
         .with_profile_named(Preset::NetuneDefault.name(), default_profile)
-        .with_profile_named(Preset::AntigravityCliStream.name(), stream_profile);
-    Client::new(connector, pool, ClientConfig::default())
+        .with_profile_named(Preset::AntigravityCliStream.name(), stream_profile)
+        .with_profile_named("probe-alt", alt_profile);
+    let mut config = ClientConfig::default();
+    config.enable_http2 = cfg!(feature = "http2");
+    Client::new(connector, pool, config)
 }
 
 async fn get(client: &Client, target: &Target) -> String {
@@ -143,8 +154,8 @@ async fn get(client: &Client, target: &Target) -> String {
 }
 
 /// The default identity (h1-only offer) negotiates `http/1.1`; the stream
-/// preset (h2-first offer) negotiates `h2` — same server, same client, two
-/// requests, two identities.
+/// preset (h2-first offer) negotiates `h2` (or `probe-alt` when built without
+/// `http2`) — same server, same client, two requests, two identities.
 #[tokio::test]
 async fn the_profile_selection_reaches_the_wire_per_request() {
     let fixture = fixture().await;
@@ -153,12 +164,49 @@ async fn the_profile_selection_reaches_the_wire_per_request() {
     let default_body = get(&client, &fixture.target).await;
     assert_eq!(default_body, "alpn=http/1.1");
 
-    let stream_target = fixture
+    #[cfg(feature = "http2")]
+    {
+        let stream_target = fixture
+            .target
+            .clone()
+            .with_tls_profile(Preset::AntigravityCliStream.name());
+        let stream_body = get(&client, &stream_target).await;
+        assert_eq!(stream_body, "alpn=h2", "the stream preset presents h2");
+    }
+
+    #[cfg(not(feature = "http2"))]
+    {
+        let alt_target = fixture.target.clone().with_tls_profile("probe-alt");
+        let alt_body = get(&client, &alt_target).await;
+        assert_eq!(alt_body, "alpn=probe-alt");
+    }
+}
+
+/// Negotiating `h2` via ALPN while HTTP/2 is explicitly disabled on the target
+/// must fail closed rather than write HTTP/1.1 bytes onto an HTTP/2 wire.
+#[tokio::test]
+async fn alpn_h2_under_http1_only_target_fails_closed() {
+    let fixture = fixture().await;
+    let client = pinned_client(&fixture);
+    let h1_only_with_h2_alpn = fixture
         .target
         .clone()
+        .with_protocol(HttpProtocol::Http1)
         .with_tls_profile(Preset::AntigravityCliStream.name());
-    let stream_body = get(&client, &stream_target).await;
-    assert_eq!(stream_body, "alpn=h2", "the stream preset presents h2");
+
+    let err = client
+        .request(
+            &h1_only_with_h2_alpn,
+            RequestHead::new(Method::GET, "/"),
+            None,
+        )
+        .await
+        .expect_err("ALPN h2 with HttpProtocol::Http1 must fail closed");
+    assert!(
+        err.error().to_string().contains("ALPN negotiated `h2`"),
+        "unexpected error: {}",
+        err.error()
+    );
 }
 
 /// A name nobody registered is a loud connect error listing the known
@@ -252,33 +300,43 @@ async fn the_pool_never_reuses_across_identities() {
         .prewarm(&fixture.target)
         .await
         .expect("prewarm default identity");
-    let stream_target = fixture
-        .target
-        .clone()
-        .with_tls_profile(Preset::AntigravityCliStream.name());
+    let (second_target, expected_second_body) = if cfg!(feature = "http2") {
+        (
+            fixture
+                .target
+                .clone()
+                .with_tls_profile(Preset::AntigravityCliStream.name()),
+            "alpn=h2",
+        )
+    } else {
+        (
+            fixture.target.clone().with_tls_profile("probe-alt"),
+            "alpn=probe-alt",
+        )
+    };
     client
-        .prewarm(&stream_target)
+        .prewarm(&second_target)
         .await
-        .expect("prewarm stream");
+        .expect("prewarm second identity");
 
-    // Each identity's slice holds exactly its own connection: the stream
-    // request cannot consume the default slice and vice versa.
+    // Each identity's slice holds exactly its own connection: the second
+    // identity cannot consume the default slice and vice versa.
     assert_eq!(
         pool.idle_count(&client.pool_key(&fixture.target).expect("plan")),
         1,
         "default identity slice"
     );
     assert_eq!(
-        pool.idle_count(&client.pool_key(&stream_target).expect("plan")),
+        pool.idle_count(&client.pool_key(&second_target).expect("plan")),
         1,
-        "stream identity slice"
+        "second identity slice"
     );
 
     // Both identities still answer their own requests.
     let default_body = get(&client, &fixture.target).await;
     assert_eq!(default_body, "alpn=http/1.1");
-    let stream_body = get(&client, &stream_target).await;
-    assert_eq!(stream_body, "alpn=h2");
+    let second_body = get(&client, &second_target).await;
+    assert_eq!(second_body, expected_second_body);
 }
 
 /// `[INV-TRACE-10]`: the tap sits on the socket, beneath TLS.

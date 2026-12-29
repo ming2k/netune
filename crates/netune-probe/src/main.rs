@@ -39,17 +39,32 @@ fn main() {
         }
     };
 
-    let deadline = options
-        .duration
-        .map(|duration| std::time::Instant::now() + duration);
+    let deadline = match options.duration {
+        Some(duration) => match std::time::Instant::now().checked_add(duration) {
+            Some(deadline) => Some(deadline),
+            None => {
+                eprintln!("netune-probe: --duration exceeds representable clock deadline");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     loop {
-        if let Some(deadline) = deadline
-            && std::time::Instant::now() >= deadline
-        {
-            break;
-        }
-        match capture.next_segment() {
-            Ok(segment) => println!(
+        let next = match deadline {
+            Some(deadline) => {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                capture.next_segment_timeout(remaining)
+            }
+            None => capture.next_segment().map(Some),
+        };
+        match next {
+            Ok(Some(segment)) => println!(
                 "{{\"at_ns\":{},\"dir\":\"{}\",\"len\":{},\"flags\":\"{}\",\"seq\":{},\"ack\":{}}}",
                 segment.at_ns,
                 if segment.outbound { "out" } else { "in" },
@@ -58,6 +73,7 @@ fn main() {
                 segment.seq,
                 segment.ack,
             ),
+            Ok(None) => break,
             Err(error) => {
                 eprintln!("netune-probe: {error}");
                 std::process::exit(1);
@@ -120,8 +136,16 @@ impl Options {
                         .next()
                         .ok_or("--duration needs a value")?
                         .parse()
-                        .map_err(|_| "--duration must be seconds")?;
-                    duration = Some(std::time::Duration::from_secs_f64(seconds.max(0.1)));
+                        .map_err(|_| "--duration must be a finite positive number of seconds")?;
+                    if !seconds.is_finite() || seconds <= 0.0 {
+                        return Err("--duration must be a finite positive number of seconds".into());
+                    }
+                    let parsed = std::time::Duration::try_from_secs_f64(seconds)
+                        .map_err(|_| "--duration is out of range")?;
+                    if parsed.is_zero() {
+                        return Err("--duration must be positive".into());
+                    }
+                    duration = Some(parsed);
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
@@ -163,4 +187,34 @@ fn main() {
          remains available on this platform"
     );
     std::process::exit(1);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Option<Options>, String> {
+        let mut args = vec!["--local", "127.0.0.1:5000", "--remote", "127.0.0.1:443"];
+        args.extend_from_slice(extra);
+        Options::parse(args.into_iter().map(str::to_string))
+    }
+
+    #[test]
+    fn duration_rejects_non_finite_zero_negative_and_overflow() {
+        for bad in ["inf", "-inf", "nan", "NaN", "-1", "0", "0.0", "1e300"] {
+            assert!(
+                parse(&["--duration", bad]).is_err(),
+                "--duration {bad} must be rejected without panicking"
+            );
+        }
+    }
+
+    #[test]
+    fn duration_accepts_valid_positive_seconds() {
+        let opts = parse(&["--duration", "0.25"])
+            .expect("valid duration")
+            .expect("not --help");
+        assert_eq!(opts.duration, Some(std::time::Duration::from_millis(250)));
+    }
 }

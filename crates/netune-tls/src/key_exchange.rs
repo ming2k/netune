@@ -166,6 +166,13 @@ pub fn offerable_group(group: u16) -> bool {
     classical_spec(group).is_some() || hybrid_spec(group).is_some()
 }
 
+/// Whether `group` is a classical ECDHE curve usable in TLS 1.2
+/// (`X25519`, `P-256`, `P-384`, `P-521`). Hybrid PQ groups are TLS 1.3 only.
+#[must_use]
+pub fn is_classical_group(group: u16) -> bool {
+    classical_spec(group).is_some()
+}
+
 enum Private {
     Classical(agreement::PrivateKey),
     Hybrid {
@@ -310,12 +317,12 @@ impl ClientKeyShare {
                 } else {
                     (first, second)
                 };
-                let classical_secret = agreement::agree(
+                let classical_secret = crate::zeroize::ZeroizingVec::new(agreement::agree(
                     classical,
                     agreement::UnparsedPublicKey::new(spec.classical, classical_part),
                     failed,
                     |secret| Ok(secret.to_vec()),
-                )?;
+                )?);
                 let ml_kem_secret = kem
                     .decapsulate(kem::Ciphertext::from(kem_part))
                     .map_err(|_| failed)?;

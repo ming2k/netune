@@ -64,10 +64,11 @@ impl TraceId {
         Self(id.into())
     }
 
-    /// Generate a UUIDv7-shaped correlation id.
+    /// Generate an RFC 9562 UUIDv7 correlation id.
     ///
     /// The value combines wall-clock milliseconds, process-local entropy and a
-    /// monotonic counter. It is unique enough to join records; it is not a
+    /// monotonic counter so generated IDs sort chronologically by creation
+    /// timestamp. It is unique enough to join records; it is not a
     /// cryptographic token and must never be used as one.
     pub fn generate() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -86,15 +87,23 @@ impl TraceId {
         };
         let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
         let ms = now_unix_ns() / 1_000_000;
-        let random = splitmix64(seed ^ ms ^ counter);
+        let rand_a_bits = splitmix64(seed ^ ms ^ counter);
+        let rand_b_bits = splitmix64(rand_a_bits ^ counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
 
-        let time_low = (ms & 0xffff_ffff) as u32;
-        let time_mid = ((ms >> 32) & 0xffff) as u16;
-        let time_hi = 0x7000 | ((ms >> 48) & 0x0fff) as u16;
-        let variant = 0x8000 | ((random >> 12) & 0x3fff) as u16;
-        let node = (random & 0xffff_ffff_ffff) as u64;
+        Self::from_uuidv7_parts(ms, rand_a_bits, rand_b_bits)
+    }
+
+    /// Format an RFC 9562 UUIDv7 from a 48-bit Unix millisecond timestamp and
+    /// entropy words (`rand_a` from the high 12 bits of `rand_a_bits`, `rand_b`
+    /// from the low 62 bits of `rand_b_bits`).
+    fn from_uuidv7_parts(ms: u64, rand_a_bits: u64, rand_b_bits: u64) -> Self {
+        let time_hi_32 = ((ms >> 16) & 0xffff_ffff) as u32;
+        let time_mid_16 = (ms & 0xffff) as u16;
+        let ver_rand_a = 0x7000 | ((rand_a_bits >> 52) & 0x0fff) as u16;
+        let var_rand_b_hi = 0x8000 | ((rand_b_bits >> 48) & 0x3fff) as u16;
+        let rand_b_lo = rand_b_bits & 0xffff_ffff_ffff;
         Self(format!(
-            "{time_low:08x}-{time_mid:04x}-{time_hi:04x}-{variant:04x}-{node:012x}"
+            "{time_hi_32:08x}-{time_mid_16:04x}-{ver_rand_a:04x}-{var_rand_b_hi:04x}-{rand_b_lo:012x}"
         ))
     }
 
@@ -556,5 +565,35 @@ mod tests {
         );
         assert_eq!(&parts[2][..1], "7", "version nibble");
         assert!(matches!(&parts[3][..1], "8" | "9" | "a" | "b"), "variant");
+    }
+
+    #[test]
+    fn uuidv7_sorts_chronologically_across_u32_wrap_boundary() {
+        // Across the 32-bit millisecond wrap (2^32 - 1 -> 2^32) and a modern epoch wrap.
+        let before_u32_wrap = TraceId::from_uuidv7_parts(u64::from(u32::MAX), u64::MAX, u64::MAX);
+        let after_u32_wrap = TraceId::from_uuidv7_parts(u64::from(u32::MAX) + 1, 0, 0);
+        assert!(
+            before_u32_wrap.as_str() < after_u32_wrap.as_str(),
+            "later timestamp must sort after earlier across u32 wrap: {} vs {}",
+            before_u32_wrap,
+            after_u32_wrap
+        );
+
+        let before_epoch_wrap = TraceId::from_uuidv7_parts(0x018f_ffff_ffff, u64::MAX, u64::MAX);
+        let after_epoch_wrap = TraceId::from_uuidv7_parts(0x0190_0000_0000, 0, 0);
+        assert!(
+            before_epoch_wrap.as_str() < after_epoch_wrap.as_str(),
+            "{} vs {}",
+            before_epoch_wrap,
+            after_epoch_wrap
+        );
+
+        // RFC 9562 Appendix A.6 reference vector.
+        let rfc_vector = TraceId::from_uuidv7_parts(
+            0x017F_22E2_79B0,
+            0x0CC3u64 << 52,
+            (0x18C4u64 << 48) | 0xDC0C_0C07_398F,
+        );
+        assert_eq!(rfc_vector.as_str(), "017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
     }
 }

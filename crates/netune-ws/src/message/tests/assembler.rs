@@ -51,6 +51,47 @@ fn test_close_payload_validation() {
     // Illegal wire code (1005: No Status Received)
     let illegal = [0x03, 0xED]; // 1005
     assert!(MessageAssembler::parse_close_payload(&illegal).is_err());
+
+    // IANA-registered close codes 1012, 1013, 1014 are wire-legal.
+    for code in [
+        CloseCode::SERVICE_RESTART,
+        CloseCode::TRY_AGAIN_LATER,
+        CloseCode::BAD_GATEWAY,
+    ] {
+        assert!(code.is_wire_legal(), "code {} must be wire-legal", code.0);
+        let payload = code.0.to_be_bytes();
+        let parsed = MessageAssembler::parse_close_payload(&payload)
+            .expect("valid IANA close code")
+            .expect("reason");
+        assert_eq!(parsed.code, code);
+    }
+
+    // Reserved / internal-only close codes remain wire-illegal.
+    for raw in [999, 1004, 1005, 1006, 1015, 1016, 2999, 5000] {
+        assert!(
+            !CloseCode(raw).is_wire_legal(),
+            "code {raw} must be illegal"
+        );
+        assert!(MessageAssembler::parse_close_payload(&raw.to_be_bytes()).is_err());
+    }
+
+    // Close payload > 125 bytes must be rejected even when called directly.
+    let mut oversize = vec![0x03, 0xE8];
+    oversize.extend(std::iter::repeat_n(b'a', 124));
+    assert_eq!(oversize.len(), 126);
+    let err = MessageAssembler::parse_close_payload(&oversize).unwrap_err();
+    match err {
+        WsError::Protocol { code, .. } => assert_eq!(code, CloseCode::PROTOCOL_ERROR),
+        other => panic!("Expected protocol error, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_unfragmented_text_exceeding_max_message_bytes_is_rejected() {
+    let mut assembler = MessageAssembler::new(8);
+    let frame = Frame::text(Bytes::from_static(b"012345678"));
+    let err = assembler.process_frame(frame).unwrap_err();
+    assert_eq!(err, WsError::PayloadTooLarge { length: 9, max: 8 });
 }
 
 #[test]

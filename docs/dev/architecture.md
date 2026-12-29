@@ -24,7 +24,7 @@ This document codifies the workspace topology, dependency direction, and non-neg
               │ http3 ──► quic ──┬───────┘
               └──────────────────┤
                                  ▼
-              (quic → io, trace, egress)
+              (quic → trace, egress)
 
 ┌──────────────────────────────────────────────────────────────┐
 │ netune-probe (independent leaf)                              │
@@ -46,7 +46,7 @@ This document codifies the workspace topology, dependency direction, and non-neg
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**Dependency rule**: no leaf depends on an orchestrator; `netune` and `netune-server` never depend on each other (`[INV-SERVER-01]`, ADR-0011); `netune-probe` depends on no workspace crate at all. Leaves may depend on other leaves only along the edges the topology table permits (`netune-io → netune-trace`; `netune-diagnostics → netune-trace`; `netune-quic → netune-egress, netune-io, netune-trace`; `netune-http3 → netune-quic, netune-trace`; `netune-webtransport → netune-http3, netune-quic`; `netune-tls → netune-trace`; `netune-server → netune-http3, netune-quic` for the optional H3 ingress). Any edge not in that table — a leaf importing an orchestrator, an orchestrator importing the other orchestrator, or a cycle — is an architectural inversion and is rejected by the gate `.github/scripts/check-architecture.py`.
+**Dependency rule**: no leaf depends on an orchestrator; `netune` and `netune-server` never depend on each other (`[INV-SERVER-01]`, ADR-0011); `netune-probe` depends on no workspace crate at all. Leaves may depend on other leaves only along the edges the topology table permits (`netune-io → netune-trace`; `netune-diagnostics → netune-trace`; `netune-quic → netune-egress, netune-trace`; `netune-http3 → netune-quic, netune-trace`; `netune-webtransport → netune-http3, netune-quic`; `netune-tls` has zero workspace production dependencies; `netune-server → netune-http3, netune-quic` for the optional H3 ingress). Any edge not in that table — a leaf importing an orchestrator, an orchestrator importing the other orchestrator, or a cycle — is an architectural inversion and is rejected by the gate `.github/scripts/check-architecture.py`.
 
 `test-support` is a separate, test-only leaf: scripted I/O, loopback
 pairs and self-signed TLS identities shared by the suites. It depends on no
@@ -86,7 +86,7 @@ and entry-point rules are [ADR-0044](../adr/0044-test-architecture-nextest-and-t
 ### 2.3.1 Codec Role Symmetry (ADR-0011, ADR-0012)
 
 - **Red-line**: a codec may understand both wire roles (`Role::Client` for `netune-ws`, response/request direction for `netune-http1`, `Role::Client`/`Role::Server` for `netune-http2`), because a one-directional codec cannot be differential-tested against an oracle in the direction it lacks. Symmetry is never exposed as a transport surface: the role a codec supports and the direction an orchestrator permits are independent facts.
-- **Enforcement**: `netune-http1`'s two readers share one `StreamState` (`[INV-SERVER-04]`) and `netune-http2`'s two roles share one `H2Connection` (`[INV-SERVER-08]`); `netune` never constructs a server-direction role, and `netune-server` never constructs a client-direction one.
+- **Enforcement**: `netune-http1`'s two readers share one `Stream<R>` (`[INV-SERVER-04]`) and `netune-http2`'s two roles share one `H2Connection` (`[INV-SERVER-08]`); `netune` never constructs a server-direction role, and `netune-server` never constructs a client-direction one.
 
 ### 2.3.2 One Protocol Per Connection (ADR-0012)
 
@@ -115,7 +115,7 @@ and entry-point rules are [ADR-0044](../adr/0044-test-architecture-nextest-and-t
 ### 2.4.3 Owned QUIC (ADR-0028)
 
 - **Red-line**: `netune-quic` owns the RFC 9000 state machine, RFC 9001 packet-protection wiring and RFC 9002 recovery; `quinn`/`quinn-proto` never appear in the production graph.
-- **Engine**: `wire` (varints, packet headers, frames, transport parameters), `crypto` (rustls packet protection and TLS handshake), `owned::core` (spaces, streams, ACK, flow control) and `owned::endpoint` (UDP routing and async handles).
+- **Engine**: `wire` (varints, packet headers, frames, transport parameters), `crypto` (rustls packet protection and TLS handshake), `core` (spaces, streams, ACK, flow control), `endpoint` (UDP routing and async handles), `session` (0-RTT ticket and transport-parameter cache), and `congestion` (NewReno/Cubic/BBR) live directly at the `netune-quic` crate root.
 - **Crypto**: Initial/Handshake/1-RTT keys and packet/header protection come from `rustls::quic` backed by `aws-lc-rs`; no owned cipher or HKDF.
 - **Lifecycle**: Retry/address validation, keyed stateless reset, 1-RTT key update, fast loss detection, receive-window top-up, QUIC v2 and Version Negotiation are owned by `netune-quic` (ADR-0029).
 - **H3 extensions**: RFC 9297 datagrams, RFC 9297 capsules and RFC 9220 extended CONNECT are owned by `netune-http3` (ADR-0030, ADR-0032). WebTransport over HTTP/3 is a separate `netune-webtransport` product layer pinned to draft-17 (ADR-0033); H3/QUIC only expose generic seams and reliable-reset support.
@@ -123,7 +123,7 @@ and entry-point rules are [ADR-0044](../adr/0044-test-architecture-nextest-and-t
 - **Consumer seams**: a per-connection `QuicUdpSocketFactory` (invoked after confinement and before the first Initial), a per-connection `CongestionControllerFactory`, `QuicProfile.keep_alive`, RFC 9000 idle timeout and verified `peer_certificates` are the only product extension points. They never grant flow-control credit, change packet sizing or bypass TLS verification (ADR-0034).
 - **Handshake failures are values**: `Endpoint::accept` separates `EndpointClosed` from `Handshake`; a failed peer is observable and non-fatal, and `H3Server` publishes it to a bounded observer channel instead of stopping the listener (ADR-0035, `[INV-QUIC-23]`, `[INV-SERVER-25]`).
 - **Path MTU is measured, not assumed**: packets start at the 1200-byte floor; only an ACKed probe may raise `validated_mtu`, and probes never carry application frames (ADR-0036, `[INV-QUIC-24]`).
-- **Enforcement**: `crates/netune-quic/src/{wire,crypto,owned}/`, `ARCH-005` with an empty `ALLOWED_RUNTIME_DEPS`, the quinn differential tests, and the consumer-seam tests in `tests/e2e/quic_owned_server.rs`.
+- **Enforcement**: `crates/netune-quic/src/{wire,crypto,core,endpoint,session,congestion}`, `ARCH-005` rejecting third-party QUIC runtimes, the quinn differential tests, and the consumer-seam tests in `tests/e2e/quic_owned_server.rs`.
 
 ### 2.4.4 Owned Egress TLS (ADR-0045)
 

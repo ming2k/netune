@@ -26,15 +26,18 @@ pub enum Prf12 {
 
 /// The hash a TLS 1.2 Finished is taken over (RFC 5246 §7.4.9): the PRF's
 /// own hash, or the MD5||SHA-1 pair for the dual PRF.
-pub fn handshake_hash(prf: Prf12, messages: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+/// [`ScheduleError::Expand`] when the MD5 primitive refuses the digest.
+pub fn handshake_hash(prf: Prf12, messages: &[u8]) -> Result<Vec<u8>, ScheduleError> {
     match prf {
-        Prf12::Sha256 => digest::digest(&SHA256, messages).as_ref().to_vec(),
-        Prf12::Sha384 => digest::digest(&SHA384, messages).as_ref().to_vec(),
+        Prf12::Sha256 => Ok(digest::digest(&SHA256, messages).as_ref().to_vec()),
+        Prf12::Sha384 => Ok(digest::digest(&SHA384, messages).as_ref().to_vec()),
         Prf12::Md5Sha1 => {
             let mut hash = Vec::with_capacity(36);
-            hash.extend_from_slice(&md5(messages));
+            hash.extend_from_slice(&md5(messages)?);
             hash.extend_from_slice(digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, messages).as_ref());
-            hash
+            Ok(hash)
         }
     }
 }

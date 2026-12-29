@@ -5,8 +5,6 @@
 //! origin's response arrives, the trace records the tunnel, and the credentials
 //! (when configured) actually appear on the wire.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::sync::{Arc, Mutex};
 
 use http::Method;

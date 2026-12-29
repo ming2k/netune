@@ -109,3 +109,49 @@ fn diff_reports_the_terminal_code_change() {
     std::fs::remove_dir_all(left_bundle.directory).ok();
     std::fs::remove_dir_all(right_bundle.directory).ok();
 }
+
+#[test]
+fn help_and_version_flags_succeed() {
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_netune-diagnose"))
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(help.status.success(), "{help:?}");
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("inspect"), "{help_stdout}");
+    assert!(help_stdout.contains("diff"), "{help_stdout}");
+
+    let version = std::process::Command::new(env!("CARGO_BIN_EXE_netune-diagnose"))
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert!(version.status.success(), "{version:?}");
+    let version_stdout = String::from_utf8_lossy(&version.stdout);
+    assert!(
+        version_stdout.contains(env!("CARGO_PKG_VERSION")),
+        "{version_stdout}"
+    );
+}
+
+#[test]
+fn oversized_bundle_file_is_rejected() {
+    let directory = temp_dir("oversized");
+    std::fs::create_dir_all(&directory).expect("mkdir");
+    let file = std::fs::File::create(directory.join("trace.json")).expect("create");
+    // Sparse 65 MiB file exceeds the 64 MiB cap without writing 65 MiB to disk.
+    file.set_len(65 * 1024 * 1024).expect("set_len");
+    drop(file);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_netune-diagnose"))
+        .arg("inspect")
+        .arg(&directory)
+        .output()
+        .expect("run netune-diagnose");
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exceeds maximum supported size"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(&directory).ok();
+}

@@ -21,7 +21,7 @@ use netune_http2::server::{
     H2Handler, H2Request, H2Response as ServerH2Response, NoObserver, ResponseFuture,
     ServerSession, ServerSessionConfig, SessionEnd,
 };
-use netune_http2::{H2ClientConnection, H2Fingerprint, H2ResponseEvent};
+use netune_http2::{H2ClientConnection, H2Fingerprint, H2RequestHead, H2ResponseEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
@@ -142,14 +142,16 @@ async fn client_roundtrips_continuation_hpack_dynamic_table_and_trailers_against
     let (_sender, head_fut, reader) = session
         .open_request(
             None,
-            "POST",
-            "example.test",
-            "https",
-            "/echo",
-            &big_headers,
+            H2RequestHead::new(
+                "POST",
+                "example.test",
+                "https",
+                "/echo",
+                session.request_profile(),
+            )
+            .with_headers(&big_headers),
             Some(Bytes::from_static(b"payload-1")),
             false,
-            session.request_profile(),
         )
         .await
         .expect("open req 1");
@@ -171,14 +173,16 @@ async fn client_roundtrips_continuation_hpack_dynamic_table_and_trailers_against
     let (_sender, head_fut, reader) = session
         .open_request(
             None,
-            "POST",
-            "example.test",
-            "https",
-            "/echo2",
-            &repeat_headers,
+            H2RequestHead::new(
+                "POST",
+                "example.test",
+                "https",
+                "/echo2",
+                session.request_profile(),
+            )
+            .with_headers(&repeat_headers),
             Some(Bytes::from_static(b"payload-2")),
             false,
-            session.request_profile(),
         )
         .await
         .expect("open req 2");
@@ -196,14 +200,15 @@ async fn client_roundtrips_continuation_hpack_dynamic_table_and_trailers_against
     let (_sender, head_fut, reader) = session
         .open_request(
             None,
-            "GET",
-            "example.test",
-            "https",
-            "/big-response-headers",
-            &[],
+            H2RequestHead::new(
+                "GET",
+                "example.test",
+                "https",
+                "/big-response-headers",
+                session.request_profile(),
+            ),
             None,
             false,
-            session.request_profile(),
         )
         .await
         .expect("open big resp headers");
@@ -217,14 +222,15 @@ async fn client_roundtrips_continuation_hpack_dynamic_table_and_trailers_against
     let (_sender, head_fut, reader) = session
         .open_request(
             None,
-            "GET",
-            "example.test",
-            "https",
-            "/trailers",
-            &[],
+            H2RequestHead::new(
+                "GET",
+                "example.test",
+                "https",
+                "/trailers",
+                session.request_profile(),
+            ),
             None,
             false,
-            session.request_profile(),
         )
         .await
         .expect("open trailers");
@@ -286,17 +292,19 @@ async fn client_concurrent_streams_and_flow_control_boundaries_against_h2_server
             let payload: Vec<u8> = (0..(96 * 1024))
                 .map(|i| idx.wrapping_add(i as u8))
                 .collect();
+            let path = format!("/stream/{idx}");
             let (sender, head_fut, reader) = session
                 .open_request(
                     None,
-                    "POST",
-                    "example.test",
-                    "https",
-                    &format!("/stream/{idx}"),
-                    &[],
+                    H2RequestHead::new(
+                        "POST",
+                        "example.test",
+                        "https",
+                        &path,
+                        session.request_profile(),
+                    ),
                     None,
                     true,
-                    session.request_profile(),
                 )
                 .await
                 .expect("open concurrent stream");
@@ -391,14 +399,15 @@ async fn client_early_rst_and_server_goaway_against_h2_server() {
         let (_s, head_fut, mut reader) = session
             .open_request(
                 None,
-                "GET",
-                "example.test",
-                "https",
-                "/cancel-me",
-                &[],
+                H2RequestHead::new(
+                    "GET",
+                    "example.test",
+                    "https",
+                    "/cancel-me",
+                    session.request_profile(),
+                ),
                 None,
                 false,
-                session.request_profile(),
             )
             .await
             .unwrap();
@@ -417,14 +426,15 @@ async fn client_early_rst_and_server_goaway_against_h2_server() {
     let (_s, head_fut, _reader) = session
         .open_request(
             None,
-            "GET",
-            "example.test",
-            "https",
-            "/peer-reset",
-            &[],
+            H2RequestHead::new(
+                "GET",
+                "example.test",
+                "https",
+                "/peer-reset",
+                session.request_profile(),
+            ),
             None,
             false,
-            session.request_profile(),
         )
         .await
         .unwrap();
@@ -438,14 +448,15 @@ async fn client_early_rst_and_server_goaway_against_h2_server() {
     let (_s, head_fut, reader) = session
         .open_request(
             None,
-            "GET",
-            "example.test",
-            "https",
-            "/ok",
-            &[],
+            H2RequestHead::new(
+                "GET",
+                "example.test",
+                "https",
+                "/ok",
+                session.request_profile(),
+            ),
             None,
             false,
-            session.request_profile(),
         )
         .await
         .unwrap();
@@ -457,14 +468,15 @@ async fn client_early_rst_and_server_goaway_against_h2_server() {
     let (_s, head_fut, reader) = session
         .open_request(
             None,
-            "GET",
-            "example.test",
-            "https",
-            "/trigger-goaway",
-            &[],
+            H2RequestHead::new(
+                "GET",
+                "example.test",
+                "https",
+                "/trigger-goaway",
+                session.request_profile(),
+            ),
             None,
             false,
-            session.request_profile(),
         )
         .await
         .unwrap();
@@ -799,14 +811,15 @@ async fn both_implementations_reject_unexpected_continuation_frame() {
     let (_s, head_fut, _r) = session
         .open_request(
             None,
-            "GET",
-            "example.test",
-            "https",
-            "/",
-            &[],
+            H2RequestHead::new(
+                "GET",
+                "example.test",
+                "https",
+                "/",
+                session.request_profile(),
+            ),
             None,
             false,
-            session.request_profile(),
         )
         .await
         .unwrap();

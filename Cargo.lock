@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "netune"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "brotli",
@@ -840,7 +840,6 @@ dependencies = [
  "netune-tls",
  "netune-trace",
  "netune-ws",
- "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "socket2",
@@ -850,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "netune-diagnostics"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "netune-trace",
  "serde",
@@ -859,25 +858,24 @@ dependencies = [
 
 [[package]]
 name = "netune-egress"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "netune-http1"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
- "serde_json",
  "test-support",
  "tokio",
 ]
 
 [[package]]
 name = "netune-http2"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "h2",
@@ -888,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "netune-http3"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "h3",
@@ -897,7 +895,6 @@ dependencies = [
  "netune-quic",
  "netune-trace",
  "quinn",
- "rcgen",
  "rustls",
  "test-support",
  "thiserror 2.0.20",
@@ -906,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "netune-io"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "netune-trace",
  "tokio",
@@ -914,21 +911,20 @@ dependencies = [
 
 [[package]]
 name = "netune-probe"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "netune-quic"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
  "netune-egress",
  "netune-trace",
  "quinn",
- "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "socket2",
@@ -939,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "netune-server"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "h2",
@@ -951,15 +947,15 @@ dependencies = [
  "netune-io",
  "netune-quic",
  "netune-trace",
- "rcgen",
  "rustls",
+ "test-support",
  "tokio",
  "tokio-rustls",
 ]
 
 [[package]]
 name = "netune-tls"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -977,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "netune-trace"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -985,14 +981,12 @@ dependencies = [
 
 [[package]]
 name = "netune-webtransport"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "http",
  "netune-http3",
  "netune-quic",
- "rcgen",
- "rustls",
  "test-support",
  "thiserror 2.0.20",
  "tokio",
@@ -1000,12 +994,10 @@ dependencies = [
 
 [[package]]
 name = "netune-ws"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bytes",
- "http",
- "tokio",
  "tokio-tungstenite",
 ]
 
@@ -1589,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -2071,7 +2063,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workspace-tests"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "brotli",
  "bytes",
@@ -2088,7 +2080,6 @@ dependencies = [
  "netune-webtransport",
  "netune-ws",
  "quinn",
- "rcgen",
  "rustls",
  "test-support",
  "tokio",

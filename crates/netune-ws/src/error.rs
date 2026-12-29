@@ -3,6 +3,7 @@ use std::fmt;
 use crate::frame::CloseCode;
 
 /// WebSocket protocol and codec errors.
+#[non_exhaustive]
 #[derive(Debug, PartialEq, Eq)]
 pub enum WsError {
     /// A violation of RFC 6455 framing, opcode, masking, or control frame invariants.
@@ -19,8 +20,6 @@ pub enum WsError {
         /// Configured ceiling in bytes.
         max: usize,
     },
-    /// Text frame or close reason is not valid UTF-8.
-    InvalidUtf8,
     /// Handshake negotiation failed (non-101 status, invalid headers, or key mismatch).
     HandshakeFailed(String),
     /// Connection stream terminated prematurely.
@@ -39,7 +38,6 @@ impl fmt::Display for WsError {
                     "WebSocket payload too large: {length} bytes (limit {max})"
                 )
             }
-            Self::InvalidUtf8 => write!(f, "WebSocket text payload contains invalid UTF-8"),
             Self::HandshakeFailed(reason) => write!(f, "WebSocket handshake failed: {reason}"),
             Self::UnexpectedEof => write!(f, "WebSocket connection closed unexpectedly"),
         }

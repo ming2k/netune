@@ -110,14 +110,20 @@ impl Decoder {
             });
         }
         let base = if required == 0 {
-            0
+            if sign != 0 {
+                return Err(QpackError::InvalidRequiredInsertCount);
+            }
+            delta
         } else if sign == 0 {
             required
                 .checked_add(delta)
                 .ok_or(QpackError::InvalidRequiredInsertCount)?
         } else {
+            let step = delta
+                .checked_add(1)
+                .ok_or(QpackError::InvalidRequiredInsertCount)?;
             required
-                .checked_sub(delta + 1)
+                .checked_sub(step)
                 .ok_or(QpackError::InvalidRequiredInsertCount)?
         };
 
@@ -365,19 +371,6 @@ pub fn decode_required_insert_count(
         return Err(QpackError::InvalidRequiredInsertCount);
     }
     Ok(required)
-}
-
-/// Encode the Required Insert Count transform. The inverse of
-/// [`decode_required_insert_count`].
-pub fn encode_required_insert_count(required: u64, max_capacity: usize) -> Result<u64, QpackError> {
-    if required == 0 {
-        return Ok(0);
-    }
-    let max_entries = max_capacity / 32;
-    if max_entries == 0 {
-        return Err(QpackError::InvalidRequiredInsertCount);
-    }
-    Ok(required % (2 * max_entries as u64) + 1)
 }
 
 #[cfg(test)]

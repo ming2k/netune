@@ -84,6 +84,7 @@ pub struct H1WireProfile {
     id: ProfileId,
     casing: HeaderCasing,
     order: Vec<String>,
+    tail_order: Vec<String>,
     caller_sort: CallerHeaderSort,
 }
 
@@ -98,8 +99,20 @@ impl H1WireProfile {
             id: id.into(),
             casing,
             order: order.into_iter().map(Into::into).collect(),
+            tail_order: Vec::new(),
             caller_sort: CallerHeaderSort::default(),
         }
+    }
+
+    /// Pin headers that belong *after* all unnamed caller headers (for example
+    /// transport-stamped `accept-encoding` in Go `net/http`).
+    #[must_use]
+    pub fn with_tail_order(
+        mut self,
+        tail_order: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.tail_order = tail_order.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Set how headers the profile does not name are ordered.
@@ -201,9 +214,9 @@ impl H1WireProfile {
                 "transfer-encoding",
                 "authorization",
                 "content-type",
-                "accept-encoding",
             ],
         )
+        .with_tail_order(["accept-encoding"])
         .with_caller_sort(CallerHeaderSort::CanonicalKey)
     }
 
@@ -252,11 +265,22 @@ impl H1WireProfile {
         );
     }
 
-    fn position(&self, name: &str) -> usize {
-        self.order
+    fn position(&self, name: &str) -> (u8, usize) {
+        if let Some(pos) = self
+            .order
             .iter()
             .position(|candidate| candidate.eq_ignore_ascii_case(name))
-            .unwrap_or(self.order.len())
+        {
+            return (0, pos);
+        }
+        if let Some(pos) = self
+            .tail_order
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(name))
+        {
+            return (2, pos);
+        }
+        (1, 0)
     }
 
     fn spell(&self, name: &str) -> String {
@@ -612,10 +636,10 @@ impl H2Registry {
         let id = match tls_profile {
             Some("safari-current") => "safari-18",
             Some("firefox-current") => "firefox-132",
-            // The CLI's h2 paths as of 1.5.12: Clearcut telemetry and the
-            // auto-updater. The Cloud Code calls — unary and streaming —
-            // are HTTP/1.1 and never reach this mapping.
-            Some("antigravity-cli-stream") => "go-nethttp",
+            // Go-shaped TLS identities pair with Go's HTTP/2 transport profile.
+            Some("antigravity-cli-stream") | Some("go-standard") | Some("netune-default") => {
+                "go-nethttp"
+            }
             // The CLI's HTTP/1.1 paths open no h2 connection at all, so they
             // pair with none (ADR-0047, [INV-TLS-10]).
             Some("antigravity-cli-unary") => return None,
@@ -710,6 +734,7 @@ mod tests {
     #[test]
     fn antigravity_cli_sorts_unnamed_caller_headers_by_canonical_key() {
         let mut head = RequestHead::new(Method::POST, "/v1internal:loadCodeAssist")
+            .with_header("accept-encoding", "gzip")
             .with_header("x-zulu", "1")
             .with_header("authorization", "Bearer x")
             .with_header("x-alpha", "2")
@@ -730,8 +755,9 @@ mod tests {
                 "Content-Type",
                 "X-Alpha",
                 "X-Zulu",
+                "Accept-Encoding",
             ],
-            "stamped positions first, unnamed caller headers canonical-sorted"
+            "stamped positions first, unnamed caller headers canonical-sorted, Accept-Encoding last"
         );
     }
 

@@ -491,6 +491,27 @@ impl ServerConfig {
         self
     }
 
+    /// Enable or disable persistent HTTP/1.1 keep-alive reuse.
+    #[must_use]
+    pub const fn with_keep_alive(mut self, keep_alive: bool) -> Self {
+        self.keep_alive = keep_alive;
+        self
+    }
+
+    /// Set the capacity of each connection's trace ring.
+    #[must_use]
+    pub const fn with_trace_capacity(mut self, capacity: usize) -> Self {
+        self.trace_capacity = capacity;
+        self
+    }
+
+    /// Set the per-connection cap on concurrent incomplete HTTP/3 request heads.
+    #[must_use]
+    pub const fn with_max_pending_h3_heads(mut self, max: usize) -> Self {
+        self.max_pending_h3_heads = max;
+        self
+    }
+
     /// Reject any value that would make a bound useless.
     ///
     /// Zero is refused rather than silently treated as one: a listener that accepts nothing
@@ -558,22 +579,31 @@ impl ServerConfig {
         self.protocols.validate()?;
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
-            if self.protocols.alpn().is_empty() {
+            let offered = self.protocols.alpn();
+            if offered.is_empty() {
                 return Err(crate::service::BindError::Invalid(
                     "a TLS listener must offer at least one ALPN protocol",
                 ));
             }
-            // The configuration must actually advertise what the listener claims to serve, or ALPN
-            // would select something the dispatcher then refuses.
+            // The TLS configuration and `protocols` must advertise the exact same
+            // set: missing a protocol drops advertised capability, and advertising an
+            // unserved protocol would negotiate ALPN only to refuse it post-handshake.
             let advertised: Vec<&[u8]> = tls
                 .configured_alpn
                 .iter()
                 .map(std::vec::Vec::as_slice)
                 .collect();
-            for protocol in self.protocols.alpn() {
+            for protocol in &offered {
                 if !advertised.contains(&protocol.as_slice()) {
                     return Err(crate::service::BindError::Invalid(
                         "the TLS configuration's ALPN list does not advertise every protocol `protocols` serves",
+                    ));
+                }
+            }
+            for protocol in &advertised {
+                if !offered.iter().any(|item| item.as_slice() == *protocol) {
+                    return Err(crate::service::BindError::Invalid(
+                        "the TLS configuration's ALPN list advertises a protocol that `protocols` does not serve",
                     ));
                 }
             }

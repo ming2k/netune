@@ -674,7 +674,7 @@ fn compressed_certificate_decompresses_zlib_and_brotli_and_hashes_wire_message()
                 share: s.share.clone(),
             })
             .collect();
-        let hello = ClientHello::go_identity(crate::hello::GoIdentity {
+        let mut hello = ClientHello::go_identity(crate::hello::GoIdentity {
             server_name: "localhost",
             alpn: &[b"http/1.1"],
             random: [0x11; 32],
@@ -682,6 +682,38 @@ fn compressed_certificate_decompresses_zlib_and_brotli_and_hashes_wire_message()
             key_shares: entries,
             cipher_suites: None,
             kx_groups: None,
+        });
+        // Without offering compress_certificate, the server's CompressedCertificate is refused.
+        let unoffered_shares = ClientKeyShare::generate(&[0x001d]).expect("shares");
+        let unoffered_entries = unoffered_shares
+            .iter()
+            .map(|s| KeyShareEntry {
+                group: s.group,
+                share: s.share.clone(),
+            })
+            .collect();
+        let unoffered_hello = ClientHello::go_identity(crate::hello::GoIdentity {
+            server_name: "localhost",
+            alpn: &[b"http/1.1"],
+            random: [0x11; 32],
+            session_id: &[0x22; 32],
+            key_shares: unoffered_entries,
+            cipher_suites: None,
+            kx_groups: None,
+        });
+        let mut unoffered =
+            ClientHandshake::start(unoffered_hello, unoffered_shares, AcceptAny).expect("start");
+        unoffered.flight_stage = super::FlightStage::Certificate;
+        assert!(matches!(
+            unoffered.process_compressed_certificate(&msg),
+            Err(super::HandshakeError::NegotiationFailed { .. })
+        ));
+
+        // When the algorithm is offered in ClientHello, decompression succeeds.
+        hello.extensions.push(crate::hello::Extension {
+            body: crate::hello::ExtensionBody::CompressCertificate {
+                algorithms: vec![alg],
+            },
         });
         let mut machine = ClientHandshake::start(hello, shares, AcceptAny).expect("start");
         let before_len = machine.transcript.len();
@@ -1392,4 +1424,125 @@ fn server_hello_and_hrr_reject_duplicates_forbidden_extensions_empty_fragments_a
         m.progress(&valid_ccs),
         Err(super::HandshakeError::UnexpectedRecord { .. })
     ));
+}
+
+#[test]
+fn tls12_downgrade_sentinels_are_rejected_when_tls13_was_offered() {
+    for sentinel in [*b"DOWNGRD\x01", *b"DOWNGRD\x00"] {
+        let mut m = go_test_handshake();
+        let mut sh = encode_server_hello_record(0xc02f, &[(0xff01, vec![0x00]), (0x0017, vec![])]);
+        // Record header (5) + handshake header (4) + legacy_version (2) + random[0..24] (24) = 35
+        sh[35..43].copy_from_slice(&sentinel);
+        assert!(
+            matches!(
+                m.progress(&sh),
+                Err(super::HandshakeError::ProtocolViolation { .. })
+            ),
+            "sentinel {sentinel:?} must trigger RFC 8446 §4.1.3 downgrade rejection"
+        );
+    }
+}
+
+#[test]
+fn tls12_chacha20_and_p256_interop_against_rustls_server() {
+    for (suite, kx_group) in [
+        (
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ),
+        (
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        ),
+    ] {
+        let identity = test_support::tls::identity(&["localhost"], &[b"http/1.1"]);
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites = vec![suite];
+        provider.kx_groups = vec![kx_group];
+        let mut server_config =
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![identity.certificate.clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key.clone()),
+                    ),
+                )
+                .expect("server cert");
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut server =
+            rustls::ServerConnection::new(std::sync::Arc::new(server_config)).expect("server");
+
+        let shares = ClientKeyShare::generate(&[0x001d]).expect("shares");
+        let entries = shares
+            .iter()
+            .map(|s| KeyShareEntry {
+                group: s.group,
+                share: s.share.clone(),
+            })
+            .collect();
+        let hello = ClientHello::go_identity(crate::hello::GoIdentity {
+            server_name: "localhost",
+            alpn: &[b"http/1.1"],
+            random: [0x33; 32],
+            session_id: &[0x44; 32],
+            key_shares: entries,
+            cipher_suites: None,
+            kx_groups: None,
+        });
+        let mut client = ClientHandshake::start(hello, shares, AcceptAny).expect("start");
+        let ch = client.take_output();
+        let mut cur = std::io::Cursor::new(ch);
+        server.read_tls(&mut cur).expect("server read CH");
+        server.process_new_packets().expect("server process CH");
+        let mut server_flight = Vec::new();
+        server
+            .write_tls(&mut server_flight)
+            .expect("server write flight");
+
+        assert!(matches!(
+            client.progress(&server_flight).expect("client progress 1"),
+            HandshakeProgress::Blocked
+        ));
+        let client_flight = client.take_output();
+        assert!(!client_flight.is_empty());
+        let mut cur = std::io::Cursor::new(client_flight);
+        server.read_tls(&mut cur).expect("server read CKE+Finished");
+        server.process_new_packets().expect("server process CKE");
+
+        let mut server_fin = Vec::new();
+        server
+            .write_tls(&mut server_fin)
+            .expect("server write Finished");
+        let established = match client.progress(&server_fin).expect("client progress 2") {
+            HandshakeProgress::Established(est) => *est,
+            other => panic!("expected Established, got {other:?}"),
+        };
+
+        // Round-trip application data in both directions to verify ChaCha20 AAD & P-256 ECDHE.
+        let (write_p, read_p) = match &established.protectors {
+            super::Protectors::Tls12 { write, read, .. } => (write, read),
+            other => panic!("expected Tls12 protectors, got {other:?}"),
+        };
+        let app_req = write_p
+            .seal(1, crate::record::CONTENT_APPLICATION_DATA, b"ping-12")
+            .expect("seal client app");
+        let mut cur = std::io::Cursor::new(app_req);
+        server.read_tls(&mut cur).expect("server read app");
+        server.process_new_packets().expect("server process app");
+        let mut got = [0u8; 7];
+        std::io::Read::read_exact(&mut server.reader(), &mut got).expect("server plain");
+        assert_eq!(&got, b"ping-12");
+
+        std::io::Write::write_all(&mut server.writer(), b"pong-12").expect("server write app");
+        let mut app_resp = Vec::new();
+        server
+            .write_tls(&mut app_resp)
+            .expect("server write tls app");
+        let (ct, plain) = read_p.open(1, &app_resp).expect("open server app");
+        assert_eq!(ct, crate::record::CONTENT_APPLICATION_DATA);
+        assert_eq!(plain, b"pong-12");
+    }
 }

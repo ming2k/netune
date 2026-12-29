@@ -18,9 +18,9 @@
 use bytes::BytesMut;
 use netune_http3::{Capsule, H3Client, H3ExtensionStream, H3ServerConnection, H3SettingsProfile};
 use netune_quic::QuicConnector;
-use netune_quic::owned::{Endpoint, ServerConfigOwned};
 use netune_quic::profile::QuicProfile;
 use netune_quic::wire::transport_parameters::TransportParameters;
+use netune_quic::{Endpoint, ServerConfig};
 use netune_webtransport::{
     ControlCapsule, SETTINGS_WT_ENABLED, SETTINGS_WT_ENABLED_DRAFT16, SETTINGS_WT_INITIAL_MAX_DATA,
     SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI, SETTINGS_WT_INITIAL_MAX_STREAMS_UNI, SessionId,
@@ -52,7 +52,7 @@ async fn independent_wire_client_completes_bidi_uni_and_datagram_exchange() {
     let tls = tls_pair();
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: tls.server.clone(),
             transport: transport(),
             retry: false,
@@ -226,7 +226,7 @@ async fn run_wire_server_with_codepoint(wt_enabled_codepoint: u64) {
     let tls = tls_pair();
     let endpoint = Endpoint::server(
         "127.0.0.1:0",
-        ServerConfigOwned {
+        ServerConfig {
             tls: tls.server.clone(),
             transport: transport(),
             retry: false,

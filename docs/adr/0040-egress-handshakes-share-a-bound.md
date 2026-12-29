@@ -151,5 +151,5 @@ making progress. Write and read both live inside the same future.
   [ADR-0005](0005-keepalive-socket-culling-absorption.md),
   [ADR-0008](0008-datagram-transport-and-socks5-udp-association.md),
   [ADR-0017](0017-tiered-observation-and-connection-identity.md)
-- Verification: `docs/dev/testing.md` §1 and the integration tests named in
+- Verification: `docs/dev/guides/testing.md` §1 and the integration tests named in
   `[INV-TRANSPORT-05]`.

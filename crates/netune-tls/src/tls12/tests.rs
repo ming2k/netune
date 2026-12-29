@@ -107,9 +107,15 @@ fn the_gcm_key_block_matches_the_independent_prf() {
 fn the_finished_handshake_hash_spreads_across_the_prfs() {
     // SHA-256 PRF suites hash with SHA-256; the dual-PRF suites hash with
     // MD5 || SHA-1 (36 bytes).
-    assert_eq!(handshake_hash(Prf12::Sha256, b"abc").len(), 32);
-    assert_eq!(handshake_hash(Prf12::Sha384, b"abc").len(), 48);
-    let hash = handshake_hash(Prf12::Md5Sha1, b"abc");
+    assert_eq!(
+        handshake_hash(Prf12::Sha256, b"abc").expect("sha256").len(),
+        32
+    );
+    assert_eq!(
+        handshake_hash(Prf12::Sha384, b"abc").expect("sha384").len(),
+        48
+    );
+    let hash = handshake_hash(Prf12::Md5Sha1, b"abc").expect("md5+sha1");
     assert_eq!(hash.len(), 36);
     // MD5("abc") = 900150983cd24fb0d6963f7d28e17f72 (RFC 1321).
     assert_eq!(

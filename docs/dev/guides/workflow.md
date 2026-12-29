@@ -15,6 +15,8 @@ cargo check --all-targets --all-features
 cargo check --all-targets --no-default-features
 cargo nextest run --workspace
 cargo nextest run --workspace --all-features
+cargo nextest run -p netune --no-default-features
+cargo nextest run -p netune-server --no-default-features
 cargo nextest run -p netune-probe --features inject
 cargo clippy --all-targets --all-features -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
@@ -50,9 +52,10 @@ separately so both privilege postures are proven rather than assumed.
 | `ARCH-007` | A crate that does not inherit `[workspace.package] version`. |
 | `ARCH-008` | A transmit path that compiles without `--features inject`. |
 | `ARCH-009` | A workspace `path` dependency with no `version`, or the wrong one. |
+| `ARCH-010` | A vendored `vendor/h3` or `vendor/h3-quinn` runtime tree (H3/QPACK is owned by `netune-http3`; ADR-0027). |
 | `ARCH-011` | A production crate emitting `EventKind::Error` directly instead of through `record_error`. |
 | `ARCH-012` | A root test harness that grows a library, a binary, production dependencies, or loses an integration/e2e entry point. |
-| `ARCH-013` | A third-party TLS engine outside the ADR-0015/0028 paths (`netune-tls` is owned; ADR-0045). |
+| `ARCH-013` | A third-party TLS engine outside the ratified ADR-0015/0028/0054 paths (`netune-tls` is owned; ADR-0045). |
 | `ARCH-014` | A top-level `fuzz/`, `interop/` or `scripts/` tree outside the Cargo workspace (ADR-0049). |
 
 The allowed edges live in one table inside that script, because the real graph
@@ -80,9 +83,9 @@ to catch got there in the first place.
 | Public API, type, or error variant in `netune` | `docs/reference/` or the relevant `docs/how-to/` |
 | Crate responsibility, dependency direction, or version line | `docs/reference/crates.md`, `docs/reference/architecture.md` |
 | Wire behaviour, pool semantics, TLS profiles, WS contract | The owning ADR; a new ADR when the decision changes |
-| Testing approach, feature matrix, or CI commands | `docs/dev/testing.md` |
-| Build, bootstrap, or toolchain | `docs/dev/setup.md` |
-| Versioning, tagging, or distribution | `docs/dev/release-and-versioning.md` |
+| Testing approach, feature matrix, or CI commands | `docs/dev/guides/testing.md` |
+| Build, bootstrap, or toolchain | `docs/dev/guides/setup.md` |
+| Versioning, tagging, or distribution | `docs/dev/guides/release-and-versioning.md` |
 | A rule reviewers must enforce | `docs/dev/standards/` |
 | A diagnostic code, failure phase, or retry verdict | `docs/reference/diagnostics.md` and the registry test |
 | An incident with a systemic gap | `docs/dev/postmortems/` |
@@ -132,10 +135,10 @@ failure has a record:
 2. Add a regression test named `diag_<code>_<symptom>`.
 3. Assert the terminal `DiagnosticCode`, the phase, and the retry verdict.
 4. If the failure reveals a systemic gap, open a postmortem from
-   [`postmortems/TEMPLATE.md`](postmortems/TEMPLATE.md) and link the bundle and
+   [`postmortems/TEMPLATE.md`](../postmortems/TEMPLATE.md) and link the bundle and
    the regression test.
 5. If the fix establishes a durable boundary, ratify it in an ADR and add the
-   invariant to [`invariants.md`](invariants.md).
+   invariant to [`invariants.md`](../standards/invariants.md).
 
 ---
 
@@ -152,8 +155,8 @@ failure has a record:
 ## 5. Documentation Integrity Gate
 
 `.github/scripts/check-docs.py` enforces the rules stated in
-[taxonomy.md](standards/taxonomy.md), [style.md](standards/style.md), and [adr.md](standards/adr.md). The
-standards are indexed in [standards/README.md](standards/README.md).
+[documentation.md](../standards/documentation.md), [style.md](../standards/style.md), and [adr.md](../standards/adr.md). The
+standards are indexed in [standards/README.md](../standards/README.md).
 
 Two properties make it a gate rather than a suggestion:
 

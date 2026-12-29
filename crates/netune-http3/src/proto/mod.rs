@@ -7,7 +7,7 @@ pub mod code;
 pub mod frame;
 pub mod headers;
 pub mod settings;
-pub mod varint;
+pub use netune_quic::wire::varint;
 
 pub use capsule::{Capsule, CapsuleError, MAX_CAPSULE_VALUE};
 pub use frame::{Frame, FrameError};

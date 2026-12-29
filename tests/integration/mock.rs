@@ -5,8 +5,6 @@
 //! the trace are exercised here without a socket, and the last tests put the
 //! mock and the real wire behind the same client.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::io::Write as _;
 use std::time::Duration;
 

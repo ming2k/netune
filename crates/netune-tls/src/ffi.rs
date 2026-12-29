@@ -23,6 +23,31 @@ use aws_lc_sys::{
 use crate::key_schedule::ScheduleError;
 use crate::zeroize::wipe;
 
+/// RAII guard for an `aws-lc` `EVP_CIPHER_CTX` allocation so early returns or
+/// panics (including allocation failure) can never leak the C context.
+struct EvpCipherCtx(*mut aws_lc_sys::EVP_CIPHER_CTX);
+
+impl EvpCipherCtx {
+    fn new() -> Option<Self> {
+        // SAFETY: `EVP_CIPHER_CTX_new` takes no arguments and returns either a
+        // freshly allocated context or null on allocation failure.
+        let ptr = unsafe { EVP_CIPHER_CTX_new() };
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut aws_lc_sys::EVP_CIPHER_CTX {
+        self.0
+    }
+}
+
+impl Drop for EvpCipherCtx {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `EVP_CIPHER_CTX_new`, verified
+        // non-null in `EvpCipherCtx::new`, and is freed exactly once on drop.
+        unsafe { EVP_CIPHER_CTX_free(self.0) };
+    }
+}
+
 /// Raw AES-CBC over an already block-aligned buffer, with a caller-chosen
 /// IV, through the `aws-lc` EVP interface.
 pub(crate) fn cbc_transform(
@@ -41,6 +66,7 @@ pub(crate) fn cbc_transform(
         return Err(Unspecified);
     }
     let input_len = i32::try_from(input.len()).map_err(|_| Unspecified)?;
+    let out_len = input.len().checked_add(16).ok_or(Unspecified)?;
     // SAFETY: `EVP_aes_128_cbc()` / `EVP_aes_256_cbc()` return static cipher
     // descriptors with `'static` lifetime; no state is mutated.
     let cipher = unsafe {
@@ -50,10 +76,11 @@ pub(crate) fn cbc_transform(
             _ => unreachable!("checked above"),
         }
     };
+    let mut ctx = EvpCipherCtx::new().ok_or(Unspecified)?;
+    let mut output = vec![0u8; out_len];
     // SAFETY:
-    // - `context` is freshly allocated by `EVP_CIPHER_CTX_new()` and checked
-    //   non-null before any use; it is freed once before returning regardless of
-    //   success or error.
+    // - `ctx` owns a non-null `EVP_CIPHER_CTX` freed on drop regardless of
+    //   success, error, or panic.
     // - `key` has length `expected_key_len` (16 or 32 bytes matching the cipher)
     //   and `iv` is `[u8; 16]`, satisfying `EVP_EncryptInit_ex` /
     //   `EVP_DecryptInit_ex` preconditions.
@@ -62,33 +89,28 @@ pub(crate) fn cbc_transform(
     //   `update` + `final_ex`, so `output` allocated with `input.len() + 16`
     //   bytes always has sufficient capacity and `output.as_mut_ptr().add(total)`
     //   remains within the allocation.
-    unsafe {
-        let context = EVP_CIPHER_CTX_new();
-        if context.is_null() {
-            return Err(Unspecified);
-        }
-        let mut output = vec![0u8; input.len() + 16];
-        let result = (|| {
-            let init = if encrypting {
-                EVP_EncryptInit_ex(
-                    context,
-                    cipher,
-                    core::ptr::null_mut(),
-                    key.as_ptr(),
-                    iv.as_ptr(),
-                )
-            } else {
-                EVP_DecryptInit_ex(
-                    context,
-                    cipher,
-                    core::ptr::null_mut(),
-                    key.as_ptr(),
-                    iv.as_ptr(),
-                )
-            };
-            if init != 1 || EVP_CIPHER_CTX_set_padding(context, 0) != 1 {
-                return Err(Unspecified);
-            }
+    let result = unsafe {
+        let context = ctx.as_mut_ptr();
+        let init = if encrypting {
+            EVP_EncryptInit_ex(
+                context,
+                cipher,
+                core::ptr::null_mut(),
+                key.as_ptr(),
+                iv.as_ptr(),
+            )
+        } else {
+            EVP_DecryptInit_ex(
+                context,
+                cipher,
+                core::ptr::null_mut(),
+                key.as_ptr(),
+                iv.as_ptr(),
+            )
+        };
+        if init != 1 || EVP_CIPHER_CTX_set_padding(context, 0) != 1 {
+            Err(Unspecified)
+        } else {
             let (update, final_ex): (
                 unsafe extern "C" fn(
                     *mut aws_lc_sys::EVP_CIPHER_CTX,
@@ -112,26 +134,24 @@ pub(crate) fn cbc_transform(
                 input_len,
             ) != 1
             {
-                return Err(Unspecified);
-            }
-            let total = usize::try_from(written).map_err(|_| Unspecified)?;
-            if total > input.len() {
-                return Err(Unspecified);
-            }
-            if final_ex(context, output.as_mut_ptr().add(total), &mut written) != 1 || written != 0
+                Err(Unspecified)
+            } else if let Ok(total) = usize::try_from(written)
+                && total <= input.len()
+                && final_ex(context, output.as_mut_ptr().add(total), &mut written) == 1
+                && written == 0
             {
-                return Err(Unspecified);
+                output.truncate(total);
+                Ok(())
+            } else {
+                Err(Unspecified)
             }
-            output.truncate(total);
-            Ok(())
-        })();
-        EVP_CIPHER_CTX_free(context);
-        match result {
-            Ok(()) => Ok(output),
-            Err(err) => {
-                wipe(&mut output);
-                Err(err)
-            }
+        }
+    };
+    match result {
+        Ok(()) => Ok(output),
+        Err(err) => {
+            wipe(&mut output);
+            Err(err)
         }
     }
 }
@@ -175,7 +195,7 @@ pub(crate) fn md5_sha1_prf(
 }
 
 /// Raw MD5 digest, through `aws-lc-sys` (for TLS 1.2 legacy Finished hashes).
-pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(data: &[u8]) -> Result<[u8; 16], ScheduleError> {
     let mut out = [0u8; 16];
     let mut written = 0u32;
     // SAFETY:
@@ -193,11 +213,11 @@ pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
             core::ptr::null_mut(),
         )
     };
-    debug_assert!(
-        result == 1 && written == 16,
-        "MD5 through aws-lc cannot fail"
-    );
-    out
+    if result != 1 || written != 16 {
+        wipe(&mut out);
+        return Err(ScheduleError::Expand(Unspecified));
+    }
+    Ok(out)
 }
 
 /// Volatile zeroization primitive for secret-bearing slices.

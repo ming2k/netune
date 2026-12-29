@@ -320,6 +320,7 @@ pub struct ClientBuilder {
     socket_config: SocketConfig,
     connect_timeout: Option<Duration>,
     proxy: Option<Proxy>,
+    proxy_handshake_timeout: Option<Duration>,
     tls: BuilderTls,
     tls_handshake_timeout: Option<Duration>,
     custom_tls_profiles: Vec<(String, TlsProfile)>,
@@ -356,6 +357,7 @@ impl ClientBuilder {
             socket_config: SocketConfig::default(),
             connect_timeout: Some(crate::connect::CONNECT_TIMEOUT),
             proxy: None,
+            proxy_handshake_timeout: Some(crate::handshake::DEFAULT_HANDSHAKE_TIMEOUT),
             tls: BuilderTls::RustlsDefault,
             tls_handshake_timeout: Some(crate::handshake::DEFAULT_HANDSHAKE_TIMEOUT),
             custom_tls_profiles: Vec::new(),
@@ -446,6 +448,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Offer `accept-encoding: gzip` on requests that do not name an encoding
+    /// (Go `net/http` behaviour).
+    #[must_use]
+    pub fn accept_encoding_gzip(mut self, enabled: bool) -> Self {
+        self.config.accept_encoding_gzip = enabled;
+        self
+    }
+
     /// Share an existing [`Pool`].
     #[must_use]
     pub fn pool(mut self, pool: Pool) -> Self {
@@ -492,6 +502,13 @@ impl ClientBuilder {
     #[must_use]
     pub fn proxy(mut self, proxy: Proxy) -> Self {
         self.proxy = Some(proxy);
+        self
+    }
+
+    /// Set the proxy tunnel handshake timeout (used when [`Self::proxy`] is configured).
+    #[must_use]
+    pub fn proxy_handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.proxy_handshake_timeout = timeout;
         self
     }
 
@@ -596,49 +613,15 @@ impl ClientBuilder {
         self
     }
 
-    fn finish_tls<C: Connector + 'static>(self, connector: C, pool: Pool) -> Client {
-        let alpn = if self.config.enable_http2 {
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    fn build_client<C: Connector + 'static>(self, connector: C, pool: Pool) -> Client {
+        let wire = Wire::new(connector, pool);
+        #[cfg(feature = "http3")]
+        let wire = if let Some(quic) = self.quic_connector {
+            wire.with_quic(quic)
         } else {
-            vec![b"http/1.1".to_vec()]
+            wire
         };
-        let client = match self.tls {
-            BuilderTls::Disabled => {
-                #[allow(unused_mut)]
-                let mut wire = Wire::new(connector, pool);
-                #[cfg(feature = "http3")]
-                if let Some(quic) = self.quic_connector {
-                    wire = wire.with_quic(quic);
-                }
-                Client::with_transport(wire, self.config)
-            }
-            tls => {
-                let mut router = TlsRouterConnector::platform_default(connector)
-                    .with_handshake_timeout(self.tls_handshake_timeout)
-                    .with_rustls_alpn(alpn);
-                match tls {
-                    BuilderTls::RustlsDefault => {}
-                    BuilderTls::RustlsConfig(cfg) => {
-                        router = router.with_rustls_config(*cfg);
-                    }
-                    BuilderTls::Owned(verifier) => {
-                        router = router.with_verifier(verifier);
-                    }
-                    BuilderTls::Disabled => unreachable!(),
-                }
-                for (name, profile) in self.custom_tls_profiles {
-                    router = router.with_profile_named(name, profile);
-                }
-                #[allow(unused_mut)]
-                let mut wire = Wire::new(router, pool);
-                #[cfg(feature = "http3")]
-                if let Some(quic) = self.quic_connector {
-                    wire = wire.with_quic(quic);
-                }
-                Client::with_transport(wire, self.config)
-            }
-        };
-        let mut client = client;
+        let mut client = Client::with_transport(wire, self.config);
         client.h1_profiles = self.h1_profiles;
         #[cfg(feature = "http2")]
         {
@@ -654,9 +637,43 @@ impl ClientBuilder {
         client
     }
 
+    fn finish_tls<C: Connector + 'static>(mut self, connector: C, pool: Pool) -> Client {
+        let alpn = if self.config.enable_http2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
+        let tls = std::mem::replace(&mut self.tls, BuilderTls::Disabled);
+        let custom_tls_profiles = std::mem::take(&mut self.custom_tls_profiles);
+        let tls_handshake_timeout = self.tls_handshake_timeout;
+        match tls {
+            BuilderTls::Disabled => self.build_client(connector, pool),
+            tls => {
+                let mut router = TlsRouterConnector::platform_default(connector)
+                    .with_handshake_timeout(tls_handshake_timeout)
+                    .with_rustls_alpn(alpn);
+                match tls {
+                    BuilderTls::RustlsDefault => {}
+                    BuilderTls::RustlsConfig(cfg) => {
+                        router = router.with_rustls_config(*cfg);
+                    }
+                    BuilderTls::Owned(verifier) => {
+                        router = router.with_verifier(verifier);
+                    }
+                    BuilderTls::Disabled => unreachable!(),
+                }
+                for (name, profile) in custom_tls_profiles {
+                    router = router.with_profile_named(name, profile);
+                }
+                self.build_client(router, pool)
+            }
+        }
+    }
+
     fn finish_connector<C: Connector + 'static>(mut self, connector: C, pool: Pool) -> Client {
         if let Some(proxy) = self.proxy.take() {
-            let proxied = ProxyConnector::new(connector, proxy);
+            let proxied = ProxyConnector::new(connector, proxy)
+                .with_handshake_timeout(self.proxy_handshake_timeout);
             self.finish_tls(proxied, pool)
         } else {
             self.finish_tls(connector, pool)
@@ -674,7 +691,7 @@ impl ClientBuilder {
         let confinement = self.confinement;
 
         if let Some(resolver) = self.dns_resolver.take() {
-            let mut tcp = TcpConnector::with_resolver(Arc::new(resolver))
+            let mut tcp = TcpConnector::with_resolver(resolver)
                 .with_socket_config(socket_config)
                 .with_connect_timeout(connect_timeout);
             tcp.confinement = confinement;
@@ -965,31 +982,38 @@ impl Client {
         let http2 = self.http2_mode(target);
 
         #[cfg(feature = "http2")]
-        let h2 = if http2 == Http2Mode::Off {
-            None
+        let (http2, h2) = if http2 == Http2Mode::Off {
+            (http2, None)
         } else {
             match &identity.h2_profile {
-                Some(id) => Some(
-                    self.h2_profiles
-                        .resolve(&ProfileId::new(id.as_str()))?
-                        .clone(),
+                Some(id) => (
+                    http2,
+                    Some(
+                        self.h2_profiles
+                            .resolve(&ProfileId::new(id.as_str()))?
+                            .clone(),
+                    ),
                 ),
-                None => {
-                    let (id, fingerprint) = self
-                        .h2_profiles
-                        .default_for_tls(target.tls_profile())
-                        .ok_or_else(|| {
-                            NetError::Connect(crate::error::ConnectError::config(
-                                DiagnosticPhase::Dispatch,
-                                "no built-in HTTP/2 profile is registered; register one with \
-                                 Client::with_h2_profile",
-                            ))
-                        })?;
-                    if http2 == Http2Mode::Force {
-                        identity.h2_profile = Some(id.to_string());
+                None => match self.h2_profiles.default_for_tls(target.tls_profile()) {
+                    Some((id, fingerprint)) => {
+                        if http2 == Http2Mode::Force {
+                            identity.h2_profile = Some(id.to_string());
+                        }
+                        (http2, Some(fingerprint.clone()))
                     }
-                    Some(fingerprint.clone())
-                }
+                    // A TLS profile whose ALPN is intentionally HTTP/1.1-only
+                    // (such as `antigravity-cli-unary`) carries no default H2
+                    // pairing: under `Auto` negotiation, keep the request on
+                    // HTTP/1.1 rather than failing plan resolution.
+                    None if http2 == Http2Mode::Negotiate => (Http2Mode::Off, None),
+                    None => {
+                        return Err(NetError::Connect(crate::error::ConnectError::config(
+                            DiagnosticPhase::Dispatch,
+                            "no built-in HTTP/2 profile is paired with this TLS profile; \
+                             select an H2 profile explicitly or use HTTP/1.1",
+                        )));
+                    }
+                },
             }
         };
 
@@ -1200,7 +1224,12 @@ impl Client {
         level: ObservationLevel,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Response, NetError> {
-        if !request.head.headers.contains_key(http::header::USER_AGENT) {
+        let has_user_agent = request.head.headers.contains_key(http::header::USER_AGENT)
+            || request.head.raw_headers.as_ref().is_some_and(|raw| {
+                raw.iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            });
+        if !has_user_agent {
             request.head.headers.insert(
                 http::header::USER_AGENT,
                 http::HeaderValue::from_str(&self.config.user_agent)
@@ -1212,7 +1241,10 @@ impl Client {
             // must pin only this case ([ADR-0046]).
             request.mark_transport_stamped("user-agent");
         }
-        let origin = (target.tls_server_name().is_some(), target.authority.clone());
+        let origin = (
+            target.tls_server_name().is_some(),
+            target.authority.to_ascii_lowercase(),
+        );
         let mut target = target.clone();
         let mut hops: u8 = 0;
 
@@ -1238,21 +1270,26 @@ impl Client {
                 resolve_location(&target, &request.head.target, &location)?;
             let next_origin = (
                 next_target.tls_server_name().is_some(),
-                next_target.authority.clone(),
+                next_target.authority.to_ascii_lowercase(),
             );
             if next_origin != origin {
-                // Credentials never follow a redirect off the original origin.
-                // A scheme change is an origin change even when the authority
-                // is byte-identical: an `https -> http` redirect would
-                // otherwise put the same bearer token on the wire in clear.
-                for header in ["authorization", "cookie", "proxy-authorization"] {
+                // Credentials and origin-scoped Host headers never follow a
+                // redirect off the original origin. A scheme change is an
+                // origin change even when the authority is byte-identical.
+                for header in ["authorization", "cookie", "proxy-authorization", "host"] {
                     remove_header(&mut request.head, header);
                 }
             }
             if redirect_to_get(status) && request.head.method != Method::HEAD {
                 request.head.method = Method::GET;
-                remove_header(&mut request.head, "content-type");
-                remove_header(&mut request.head, "content-length");
+                for header in [
+                    "content-type",
+                    "content-length",
+                    "transfer-encoding",
+                    "content-encoding",
+                ] {
+                    remove_header(&mut request.head, header);
+                }
                 request.body = RequestBody::Empty;
             } else if !request.body.can_replay() {
                 return Err(NetError::Protocol(
@@ -1288,15 +1325,23 @@ impl Client {
             )
             .await?;
         let mut head = exchange.head;
-        let decoder = Decoder::from_encoding(
-            head.headers
-                .get(http::header::CONTENT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-        )?;
+        let bodyless = request.head.method == Method::HEAD
+            || matches!(head.status.as_u16(), 100..=199 | 204 | 304);
+        let decoder = if bodyless {
+            Decoder::identity()
+        } else {
+            Decoder::from_encoding(
+                head.headers
+                    .get(http::header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+            )?
+        };
         // A `Content-Encoding` this client decodes must not be decoded again
-        // by anyone downstream.
-        if !matches!(decoder, Decoder::Identity) {
+        // by anyone downstream, and the original compressed `Content-Length`
+        // no longer describes the decoded byte count.
+        if !decoder.is_identity() {
             head.headers.remove(http::header::CONTENT_ENCODING);
+            head.headers.remove(http::header::CONTENT_LENGTH);
         }
         Ok(Response {
             head,
@@ -1526,6 +1571,14 @@ mod upgrade {
             for (name, value) in &handshake.extra_headers {
                 let name = http::HeaderName::from_bytes(name.as_bytes())
                     .map_err(|e| fail(format!("Invalid extra header name {name:?}: {e}")))?;
+                if matches!(
+                    name.as_str(),
+                    "sec-websocket-key" | "sec-websocket-version" | "upgrade" | "connection"
+                ) {
+                    return Err(fail(format!(
+                        "extra_headers cannot override mandatory WebSocket header {name:?}"
+                    )));
+                }
                 let value = http::HeaderValue::from_str(value)
                     .map_err(|e| fail(format!("Invalid extra header value {value:?}: {e}")))?;
                 head.headers.insert(name, value);
@@ -1538,35 +1591,39 @@ mod upgrade {
                         .unwrap_or_else(|_| http::HeaderValue::from_static("netune")),
                 );
             }
-            if !head.headers.contains_key(http::header::CONTENT_LENGTH)
-                && let Ok(value) = http::HeaderValue::from_str("0")
-            {
-                head.headers.insert(http::header::CONTENT_LENGTH, value);
-            }
             plan.h1.apply(&mut head);
 
             recorder.mark(EventKind::RequestWriteStart, 0, 0);
-            if let Err(error) = write_request(&mut io, &head, None).await {
-                return Err(fail(format!("WebSocket request write: {error}")));
-            }
-            recorder.mark(EventKind::RequestWriteEnd, 0, 0);
-
-            let mut reader =
-                Http1Reader::with_limits_and_buffer(io, self.config.limits, BytesMut::new());
-            let response_head = match crate::handshake::bound(
+            let (reader, response_head) = match crate::handshake::bound(
                 handshake.handshake_timeout,
                 DiagnosticPhase::WebSocket,
                 "WebSocket handshake",
                 &target.authority,
                 recorder,
-                reader.read_response_head(&Method::GET),
+                async {
+                    if let Err(error) = write_request(&mut io, &head, None).await {
+                        return Err(fail(format!("WebSocket request write: {error}")));
+                    }
+                    recorder.mark(EventKind::RequestWriteEnd, 0, 0);
+                    let mut reader = Http1Reader::with_limits_and_buffer(
+                        io,
+                        self.config.limits,
+                        BytesMut::new(),
+                    );
+                    let response_head =
+                        reader
+                            .read_response_head(&Method::GET)
+                            .await
+                            .map_err(|error| {
+                                fail(format!("WebSocket upgrade response read: {error}"))
+                            })?;
+                    Ok((reader, response_head))
+                },
             )
             .await
             {
-                Ok(Ok(head)) => head,
-                Ok(Err(error)) => {
-                    return Err(fail(format!("WebSocket upgrade response read: {error}")));
-                }
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => return Err(error),
                 Err(error) => return Err(error),
             };
 
@@ -1579,13 +1636,28 @@ mod upgrade {
 
             let is_upgrade = response_head
                 .headers
-                .get(http::header::UPGRADE)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.eq_ignore_ascii_case("websocket"))
-                .unwrap_or(false);
+                .get_all(http::header::UPGRADE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|token| token.trim().eq_ignore_ascii_case("websocket"));
             if !is_upgrade {
                 return Err(fail(
                     "Missing or invalid Upgrade header in WebSocket handshake response".to_string(),
+                ));
+            }
+
+            let has_connection_upgrade = response_head
+                .headers
+                .get_all(http::header::CONNECTION)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+            if !has_connection_upgrade {
+                return Err(fail(
+                    "Missing or invalid Connection: Upgrade header in WebSocket handshake response"
+                        .to_string(),
                 ));
             }
 
@@ -1628,45 +1700,6 @@ mod upgrade {
                 handshake.limits,
             ))
         }
-    }
-}
-
-#[cfg(not(feature = "ws"))]
-impl Client {
-    /// WebSocket support was compiled out.
-    ///
-    /// Returns an error rather than a silent fallback: a caller that asked for
-    /// an upgraded stream must be told the capability is absent, not handed a
-    /// plain HTTP response it will misread.
-    pub async fn connect_ws(&self, _target: &Target, _path: &str) -> Result<(), AttemptError> {
-        Err(AttemptError::without_evidence(NetError::Protocol(
-            "WebSocket support was not compiled in: enable the `ws` feature".into(),
-        )))
-    }
-
-    /// WebSocket support was compiled out.
-    pub async fn connect_ws_with(
-        &self,
-        _target: &Target,
-        _path: &str,
-        _handshake: (),
-    ) -> Result<(), AttemptError> {
-        Err(AttemptError::without_evidence(NetError::Protocol(
-            "WebSocket support was not compiled in: enable the `ws` feature".into(),
-        )))
-    }
-
-    /// WebSocket support was compiled out.
-    pub async fn connect_ws_traced(
-        &self,
-        _target: &Target,
-        _path: &str,
-        _recorder: TraceCollector,
-        _handshake: (),
-    ) -> Result<(), AttemptError> {
-        Err(AttemptError::without_evidence(NetError::Protocol(
-            "WebSocket support was not compiled in: enable the `ws` feature".into(),
-        )))
     }
 }
 
